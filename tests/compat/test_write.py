@@ -1,0 +1,194 @@
+"""M3: authenticated write paths (create_repo, uploads, commits, refs, deletes).
+
+Deselected by default via ``-m "not m3"`` in pyproject.toml.  Enable with::
+
+    uv run --project tests/compat pytest tests/compat -m m3
+
+Requires the documented admin CLI contract::
+
+    melt admin user add --data-dir D --username U --password P --admin
+    melt admin token create --data-dir D --username U --name N --scope write
+"""
+
+from __future__ import annotations
+
+import hashlib
+
+import pytest
+
+import harness
+
+pytestmark = pytest.mark.m3
+
+LFS_SIZE = 12 * 1024 * 1024
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def big_payload() -> bytes:
+    """12 MiB => above the 10 MiB LFS threshold on the upload path."""
+    pattern = bytes(range(256))
+    return pattern * (LFS_SIZE // len(pattern))
+
+
+@pytest.fixture(scope="session")
+def write_api(melt, admin_token):
+    from huggingface_hub import HfApi
+
+    return HfApi(endpoint=melt.endpoint, token=admin_token)
+
+
+@pytest.fixture(scope="session")
+def anon_api(melt):
+    from huggingface_hub import HfApi
+
+    return HfApi(endpoint=melt.endpoint, token=False)
+
+
+def test_create_repo_and_upload_folder(melt, write_api, cache_dir, tmp_path):
+    repo_id = "compat/write-model"
+    write_api.create_repo(repo_id, repo_type="model", exist_ok=True)
+
+    folder = tmp_path / "upload"
+    (folder / "nested").mkdir(parents=True)
+    small = b"small fixture file\n"
+    config = b'{"model_type": "bert", "vocab_size": 8}\n'
+    big = big_payload()
+    (folder / "small.txt").write_bytes(small)
+    (folder / "config.json").write_bytes(config)
+    (folder / "nested" / "a.json").write_bytes(b'{"a": 1}\n')
+    (folder / "big.bin").write_bytes(big)
+
+    commit = write_api.upload_folder(
+        repo_id=repo_id,
+        folder_path=folder,
+        commit_message="compat upload_folder",
+    )
+    assert commit.oid
+    assert commit.commit_url
+
+    info = write_api.model_info(repo_id, files_metadata=True)
+    siblings = {harness.sibling_name(s): s for s in info.siblings}
+    assert set(siblings) == {"small.txt", "config.json", "nested/a.json", "big.bin"}
+    lfs = harness.lfs_info(siblings["big.bin"])
+    assert lfs is not None, "12 MiB upload must land in LFS"
+    assert lfs == (sha256_bytes(big), LFS_SIZE)
+    assert harness.lfs_info(siblings["small.txt"]) is None
+
+    for name, payload in (
+        ("small.txt", small),
+        ("config.json", config),
+        ("nested/a.json", b'{"a": 1}\n'),
+        ("big.bin", big),
+    ):
+        path = harness.download(melt, repo_id, name, cache_dir=cache_dir)
+        assert sha256_bytes(open(path, "rb").read()) == sha256_bytes(payload), name
+
+
+def test_create_commit_parent_conflict(write_api):
+    from huggingface_hub import CommitOperationAdd
+
+    repo_id = "compat/conflict-model"
+    write_api.create_repo(repo_id, repo_type="model", exist_ok=True)
+
+    first = write_api.create_commit(
+        repo_id=repo_id,
+        operations=[
+            CommitOperationAdd(path_in_repo="a.txt", path_or_fileobj=b"one\n")
+        ],
+        commit_message="add a.txt",
+    )
+    second = write_api.create_commit(
+        repo_id=repo_id,
+        operations=[
+            CommitOperationAdd(path_in_repo="b.txt", path_or_fileobj=b"two\n")
+        ],
+        commit_message="add b.txt",
+        parent_commit=first.oid,
+    )
+    assert second.oid != first.oid
+
+    errors = harness.hub_errors()
+    with pytest.raises(errors["HfHubHTTPError"]) as excinfo:
+        write_api.create_commit(
+            repo_id=repo_id,
+            operations=[
+                CommitOperationAdd(path_in_repo="c.txt", path_or_fileobj=b"three\n")
+            ],
+            commit_message="stale parent",
+            parent_commit=first.oid,  # no longer the branch tip
+        )
+    assert excinfo.value.response.status_code == 412
+
+
+def test_create_branch_and_tag(write_api):
+    repo_id = "compat/refs-model"
+    write_api.create_repo(repo_id, repo_type="model", exist_ok=True)
+    from huggingface_hub import CommitOperationAdd
+
+    commit = write_api.create_commit(
+        repo_id=repo_id,
+        operations=[
+            CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=b"# refs\n")
+        ],
+        commit_message="init",
+    )
+
+    write_api.create_branch(repo_id, branch="dev/x", revision=commit.oid)
+    write_api.create_tag(repo_id, tag="v0.1", revision=commit.oid)
+
+    refs = write_api.list_repo_refs(repo_id)
+    branches = {ref.name: ref.target_commit for ref in refs.branches}
+    tags = {ref.name: ref.target_commit for ref in refs.tags}
+    assert branches.get("dev/x") == commit.oid
+    assert tags.get("v0.1") == commit.oid
+
+
+def test_delete_file(write_api):
+    repo_id = "compat/delete-model"
+    write_api.create_repo(repo_id, repo_type="model", exist_ok=True)
+    from huggingface_hub import CommitOperationAdd
+
+    write_api.create_commit(
+        repo_id=repo_id,
+        operations=[
+            CommitOperationAdd(path_in_repo="keep.txt", path_or_fileobj=b"keep\n"),
+            CommitOperationAdd(path_in_repo="drop.txt", path_or_fileobj=b"drop\n"),
+        ],
+        commit_message="add two files",
+    )
+    write_api.delete_file("drop.txt", repo_id, commit_message="drop it")
+    assert write_api.file_exists(repo_id, "drop.txt") is False
+    assert write_api.file_exists(repo_id, "keep.txt") is True
+
+
+def test_private_repo_invisible(write_api, anon_api, melt, other_token):
+    repo_id = "compat/private-model"
+    write_api.create_repo(repo_id, repo_type="model", private=True, exist_ok=True)
+
+    info = write_api.model_info(repo_id)
+    assert info.private is True
+
+    errors = harness.hub_errors()
+    with pytest.raises(errors["RepositoryNotFoundError"]):
+        anon_api.model_info(repo_id)
+
+    from huggingface_hub import HfApi
+
+    other = HfApi(endpoint=melt.endpoint, token=other_token)
+    with pytest.raises(errors["RepositoryNotFoundError"]):
+        other.model_info(repo_id)
+
+
+def test_read_scope_token_cannot_write(melt, write_api):
+    from huggingface_hub import HfApi
+
+    read_token = melt.create_token("compatother", "compat-read-only", "read")
+    reader = HfApi(endpoint=melt.endpoint, token=read_token)
+
+    errors = harness.hub_errors()
+    with pytest.raises(errors["HfHubHTTPError"]) as excinfo:
+        reader.create_repo("compat/nope-not-allowed", repo_type="model")
+    assert excinfo.value.response.status_code in (401, 403)
