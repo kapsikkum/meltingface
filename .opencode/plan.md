@@ -27,8 +27,8 @@ A Gitea-like, self-hosted hub for ML models and datasets that:
 
 ### Assumptions
 
-- Clients pinned for compatibility testing: `huggingface_hub` latest 0.3x and 1.x lines
-  (both tested in CI; 1.x moved to httpx, header handling must work for both).
+- Clients pinned for compatibility testing: `huggingface_hub` latest 2.x (primary, 2.8.0 at time of writing), plus latest 1.x and 0.x lines
+  (all three tested in CI; 1.x moved to httpx, header handling must work for all).
 - Storage sizes: tens of TB possible; individual files up to ~100 GB (large GGUF / shards).
 - Users: a handful to a few hundred. Throughput limited by disk/network, not CPU.
 
