@@ -120,7 +120,7 @@ fn build_shard(
         segments: vec![segment],
         verification: vec![FileVerificationEntry::new(range_hash_from_chunks(&hashes))],
         metadata_ext: with_metadata_ext
-            .then(|| FileMetadataExt::new(MerkleHash::from(sha256_digest))),
+            .then(|| FileMetadataExt::new(MerkleHash::from_be_bytes(sha256_digest))),
     };
 
     let mut shard = MDBInMemoryShard::default();
@@ -273,6 +273,7 @@ async fn oversized_xorb_body_is_rejected() {
         XetLimits {
             max_xorb_bytes: 16,
             max_shard_bytes: 1024,
+            ..XetLimits::default()
         },
     );
     let chunks = make_chunks(&[1024]);
@@ -296,7 +297,8 @@ async fn shard_referencing_missing_xorb_is_rejected() {
     let err = ingest_shard(&shard, &fixture.xorbs, &fixture.blobs, &fixture.tmp)
         .await
         .expect_err("missing xorb must reject the shard");
-    assert_eq!(err.status_code(), 404, "{err}");
+    assert!(matches!(err, XetError::MissingXorb(_)), "{err}");
+    assert_eq!(err.status_code(), 400, "{err}");
     assert!(
         !fixture
             .blobs
@@ -408,7 +410,9 @@ async fn shard_with_lying_chunk_hash_is_rejected() {
         metadata,
         segments: vec![segment],
         verification: Vec::new(),
-        metadata_ext: Some(FileMetadataExt::new(MerkleHash::from(sha256(&bytes)))),
+        metadata_ext: Some(FileMetadataExt::new(MerkleHash::from_be_bytes(sha256(
+            &bytes,
+        )))),
     };
     let mut shard = MDBInMemoryShard::default();
     shard.add_xorb_block(xorb_info).expect("add xorb");
@@ -456,7 +460,9 @@ async fn shard_with_lying_range_hash_is_rejected() {
         metadata,
         segments: vec![segment],
         verification: vec![FileVerificationEntry::new(MerkleHash::from([0x77u8; 32]))],
-        metadata_ext: Some(FileMetadataExt::new(MerkleHash::from(sha256(&bytes)))),
+        metadata_ext: Some(FileMetadataExt::new(MerkleHash::from_be_bytes(sha256(
+            &bytes,
+        )))),
     };
     let mut shard = MDBInMemoryShard::default();
     shard

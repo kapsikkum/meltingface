@@ -29,6 +29,10 @@ pub const XET_ACCESS_TOKEN_HEADER: &str = "X-Xet-Access-Token";
 /// Response header the client reads for the expiry (decimal unix seconds).
 pub const TOKEN_EXPIRATION_HEADER: &str = "X-Xet-Token-Expiration";
 
+/// Longest token accepted; real tokens are a few hundred bytes. Checked before
+/// any decoding or HMAC work.
+pub const MAX_TOKEN_LEN: usize = 4096;
+
 /// Operation a token authorizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -181,6 +185,9 @@ impl XetTokens {
     /// Verify `token` at `now` (unix seconds) and return its claims.
     pub fn verify(&self, token: &str, now: u64) -> Result<XetTokenClaims, XetError> {
         let token = token.trim();
+        if token.len() > MAX_TOKEN_LEN {
+            return Err(XetError::BadToken("token too long".to_owned()));
+        }
         let mut parts = token.split('.');
         let prefix = parts
             .next()
@@ -232,6 +239,23 @@ impl XetTokens {
         Ok(claims)
     }
 
+    /// Verify a write token and require that it is bound to `repo_uuid`.
+    ///
+    /// The repo is taken from the server's own lookup of the request, never from
+    /// the request body; a token minted for another repo is rejected.
+    pub fn verify_write_for_repo(
+        &self,
+        token: &str,
+        now: u64,
+        repo_uuid: &str,
+    ) -> Result<XetTokenClaims, XetError> {
+        let claims = self.verify_write(token, now)?;
+        if claims.repo_uuid != repo_uuid {
+            return Err(XetError::WrongRepo);
+        }
+        Ok(claims)
+    }
+
     /// Issue `claims` and build the JSON body plus headers for the token route.
     pub fn response(
         &self,
@@ -249,7 +273,7 @@ impl XetTokens {
         let mut mac = HmacSha256::new_from_slice(&self.key)
             .map_err(|err| XetError::BadSigningKey(err.to_string()))?;
         mac.update(message);
-        Ok(mac.finalize().into_bytes().into())
+        Ok(mac.finalize().into_bytes().to_vec())
     }
 }
 

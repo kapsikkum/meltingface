@@ -10,6 +10,7 @@ base64 = "0.23.1"
 bytes = "1.12.2"
 futures = "0.3.34"
 hmac = "0.13.0"
+lz4_flex = "0.13"
 meltingface-core = { path = "../meltingface-core" }
 meltingface-store = { path = "../meltingface-store" }
 serde = { version = "1.0.230", features = ["derive"] }

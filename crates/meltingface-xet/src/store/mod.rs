@@ -22,6 +22,12 @@ pub const DEFAULT_MAX_XORB_BYTES: u64 = 96 * 1024 * 1024;
 /// Default cap for an uploaded shard body.
 pub const DEFAULT_MAX_SHARD_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Default cap for one reconstructed file (256 GiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+
+/// Default cap for the bytes one shard may reconstruct in total (1 TiB).
+pub const DEFAULT_MAX_RECONSTRUCT_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+
 /// Upload size caps enforced before parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct XetLimits {
@@ -29,6 +35,11 @@ pub struct XetLimits {
     pub max_xorb_bytes: u64,
     /// Largest accepted shard body, in bytes.
     pub max_shard_bytes: u64,
+    /// Largest file a shard may reconstruct. Segments may reference the same
+    /// xorb repeatedly, so a tiny shard can describe an enormous file.
+    pub max_file_bytes: u64,
+    /// Most bytes one shard may reconstruct across all of its files.
+    pub max_reconstruct_bytes: u64,
 }
 
 impl Default for XetLimits {
@@ -36,6 +47,8 @@ impl Default for XetLimits {
         Self {
             max_xorb_bytes: DEFAULT_MAX_XORB_BYTES,
             max_shard_bytes: DEFAULT_MAX_SHARD_BYTES,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_reconstruct_bytes: DEFAULT_MAX_RECONSTRUCT_BYTES,
         }
     }
 }

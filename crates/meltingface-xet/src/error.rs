@@ -53,6 +53,14 @@ pub enum XetError {
         /// Configured cap.
         max: u64,
     },
+    /// A file (or a whole shard) would reconstruct to more bytes than allowed.
+    #[error("reconstruction of {size} bytes exceeds the limit of {max} bytes")]
+    FileTooLarge {
+        /// Claimed reconstructed size.
+        size: u64,
+        /// Configured cap.
+        max: u64,
+    },
     /// The shard references a xorb that is not stored locally.
     #[error("xorb {0} referenced by the shard is not stored")]
     MissingXorb(MerkleHash),
@@ -141,6 +149,9 @@ pub enum XetError {
         /// Scope carried by the token.
         scope: String,
     },
+    /// The token is valid but bound to a different repository.
+    #[error("xet token is not valid for this repository")]
+    WrongRepo,
     /// The signing key is not 32 bytes / not decodable.
     #[error("invalid xet signing key: {0}")]
     BadSigningKey(String),
@@ -167,13 +178,17 @@ impl XetError {
     /// validation failures must never be 5xx.
     pub fn status_code(&self) -> u16 {
         match self {
-            Self::MissingXorb(_) => 404,
-            Self::BadToken(_) | Self::TokenExpired | Self::WrongScope { .. } => 401,
-            Self::XorbTooLarge { .. } | Self::ShardTooLarge { .. } => 413,
+            Self::BadToken(_) | Self::TokenExpired | Self::WrongScope { .. } | Self::WrongRepo => {
+                401
+            }
+            Self::XorbTooLarge { .. } | Self::ShardTooLarge { .. } | Self::FileTooLarge { .. } => {
+                413
+            }
 
             Self::BadXorb(_)
             | Self::XorbHashMismatch { .. }
             | Self::TooManyChunks { .. }
+            | Self::MissingXorb(_)
             | Self::BadShard(_)
             | Self::MissingMetadataExt(_)
             | Self::FileHashMismatch { .. }

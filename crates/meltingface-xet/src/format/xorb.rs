@@ -6,12 +6,16 @@
 //! which recomputes the merkle hash over `(chunk_hash, len)` leaves, then
 //! compare that hash with the hash from the request path.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
-use xet_core_structures::merklehash::MerkleHash;
+use xet_core_structures::merklehash::{compute_data_hash, xorb_hash, MerkleHash};
+use xet_core_structures::xorb_object::byte_grouping::bg4::bg4_regroup;
 use xet_core_structures::xorb_object::constants::{MAX_XORB_BYTES, MAX_XORB_CHUNKS};
-use xet_core_structures::xorb_object::reconstruct_xorb_with_footer;
-use xet_core_structures::xorb_object::XorbObject;
+use xet_core_structures::xorb_object::{
+    deserialize_chunk_header, CompressionScheme, XorbChunkHeader, XorbObject, XorbObjectInfoV1,
+    XORB_CHUNK_HEADER_LENGTH,
+};
+use xet_core_structures::CoreError;
 
 use crate::error::XetError;
 
@@ -28,11 +32,53 @@ pub struct RebuiltXorb {
     pub unpacked_bytes: u64,
 }
 
+/// Decompress one chunk, refusing to produce anything but exactly
+/// `expected_len` bytes. The decoder is wrapped in `take(expected_len + 1)`, so a
+/// decompression bomb costs at most one chunk's worth of memory.
+fn decompress_chunk(
+    scheme: CompressionScheme,
+    compressed: &[u8],
+    expected_len: usize,
+) -> Result<Vec<u8>, XetError> {
+    let bad = |what: &str| XetError::BadXorb(format!("chunk {what}"));
+    let limit = expected_len as u64 + 1;
+    match scheme {
+        CompressionScheme::None => {
+            if compressed.len() != expected_len {
+                return Err(bad("length does not match its header"));
+            }
+            Ok(compressed.to_vec())
+        }
+        CompressionScheme::LZ4 | CompressionScheme::ByteGrouping4LZ4 => {
+            let mut out = Vec::with_capacity(expected_len);
+            lz4_flex::frame::FrameDecoder::new(compressed)
+                .take(limit)
+                .read_to_end(&mut out)
+                .map_err(|err| XetError::BadXorb(format!("chunk fails to decompress: {err}")))?;
+            if out.len() != expected_len {
+                return Err(bad("decompresses to a size that differs from its header"));
+            }
+            if scheme == CompressionScheme::ByteGrouping4LZ4 {
+                out = bg4_regroup(&out);
+                if out.len() != expected_len {
+                    return Err(bad("regroups to a size that differs from its header"));
+                }
+            }
+            Ok(out)
+        }
+        CompressionScheme::Auto => Err(bad("uses the non-serializable Auto scheme")),
+    }
+}
+
 /// Validate a footerless xorb body and rebuild its footer.
 ///
 /// `expected` is the hash from the request path; a mismatch is a client error.
 /// `max_body_bytes` is the configured upload cap (default 96 MiB, above the
 /// client's 64 MiB `MAX_XORB_BYTES`).
+///
+/// Every limit is enforced *before* the work it protects: chunk count and total
+/// unpacked size are checked as each header is read, and each chunk is
+/// decompressed through a length-capped decoder.
 pub fn rebuild_footerless(
     expected: &MerkleHash,
     body: &[u8],
@@ -49,59 +95,86 @@ pub fn rebuild_footerless(
         return Err(XetError::BadXorb("empty xorb body".to_owned()));
     }
 
-    // `reconstruct_xorb_with_footer` parses every chunk header, decompresses
-    // each chunk (rejecting corrupt framing / bad compression bytes) and
-    // appends a v1 footer.
-    let mut rebuilt = Vec::with_capacity(body.len() + 512);
-    let (object, computed) = reconstruct_xorb_with_footer(&mut rebuilt, body)?;
+    let max_chunks = *MAX_XORB_CHUNKS;
+    let max_unpacked = *MAX_XORB_BYTES as u64;
 
-    let num_chunks = object.info.num_chunks;
-    if num_chunks == 0 {
+    let mut reader = Cursor::new(body);
+    let mut info = XorbObjectInfoV1::default();
+    let mut hash_and_size: Vec<(MerkleHash, u64)> = Vec::new();
+    let mut compressed_total: u64 = 0;
+    let mut unpacked_total: u64 = 0;
+
+    while (reader.position() as usize) < body.len() {
+        if hash_and_size.len() >= max_chunks {
+            return Err(XetError::TooManyChunks { max: max_chunks });
+        }
+        let header: XorbChunkHeader = match deserialize_chunk_header(&mut reader) {
+            Ok(header) => header,
+            Err(CoreError::ChunkHeaderParse) => {
+                return Err(XetError::BadXorb(
+                    "xorb carries a footer; uploads must be footerless".to_owned(),
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let compressed_len = header.get_compressed_length() as usize;
+        let unpacked_len = header.get_uncompressed_length() as usize;
+        unpacked_total += unpacked_len as u64;
+        if unpacked_total > max_unpacked {
+            return Err(XetError::XorbTooLarge {
+                size: unpacked_total,
+                max: max_unpacked,
+            });
+        }
+
+        let start = reader.position() as usize;
+        let end = start
+            .checked_add(compressed_len)
+            .filter(|end| *end <= body.len())
+            .ok_or_else(|| XetError::BadXorb("chunk data runs past the end of the body".into()))?;
+        let compressed = &body[start..end];
+        reader.set_position(end as u64);
+
+        let data = decompress_chunk(header.get_compression_scheme()?, compressed, unpacked_len)?;
+        hash_and_size.push((compute_data_hash(&data), unpacked_len as u64));
+        info.chunk_hashes.push(
+            hash_and_size
+                .last()
+                .map(|(hash, _)| *hash)
+                .unwrap_or_default(),
+        );
+
+        compressed_total += (XORB_CHUNK_HEADER_LENGTH + compressed_len) as u64;
+        // Bounded: body <= max_body_bytes and unpacked_total <= MAX_XORB_BYTES.
+        info.chunk_boundary_offsets.push(compressed_total as u32);
+        info.unpacked_chunk_offsets.push(unpacked_total as u32);
+    }
+
+    if hash_and_size.is_empty() {
         return Err(XetError::BadXorb("xorb contains no chunks".to_owned()));
     }
-    if num_chunks as usize > *MAX_XORB_CHUNKS {
-        return Err(XetError::TooManyChunks {
-            max: *MAX_XORB_CHUNKS,
-        });
-    }
-    let unpacked_bytes = u64::from(
-        object
-            .info
-            .unpacked_chunk_offsets
-            .last()
-            .copied()
-            .unwrap_or(0),
-    );
-    if unpacked_bytes > *MAX_XORB_BYTES as u64 {
-        return Err(XetError::XorbTooLarge {
-            size: unpacked_bytes,
-            max: *MAX_XORB_BYTES as u64,
-        });
-    }
+    debug_assert_eq!(compressed_total, body.len() as u64);
+
+    let computed = xorb_hash(&hash_and_size);
     if computed != *expected {
         return Err(XetError::XorbHashMismatch {
             expected: *expected,
             actual: computed,
         });
     }
+    info.xorb_hash = computed;
+    info.num_chunks = hash_and_size.len() as u32;
+    info.fill_in_boundary_offsets();
 
-    // Cheap end-to-end sanity check of what we are about to store: chunk
-    // hashes, boundary offsets and "no extra bytes" (doc §2.1 step 3).
-    let mut cursor = Cursor::new(&rebuilt);
-    match XorbObject::validate_xorb_object(&mut cursor, expected)? {
-        Some(_) => {}
-        None => {
-            return Err(XetError::BadXorb(
-                "rebuilt xorb failed its own validation".to_owned(),
-            ));
-        }
-    }
+    let mut rebuilt = Vec::with_capacity(body.len() + 128 + 40 * hash_and_size.len());
+    rebuilt.extend_from_slice(body);
+    XorbObject::serialize_given_info(&mut rebuilt, info)?;
 
     Ok(RebuiltXorb {
         bytes: rebuilt,
         hash: computed,
-        num_chunks,
-        unpacked_bytes,
+        num_chunks: hash_and_size.len() as u32,
+        unpacked_bytes: unpacked_total,
     })
 }
 

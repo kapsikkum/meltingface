@@ -6,7 +6,7 @@
 //! as the *expected* value only; the blob store recomputes it while writing and
 //! rejects a mismatch.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -61,28 +61,54 @@ pub async fn ingest_shard(
 
     let shard = parse_shard(bytes)?;
 
-    // Keep the raw shard for audit and dedupe. Writing it before the xorb
-    // cross-check means a shard whose xorbs are still in flight can be replayed
-    // once they land.
-    let shard_store = ShardStore::new(xorbs.xet_root());
-    shard_store.put(bytes, tmp, limits.max_shard_bytes).await?;
-
+    // Phase 1: validate every file against the stored xorbs before touching the
+    // blob store, so a shard with one bad file leaves nothing behind.
     let mut shapes: HashMap<MerkleHash, Arc<XorbShape>> = HashMap::new();
-    let mut ingested: Vec<IngestedFile> = Vec::with_capacity(shard.file_content.len());
-
+    let mut prepared: Vec<(MerkleHash, Vec<BatchSpec>, Oid, u64)> =
+        Vec::with_capacity(shard.file_content.len());
+    let mut total_bytes: u64 = 0;
     for file in shard.file_content.values() {
         let (plan, expected_sha256, expected_size) =
             prepare_file(file, xorbs, &shard.xorb_content, &mut shapes).await?;
+        if expected_size > limits.max_file_bytes {
+            return Err(XetError::FileTooLarge {
+                size: expected_size,
+                max: limits.max_file_bytes,
+            });
+        }
+        total_bytes = total_bytes.saturating_add(expected_size);
+        if total_bytes > limits.max_reconstruct_bytes {
+            return Err(XetError::FileTooLarge {
+                size: total_bytes,
+                max: limits.max_reconstruct_bytes,
+            });
+        }
+        prepared.push((
+            file.metadata.file_hash,
+            plan,
+            expected_sha256,
+            expected_size,
+        ));
+    }
+
+    // Keep the raw shard for audit and replay, but only once it validated, so
+    // garbage cannot fill the disk.
+    let shard_store = ShardStore::new(xorbs.xet_root());
+    shard_store.put(bytes, tmp, limits.max_shard_bytes).await?;
+
+    // Phase 2: stream each file out of its xorbs into the blob store. The store
+    // recomputes sha256 and size; a lie in the shard is rejected and leaves no
+    // blob behind. Re-running after a partial failure is idempotent.
+    let mut ingested: Vec<IngestedFile> = Vec::with_capacity(prepared.len());
+    for (xet_file_hash, plan, expected_sha256, expected_size) in prepared {
         let stream = batch_stream(xorbs.clone(), plan);
-        // The store recomputes sha256 and size; a lie in the shard is rejected
-        // and leaves no blob behind.
         let (sha256, size) = blobs
             .put_stream(Some((expected_sha256, expected_size)), stream)
             .await?;
         ingested.push(IngestedFile {
             sha256,
             size,
-            xet_file_hash: file.metadata.file_hash,
+            xet_file_hash,
         });
     }
 
@@ -95,7 +121,7 @@ pub async fn ingest_shard(
 async fn prepare_file(
     file: &MDBFileInfo,
     xorbs: &XorbStore,
-    shard_xorbs: &BTreeMap<MerkleHash, Arc<MDBXorbInfo>>,
+    shard_xorbs: &HashMap<MerkleHash, MDBXorbInfo>,
     shapes: &mut HashMap<MerkleHash, Arc<XorbShape>>,
 ) -> Result<(Vec<BatchSpec>, Oid, u64), XetError> {
     let xet_file_hash = file.metadata.file_hash;
@@ -106,7 +132,9 @@ async fn prepare_file(
         .metadata_ext
         .as_ref()
         .ok_or(XetError::MissingMetadataExt(xet_file_hash))?;
-    let expected_sha256 = Oid::from_bytes(metadata_ext.sha256.as_bytes()).map_err(|err| {
+    // hf_xet stores the digest with `Sha256::from_be_bytes`, so the canonical
+    // sha256 hex is `hex()`, not the in-memory byte order.
+    let expected_sha256 = Oid::from_hex(metadata_ext.sha256.hex()).map_err(|err| {
         XetError::BadShard(format!(
             "file {xet_file_hash} carries an invalid sha256: {err}"
         ))

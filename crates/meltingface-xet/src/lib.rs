@@ -23,8 +23,8 @@ pub use error::XetError;
 pub use ingest::{ingest_shard, IngestedFile};
 pub use store::{ShardStore, XetLimits, XorbHandle, XorbStore};
 pub use token::{
-    XetScope, XetTokenClaims, XetTokenResponse, XetTokens, CAS_URL_HEADER, TOKEN_EXPIRATION_HEADER,
-    XET_ACCESS_TOKEN_HEADER, XET_TOKEN_PREFIX,
+    XetScope, XetTokenClaims, XetTokenResponse, XetTokens, CAS_URL_HEADER, MAX_TOKEN_LEN,
+    TOKEN_EXPIRATION_HEADER, XET_ACCESS_TOKEN_HEADER, XET_TOKEN_PREFIX,
 };
 
 /// Content-addressed 256-bit hash used by the Xet formats.
