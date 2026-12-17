@@ -10,6 +10,8 @@
 pub mod app;
 pub mod auth;
 pub mod error;
+pub mod git_http;
+pub mod lfs;
 pub mod repo_info;
 pub mod resolve;
 pub mod route;
