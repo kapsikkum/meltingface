@@ -10,11 +10,13 @@
 pub mod app;
 pub mod auth;
 pub mod error;
+pub mod list;
 pub mod repo_info;
 pub mod resolve;
 pub mod route;
 pub mod state;
 pub mod util;
+pub mod whoami;
 
 pub use app::router;
 pub use error::ApiError;

@@ -15,10 +15,12 @@ use uuid::Uuid;
 
 use crate::auth::AuthActor;
 use crate::error::{json_error, method_not_allowed, not_implemented, X_REQUEST_ID};
+use crate::list;
 use crate::repo_info;
 use crate::resolve;
 use crate::route::{self, Route};
 use crate::state::AppState;
+use crate::whoami;
 
 /// Build the M1 router. `state` must already have been constructed by the
 /// binary; the router itself is `Clone` and cheap.
@@ -77,10 +79,13 @@ async fn dispatch(
                 repo_info::handle(&state, &actor, repo_type, &id, revision.as_ref(), query).await
             }
         }
-        Route::RepoList { repo_type } => not_implemented(&format!(
-            "GET /api/{} listing (repo search/filter/pagination)",
-            repo_type.api_segment()
-        )),
+        Route::RepoList { repo_type } => {
+            if let Some(response) = guard(&method, &GET_OR_HEAD) {
+                response
+            } else {
+                list::handle(&state, &actor, repo_type, query).await
+            }
+        }
         Route::Tree { .. } => not_implemented("GET /api/{t}/{repo}/tree/{rev} (file listing)"),
         Route::PathsInfo { .. } => not_implemented("POST /api/{t}/{repo}/paths-info/{rev}"),
         Route::Refs { .. } => not_implemented("GET /api/{t}/{repo}/refs"),
@@ -91,9 +96,18 @@ async fn dispatch(
         Route::GitRpc { .. } => not_implemented("POST /{repo}.git/git-{upload,receive}-pack"),
         Route::LfsBatch { .. } => not_implemented("POST /{repo}.git/info/lfs/objects/batch"),
         Route::LfsLocksVerify { .. } => not_implemented("POST /{repo}.git/info/lfs/locks/verify"),
-        Route::UnsupportedApi { action } => {
-            not_implemented(&format!("GET|POST /api/{action} (later milestone)"))
-        }
+        Route::UnsupportedApi { action } => match action.as_str() {
+            // `whoami-v2` is the current shape; `/api/whoami` is the legacy
+            // alias and answers the same body.
+            "whoami" | "whoami-v2" => {
+                if let Some(response) = guard(&method, &GET_ONLY) {
+                    response
+                } else {
+                    whoami::handle(&state, &actor, &headers).await
+                }
+            }
+            _ => not_implemented(&format!("GET|POST /api/{action} (later milestone)")),
+        },
         Route::Unsupported { action, .. } => {
             not_implemented(&format!("repo action {action:?} (M3 write surface)"))
         }
@@ -104,6 +118,7 @@ async fn dispatch(
 }
 
 static GET_OR_HEAD: [Method; 2] = [Method::GET, Method::HEAD];
+static GET_ONLY: [Method; 1] = [Method::GET];
 
 /// `None` when the method is allowed, else a `405` response.
 fn guard(method: &Method, allowed: &'static [Method]) -> Option<Response> {
