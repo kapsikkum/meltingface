@@ -725,6 +725,14 @@ async fn lfs_refs_and_gc() {
         db.list_repo_lfs_oids(&repo.id).await.expect("oids"),
         vec![oid.clone()]
     );
+    assert!(db
+        .repo_references_lfs_oid(&repo.id, &oid)
+        .await
+        .expect("references"));
+    assert!(!db
+        .repo_references_lfs_oid(&repo.id, &"d".repeat(64))
+        .await
+        .expect("does not reference"));
     assert_eq!(
         db.list_repo_lfs_objects(&repo.id)
             .await

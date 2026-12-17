@@ -199,6 +199,11 @@ pub async fn batch(
     id: &RepoId,
     body: Body,
 ) -> Response {
+    let repo = match load(state, actor, repo_type, id, Action::Read).await {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+
     let bytes = match axum::body::to_bytes(body, BATCH_BODY_LIMIT).await {
         Ok(bytes) => bytes,
         Err(_) => {
@@ -235,10 +240,6 @@ pub async fn batch(
         }
     }
 
-    let repo = match load(state, actor, repo_type, id, Action::Read).await {
-        Ok(repo) => repo,
-        Err(response) => return response,
-    };
     let referenced = match referenced_oids(state, &repo).await {
         Ok(oids) => oids,
         Err(response) => return response,
@@ -322,13 +323,15 @@ pub async fn object(
     let Ok(oid) = Oid::from_hex(oid) else {
         return lfs_error(StatusCode::NOT_FOUND, "Object does not exist");
     };
-    match referenced_oids(state, &repo).await {
-        Ok(referenced) => {
-            if !referenced.contains(oid.as_str()) {
-                return lfs_error(StatusCode::NOT_FOUND, "Object does not exist");
-            }
-        }
-        Err(response) => return response,
+    match state
+        .hub
+        .db
+        .repo_references_lfs_oid(&repo.id, oid.as_str())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return lfs_error(StatusCode::NOT_FOUND, "Object does not exist"),
+        Err(err) => return lfs_hf_error(db_error(err)),
     }
 
     let size = match state.hub.store.size(&oid).await {

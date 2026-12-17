@@ -18,6 +18,7 @@
 //! `updated_at`.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -145,13 +146,12 @@ pub async fn rpc(
     };
 
     let smart_http::RpcProcess { stdout, exit } = process;
-    let stream = ReaderStream::with_capacity(stdout, STREAM_BUFFER);
-    let mut response = Response::new(Body::from_stream(stream));
-    *response.headers_mut() = result_headers(service);
 
-    // Reap the child (and run the post-push indexing) once the body is done.
-    // Dropping the stream closes git's stdout, so a client disconnect still
-    // lets the child exit.
+    // Reap the child and run the post-push indexing in a task that owns the
+    // push lock, so it completes even if the client disconnects. The response
+    // body does not end until it is done (`AfterDone`): when `git push`
+    // returns, the database already reflects the push.
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let hub = Arc::clone(&state.hub);
     tokio::spawn(async move {
         let _guard = guard;
@@ -166,8 +166,12 @@ pub async fn rpc(
                 tracing::warn!(repo = %repo.id, service = service.header_name(), error = %err, "git service failed");
             }
         }
+        let _ = done_tx.send(());
     });
 
+    let stream = ReaderStream::with_capacity(AfterDone::new(stdout, done_rx), STREAM_BUFFER);
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.headers_mut() = result_headers(service);
     response
 }
 
@@ -252,6 +256,43 @@ pub fn result_headers(service: smart_http::Service) -> HeaderMap {
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     headers
+}
+
+/// Passes `inner` through and, at its EOF, waits for `done` before reporting EOF.
+struct AfterDone<R> {
+    inner: R,
+    done: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl<R> AfterDone<R> {
+    fn new(inner: R, done: tokio::sync::oneshot::Receiver<()>) -> Self {
+        Self {
+            inner,
+            done: Some(done),
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for AfterDone<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) if buf.filled().len() == before => {}
+            other => return other,
+        }
+        if let Some(done) = this.done.as_mut() {
+            match Pin::new(done).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(_) => this.done = None,
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// `AsyncRead` over an axum request body, so `service_rpc` can stream it into

@@ -238,3 +238,39 @@ def test_list_models_author(melt, api):
     assert MODEL in ids
     # legacy single-segment repo has no namespace author
     assert LEGACY not in ids
+
+
+def test_list_models_filter_tag_and_pagination(melt, api):
+    info = api.model_info(MODEL)
+    assert info.tags
+    tag = info.tags[0]
+    ids = {m.id for m in api.list_models(filter=tag)}
+    assert MODEL in ids
+    assert not {m.id for m in api.list_models(filter="no-such-tag-xyz")}
+    # Tag filter applies before paging: limit=1 must still find the tagged repo.
+    assert [m.id for m in api.list_models(filter=tag, author="acme", limit=1)] == [MODEL]
+
+
+def test_list_models_link_header_pagination(melt):
+    import requests
+
+    first = requests.get(
+        "{}/api/models".format(melt.endpoint), params={"limit": 1, "sort": "createdAt"}
+    )
+    assert first.status_code == 200
+    assert len(first.json()) == 1
+    nxt = first.links.get("next", {}).get("url")
+    assert nxt, "a full page must advertise rel=next"
+    second = requests.get(nxt)
+    assert second.status_code == 200
+    assert second.json()[0]["id"] != first.json()[0]["id"]
+    # direction=asc reverses the whole ordering, not just one page.
+    asc = requests.get(
+        "{}/api/models".format(melt.endpoint),
+        params={"limit": 100, "sort": "createdAt", "direction": "asc"},
+    ).json()
+    desc = requests.get(
+        "{}/api/models".format(melt.endpoint),
+        params={"limit": 100, "sort": "createdAt", "direction": "-1"},
+    ).json()
+    assert [m["id"] for m in asc] == [m["id"] for m in reversed(desc)]

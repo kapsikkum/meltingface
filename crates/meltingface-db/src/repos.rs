@@ -410,7 +410,12 @@ impl Db {
             let desc = *natural_desc != filter.ascending;
             qb.push(*expr).push(if desc { " DESC, " } else { " ASC, " });
         }
-        qb.push("r.id");
+        // Tiebreaker flips too, so `ascending` is the exact reverse of the default order.
+        qb.push(if filter.ascending {
+            "r.id DESC"
+        } else {
+            "r.id ASC"
+        });
 
         qb.push(" LIMIT ")
             .push_bind(filter.effective_limit())

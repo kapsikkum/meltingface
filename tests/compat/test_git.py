@@ -27,7 +27,19 @@ def git_env() -> dict[str, str]:
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_ASKPASS": "true",
             "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,  # no credential helpers / user config
             "GIT_LFS_SKIP_SMUDGE": "",  # never inherit from the outer shell
+            # Equivalent of `git lfs install`, injected per process so the
+            # test does not depend on (or touch) any user/system git config.
+            "GIT_CONFIG_COUNT": "4",
+            "GIT_CONFIG_KEY_0": "filter.lfs.clean",
+            "GIT_CONFIG_VALUE_0": "git-lfs clean -- %f",
+            "GIT_CONFIG_KEY_1": "filter.lfs.smudge",
+            "GIT_CONFIG_VALUE_1": "git-lfs smudge -- %f",
+            "GIT_CONFIG_KEY_2": "filter.lfs.process",
+            "GIT_CONFIG_VALUE_2": "git-lfs filter-process",
+            "GIT_CONFIG_KEY_3": "filter.lfs.required",
+            "GIT_CONFIG_VALUE_3": "true",
         }
     )
     return env
