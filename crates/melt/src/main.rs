@@ -3,12 +3,16 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::Context;
-use axum::routing::get;
-use axum::Router;
 use clap::{Args, Parser, Subcommand};
+use meltingface_api::AppState;
+use meltingface_auth::AuthConfig;
 use meltingface_core::{Config, RepoId, RepoType};
+use meltingface_service::Hub;
+use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
+use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 /// Exit code used by subcommands that are not implemented yet.
@@ -29,7 +33,7 @@ struct Cli {
 enum Command {
     /// Run the HTTP server.
     Serve(ServeArgs),
-    /// Import an existing bare git+LFS repository.
+    /// Import an existing git+LFS repository.
     Import(ImportArgs),
     /// Administrative user, token, and organization commands.
     Admin,
@@ -68,7 +72,7 @@ struct ImportArgs {
     /// Repository id to create, e.g. `namespace/name` or `gpt2`.
     #[arg(long = "as", value_parser = parse_repo_id)]
     as_repo: RepoId,
-    /// Path to the source bare repository.
+    /// Path to the source git repository (working tree or bare).
     path: PathBuf,
 }
 
@@ -91,7 +95,7 @@ fn main() -> ExitCode {
 async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Serve(args) => serve(args).await,
-        Command::Import(args) => import(args),
+        Command::Import(args) => import(args).await,
         Command::Admin => not_implemented("admin"),
         Command::Mirror => not_implemented("mirror"),
         Command::Gc => not_implemented("gc"),
@@ -117,7 +121,25 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("creating data directory {}", config.data_dir.display()))?;
 
-    let app = Router::new().route("/healthz", get(healthz));
+    // Opening the hub creates the data layout and runs migrations.
+    let hub = Arc::new(
+        Hub::open(&config)
+            .await
+            .context("opening the data directory")?,
+    );
+    let public_url = config
+        .public_url
+        .clone()
+        .unwrap_or_else(|| format!("http://{}", config.listen));
+    let state = Arc::new(AppState::new(hub, public_url, AuthConfig::default()));
+
+    let app = meltingface_api::router(state)
+        // Propagate an inbound request id (or the one we generate) onto the
+        // response; `X-Request-Id` is what `HfHubHTTPError.request_id` shows.
+        .layer(PropagateRequestIdLayer::x_request_id())
+        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+        .layer(TraceLayer::new_for_http());
+
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("binding {}", config.listen))?;
@@ -133,18 +155,31 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn import(args: ImportArgs) -> anyhow::Result<()> {
-    // Validate the requested values before reporting that the work is pending.
+async fn import(args: ImportArgs) -> anyhow::Result<()> {
     let repo_type = RepoType::parse(&args.repo_type)
         .ok_or_else(|| anyhow::anyhow!("invalid repository type {:?}", args.repo_type))?;
-    eprintln!(
-        "not implemented: melt import {} {} from {} (data dir {})",
-        repo_type,
-        args.as_repo,
+
+    // Import talks to the SQLite database directly (WAL keeps a concurrently
+    // running `melt serve` safe); it never needs the HTTP listener.
+    let mut config =
+        Config::load(None).map_err(|err| anyhow::anyhow!("loading configuration: {err}"))?;
+    config.data_dir = args.data_dir.clone();
+    let hub = Hub::open(&config)
+        .await
+        .context("opening the data directory")?;
+
+    let repo = hub
+        .import_repo(repo_type, &args.as_repo, &args.path)
+        .await
+        .with_context(|| format!("importing {} as {}", args.path.display(), args.as_repo))?;
+
+    println!(
+        "imported {} as {} ({})",
         args.path.display(),
-        args.data_dir.display()
+        repo.full_id(),
+        repo.repo_type
     );
-    std::process::exit(i32::from(NOT_IMPLEMENTED));
+    Ok(())
 }
 
 fn not_implemented(name: &str) -> anyhow::Result<()> {
@@ -158,10 +193,6 @@ fn init_tracing() {
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
-}
-
-async fn healthz() -> &'static str {
-    "ok"
 }
 
 async fn shutdown_signal() {
