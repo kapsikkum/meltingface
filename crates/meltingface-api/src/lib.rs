@@ -12,6 +12,8 @@ pub mod app;
 pub mod auth;
 pub mod commits;
 pub mod error;
+pub mod git_http;
+pub mod lfs;
 pub mod list;
 pub mod paths_info;
 pub mod refs;

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use axum::body::Bytes;
+use axum::body::{to_bytes, Body};
 use axum::extract::State;
 use axum::response::Response;
 use axum::routing::get;
@@ -22,7 +22,7 @@ use crate::resolve;
 use crate::route::{self, Route};
 use crate::state::AppState;
 use crate::whoami;
-use crate::{commits, paths_info, refs, tree};
+use crate::{commits, git_http, lfs, paths_info, refs, tree};
 
 /// Build the M1 router. `state` must already have been constructed by the
 /// binary; the router itself is `Clone` and cheap.
@@ -43,7 +43,7 @@ async fn dispatch(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let request_id = headers
         .get(X_REQUEST_ID)
@@ -109,7 +109,12 @@ async fn dispatch(
             if let Some(response) = guard(&method, &POST_ONLY) {
                 response
             } else {
-                paths_info::handle(&state, &actor, repo_type, &id, &revision, &body).await
+                match to_bytes(body, MAX_JSON_BODY).await {
+                    Ok(bytes) => {
+                        paths_info::handle(&state, &actor, repo_type, &id, &revision, &bytes).await
+                    }
+                    Err(_) => json_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"),
+                }
             }
         }
         Route::Refs { repo_type, id } => {
@@ -130,12 +135,45 @@ async fn dispatch(
                 commits::handle(&state, &actor, repo_type, &id, &revision, &uri).await
             }
         }
-        Route::GitInfoRefs { .. } => {
-            not_implemented("GET /{repo}.git/info/refs (smart-HTTP advertisement)")
+        Route::GitInfoRefs { repo_type, id } => {
+            if let Some(response) = guard(&method, &GET_OR_HEAD) {
+                response
+            } else {
+                git_http::info_refs(&state, &actor, &headers, query, repo_type, &id).await
+            }
         }
-        Route::GitRpc { .. } => not_implemented("POST /{repo}.git/git-{upload,receive}-pack"),
-        Route::LfsBatch { .. } => not_implemented("POST /{repo}.git/info/lfs/objects/batch"),
-        Route::LfsLocksVerify { .. } => not_implemented("POST /{repo}.git/info/lfs/locks/verify"),
+        Route::GitRpc {
+            repo_type,
+            id,
+            service,
+        } => {
+            if let Some(response) = guard(&method, &POST_ONLY) {
+                response
+            } else {
+                git_http::rpc(&state, &actor, &headers, repo_type, &id, service, body).await
+            }
+        }
+        Route::LfsBatch { repo_type, id } => {
+            if let Some(response) = guard(&method, &POST_ONLY) {
+                response
+            } else {
+                lfs::batch(&state, &actor, &headers, repo_type, &id, body).await
+            }
+        }
+        Route::LfsLocksVerify { repo_type, id } => {
+            if let Some(response) = guard(&method, &GET_OR_POST) {
+                response
+            } else {
+                lfs::locks(&state, &actor, &method, repo_type, &id).await
+            }
+        }
+        Route::LfsObject { repo_type, id, oid } => {
+            if let Some(response) = guard(&method, &GET_OR_HEAD) {
+                response
+            } else {
+                lfs::object(&state, &actor, &method, &headers, repo_type, &id, &oid).await
+            }
+        }
         Route::UnsupportedApi { action } => match action.as_str() {
             // `whoami-v2` is the current shape; `/api/whoami` is the legacy
             // alias and answers the same body.
@@ -160,6 +198,10 @@ async fn dispatch(
 static GET_OR_HEAD: [Method; 2] = [Method::GET, Method::HEAD];
 static POST_ONLY: [Method; 1] = [Method::POST];
 static GET_ONLY: [Method; 1] = [Method::GET];
+static GET_OR_POST: [Method; 2] = [Method::GET, Method::POST];
+
+/// Cap for buffered JSON/form bodies. Git RPC bodies are streamed, never buffered.
+const MAX_JSON_BODY: usize = 16 * 1024 * 1024;
 
 /// `None` when the method is allowed, else a `405` response.
 fn guard(method: &Method, allowed: &'static [Method]) -> Option<Response> {
