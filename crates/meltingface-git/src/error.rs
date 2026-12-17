@@ -2,8 +2,8 @@
 
 use meltingface_core::HfError;
 
-/// Wrap a [`gix`] error as an internal error.
-pub(crate) fn gix_error(err: gix::Error) -> HfError {
+/// Wrap a git library error as an internal error.
+pub(crate) fn gix_error(err: impl std::fmt::Display) -> HfError {
     HfError::Internal(anyhow::anyhow!("git: {}", err))
 }
 

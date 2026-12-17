@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use meltingface_core::HfError;
-use meltingface_git::{EntryKind, GitRepo, Service, Signature};
+use meltingface_git::{EntryKind, GitRepo, RefExpect, Service, Signature};
 use meltingface_store::{LfsPointer, Oid};
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -406,7 +406,13 @@ async fn builds_commits() {
         .put_lfs("model.bin", &pointer())
         .expect("put lfs");
     let first = builder
-        .commit(author(), committer(), "initial", "main", None)
+        .commit(
+            author(),
+            committer(),
+            "initial",
+            "main",
+            RefExpect::CurrentTip,
+        )
         .await
         .expect("commit");
     assert!(!first.no_change);
@@ -455,7 +461,7 @@ async fn builds_commits() {
             committer(),
             "copy and delete",
             "main",
-            Some(&first.commit),
+            RefExpect::MustMatch(first.commit.clone()),
         )
         .await
         .expect("second commit");
@@ -499,7 +505,7 @@ async fn builds_commits() {
             committer(),
             "delete folder",
             "main",
-            Some(&second.commit),
+            RefExpect::MustMatch(second.commit.clone()),
         )
         .await
         .expect("third commit");
@@ -524,7 +530,7 @@ async fn builds_commits() {
             committer(),
             "no changes",
             "main",
-            Some(&third.commit),
+            RefExpect::MustMatch(third.commit.clone()),
         )
         .await
         .expect("empty commit");
@@ -553,7 +559,13 @@ async fn builds_commits() {
         .expect("put");
     assert!(matches!(
         builder
-            .commit(author(), committer(), "stale", "main", Some(&first.commit))
+            .commit(
+                author(),
+                committer(),
+                "stale",
+                "main",
+                RefExpect::MustMatch(first.commit.clone()),
+            )
             .await,
         Err(HfError::PreconditionFailed(_))
     ));
@@ -562,22 +574,46 @@ async fn builds_commits() {
     let builder = repo.commit_builder(Some(&third.commit));
     assert!(matches!(
         builder
-            .commit(author(), committer(), "recreate", "main", None)
+            .commit(
+                author(),
+                committer(),
+                "recreate",
+                "main",
+                RefExpect::MustNotExist,
+            )
             .await,
         Err(HfError::PreconditionFailed(_))
     ));
 
     // Deleting something that does not exist.
-    let mut builder = repo.commit_builder(Some(&third.commit));
-    assert!(matches!(
-        builder.delete_file("missing.txt"),
-        Err(HfError::EntryNotFound)
-    ));
-    let mut builder = repo.commit_builder(Some(&third.commit));
-    assert!(matches!(
-        builder.delete_folder("copied.txt"),
-        Err(HfError::EntryNotFound)
-    ));
+    for (folder, name) in [
+        (false, "missing.txt"),
+        (true, "copied.txt"),
+        (false, "no/dir/x"),
+    ] {
+        let mut builder = repo.commit_builder(Some(&third.commit));
+        if folder {
+            builder.delete_folder(name).expect("queue delete");
+        } else {
+            builder.delete_file(name).expect("queue delete");
+        }
+        assert!(
+            matches!(
+                builder
+                    .commit(
+                        author(),
+                        committer(),
+                        "bad delete",
+                        "scratch",
+                        RefExpect::MustNotExist
+                    )
+                    .await,
+                Err(HfError::EntryNotFound)
+            ),
+            "{name}"
+        );
+    }
+    assert!(!git_ok(&path, &["rev-parse", "--verify", "-q", "scratch"]));
 
     // Refresh the handle and read the tree back through the object API.
     let repo = GitRepo::open(&path).expect("reopen");
@@ -599,7 +635,13 @@ async fn builds_commits() {
         .put_file("pr.txt", b"pr\n".to_vec())
         .expect("put pr");
     builder
-        .commit(author(), committer(), "pr", "refs/pr/1", None)
+        .commit(
+            author(),
+            committer(),
+            "pr",
+            "refs/pr/1",
+            RefExpect::MustNotExist,
+        )
         .await
         .expect("commit to pull ref");
     let refs = repo.list_refs().await.expect("refs");

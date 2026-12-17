@@ -96,10 +96,11 @@ impl GitRepo {
     /// Open an existing repository at `path`.
     ///
     /// Accepts a bare repository directory or a work tree directory containing
-    /// `.git`. Parent directories are not searched.
+    /// `.git`. Parent directories are not searched. Does blocking I/O, but only
+    /// reads the repository configuration.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, HfError> {
         let path = path.into();
-        gix::open(path.as_path()).map_err(gix_error)?;
+        open_repo(path.as_path())?;
         Ok(Self {
             path: Arc::new(path),
         })
@@ -134,7 +135,7 @@ impl GitRepo {
     {
         let path = Arc::clone(&self.path);
         tokio::task::spawn_blocking(move || {
-            let repo = gix::open(path.as_path()).map_err(gix_error)?;
+            let repo = open_repo(path.as_path())?;
             f(&repo)
         })
         .await
@@ -211,8 +212,11 @@ impl GitRepo {
         let name = name.to_owned();
         let start = start_sha.to_owned();
         self.with_repo(move |repo| {
+            validate_short_name(&name)?;
             let oid = lookup_commit(repo, &start)?;
             let full = format!("refs/heads/{name}");
+            // gix treats "must not exist" as satisfied when the reference already
+            // has the new value, so check first to report that as a conflict.
             if refs::ref_target(repo, &full)?.is_some() {
                 return Err(HfError::Conflict(format!("branch {name} already exists")));
             }
@@ -225,6 +229,7 @@ impl GitRepo {
                 &signature,
                 "branch create",
             )
+            .map_err(|err| exists_as_conflict(err, "branch", &name))
         })
         .await
     }
@@ -233,10 +238,8 @@ impl GitRepo {
     pub async fn delete_branch(&self, name: &str) -> Result<(), HfError> {
         let name = name.to_owned();
         self.with_repo(move |repo| {
+            validate_short_name(&name).map_err(|_| HfError::EntryNotFound)?;
             let full = format!("refs/heads/{name}");
-            if refs::ref_target(repo, &full)?.is_none() {
-                return Err(HfError::EntryNotFound);
-            }
             let signature = crate::Signature::now(SERVER_NAME, SERVER_EMAIL);
             refs::delete_ref(repo, &full, &signature)
         })
@@ -248,8 +251,11 @@ impl GitRepo {
         let name = name.to_owned();
         let sha = sha.to_owned();
         self.with_repo(move |repo| {
+            validate_short_name(&name)?;
             let oid = lookup_commit(repo, &sha)?;
             let full = format!("refs/tags/{name}");
+            // gix treats "must not exist" as satisfied when the reference already
+            // has the new value, so check first to report that as a conflict.
             if refs::ref_target(repo, &full)?.is_some() {
                 return Err(HfError::Conflict(format!("tag {name} already exists")));
             }
@@ -262,6 +268,7 @@ impl GitRepo {
                 &signature,
                 "tag create",
             )
+            .map_err(|err| exists_as_conflict(err, "tag", &name))
         })
         .await
     }
@@ -270,10 +277,8 @@ impl GitRepo {
     pub async fn delete_tag(&self, name: &str) -> Result<(), HfError> {
         let name = name.to_owned();
         self.with_repo(move |repo| {
+            validate_short_name(&name).map_err(|_| HfError::EntryNotFound)?;
             let full = format!("refs/tags/{name}");
-            if refs::ref_target(repo, &full)?.is_none() {
-                return Err(HfError::EntryNotFound);
-            }
             let signature = crate::Signature::now(SERVER_NAME, SERVER_EMAIL);
             refs::delete_ref(repo, &full, &signature)
         })
@@ -364,6 +369,40 @@ pub(crate) fn validate_rev(rev: &str) -> Result<(), HfError> {
     Ok(())
 }
 
+/// Validate a branch or tag name that is about to be created or deleted.
+///
+/// Stricter than git: names must also be acceptable to [`resolve_rev`], so a
+/// created ref can always be addressed again.
+fn validate_short_name(name: &str) -> Result<(), HfError> {
+    if name == "HEAD" {
+        return Err(HfError::BadRequest("invalid ref name \"HEAD\"".into()));
+    }
+    validate_rev(name).map_err(|_| HfError::BadRequest(format!("invalid ref name {name:?}")))?;
+    gix::refs::FullName::try_from(format!("refs/heads/{name}"))
+        .map_err(|_| HfError::BadRequest(format!("invalid ref name {name:?}")))?;
+    Ok(())
+}
+
+fn exists_as_conflict(err: HfError, what: &str, name: &str) -> HfError {
+    match err {
+        HfError::PreconditionFailed(_) => {
+            HfError::Conflict(format!("{what} {name} already exists"))
+        }
+        other => other,
+    }
+}
+
+/// Open a repository without consulting the environment or user and system
+/// configuration, and wait for contended reference locks long enough for
+/// concurrent writers to queue up instead of failing.
+pub(crate) fn open_repo(path: &Path) -> Result<gix::Repository, HfError> {
+    let options = gix::open::Options::isolated().config_overrides([
+        "core.filesRefLockTimeout=10000",
+        "core.packedRefsTimeout=10000",
+    ]);
+    gix::open_opts(path, options).map_err(gix_error)
+}
+
 fn is_sha1_hex(rev: &str) -> bool {
     rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -373,15 +412,19 @@ pub(crate) fn resolve_rev_sync(repo: &gix::Repository, rev: &str) -> Result<Reso
 
     if is_sha1_hex(rev) {
         if let Ok(oid) = ObjectId::from_hex(rev.as_bytes()) {
-            match repo.try_find_object(oid).map_err(gix_error)? {
-                Some(object) if object.kind == gix::objs::Kind::Commit => {
-                    return Ok(ResolvedRev {
-                        commit: oid.to_string(),
-                        ref_name: None,
-                    })
-                }
-                Some(_) => return Err(HfError::RevisionNotFound),
-                None => {}
+            if let Some(object) = repo.try_find_object(oid).map_err(gix_error)? {
+                let commit = match object.kind {
+                    gix::objs::Kind::Commit => oid,
+                    gix::objs::Kind::Tag => match object.peel_to_kind(gix::objs::Kind::Commit) {
+                        Ok(peeled) => peeled.id,
+                        Err(_) => return Err(HfError::RevisionNotFound),
+                    },
+                    _ => return Err(HfError::RevisionNotFound),
+                };
+                return Ok(ResolvedRev {
+                    commit: commit.to_string(),
+                    ref_name: None,
+                });
             }
         }
     }
@@ -420,8 +463,9 @@ pub(crate) fn lookup_commit(repo: &gix::Repository, rev: &str) -> Result<ObjectI
 /// Split and validate a repository-relative path.
 ///
 /// The empty string is the root. `..`, `.`, empty segments, a leading or
-/// trailing `/`, and control characters are rejected with
-/// [`HfError::EntryNotFound`].
+/// trailing `/`, and NUL are rejected with [`HfError::EntryNotFound`]. Other
+/// control characters are legal in git trees and therefore accepted here; the
+/// commit builder applies stricter rules to paths it writes.
 pub(crate) fn path_components(path: &str) -> Result<Vec<&str>, HfError> {
     if path.is_empty() {
         return Ok(Vec::new());
@@ -434,12 +478,43 @@ pub(crate) fn path_components(path: &str) -> Result<Vec<&str>, HfError> {
         if segment.is_empty() || segment == "." || segment == ".." {
             return Err(HfError::EntryNotFound);
         }
-        if segment.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        if segment.as_bytes().contains(&0) {
             return Err(HfError::EntryNotFound);
         }
         out.push(segment);
     }
     Ok(out)
+}
+
+/// Find the entry at `components` below `tree`, never descending into
+/// anything but trees (submodules and files end the walk).
+pub(crate) fn lookup_path(
+    repo: &gix::Repository,
+    tree: &gix::Tree<'_>,
+    components: &[&str],
+) -> Result<Option<(GitEntryKind, ObjectId)>, HfError> {
+    let mut current = tree.clone();
+    for (index, name) in components.iter().enumerate() {
+        let mut found = None;
+        for item in current.iter() {
+            let entry = item.map_err(gix_error)?;
+            if entry.filename().as_ref() as &[u8] == name.as_bytes() {
+                found = Some((entry.mode().kind(), entry.oid().to_owned()));
+                break;
+            }
+        }
+        let Some((kind, oid)) = found else {
+            return Ok(None);
+        };
+        if index + 1 == components.len() {
+            return Ok(Some((kind, oid)));
+        }
+        if kind != GitEntryKind::Tree {
+            return Ok(None);
+        }
+        current = repo.find_tree(oid).map_err(gix_error)?;
+    }
+    Ok(None)
 }
 
 pub(crate) fn kind_from_git(kind: GitEntryKind) -> EntryKind {
@@ -492,13 +567,21 @@ fn make_tree_entry(
     })
 }
 
+/// Trees nested deeper than this are not walked, to bound recursion on
+/// hostile repositories.
+pub(crate) const MAX_WALK_DEPTH: usize = 512;
+
 fn walk_tree(
     repo: &gix::Repository,
     tree: &gix::Tree<'_>,
     prefix: &str,
     recursive: bool,
+    depth: usize,
     out: &mut Vec<TreeEntry>,
 ) -> Result<(), HfError> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(internal("walk tree", "directory nesting too deep"));
+    }
     for item in tree.iter() {
         let entry = item.map_err(gix_error)?;
         let git_kind = entry.mode().kind();
@@ -512,7 +595,7 @@ fn walk_tree(
         out.push(make_tree_entry(repo, path.clone(), git_kind, oid)?);
         if recursive && git_kind == GitEntryKind::Tree {
             let subtree = repo.find_tree(oid).map_err(gix_error)?;
-            walk_tree(repo, &subtree, &path, true, out)?;
+            walk_tree(repo, &subtree, &path, true, depth + 1, out)?;
         }
     }
     Ok(())
@@ -531,12 +614,8 @@ fn list_tree_sync(
     let components = path_components(path)?;
     let mut prefix = String::new();
     if !components.is_empty() {
-        let entry = tree
-            .lookup_entry(components.iter().copied())
-            .map_err(gix_error)?
-            .ok_or(HfError::EntryNotFound)?;
-        let git_kind = entry.mode().kind();
-        let oid = entry.oid().to_owned();
+        let (git_kind, oid) =
+            lookup_path(repo, &tree, &components)?.ok_or(HfError::EntryNotFound)?;
         prefix = components.join("/");
         if git_kind != GitEntryKind::Tree {
             return Ok(vec![make_tree_entry(repo, prefix, git_kind, oid)?]);
@@ -545,7 +624,7 @@ fn list_tree_sync(
     }
 
     let mut out = Vec::new();
-    walk_tree(repo, &tree, &prefix, recursive, &mut out)?;
+    walk_tree(repo, &tree, &prefix, recursive, 0, &mut out)?;
     Ok(out)
 }
 
@@ -557,16 +636,8 @@ fn get_entry_sync(repo: &gix::Repository, rev: &str, path: &str) -> Result<TreeE
     let oid = lookup_commit(repo, rev)?;
     let commit = repo.find_commit(oid).map_err(gix_error)?;
     let tree = commit.tree().map_err(gix_error)?;
-    let entry = tree
-        .lookup_entry(components.iter().copied())
-        .map_err(gix_error)?
-        .ok_or(HfError::EntryNotFound)?;
-    make_tree_entry(
-        repo,
-        components.join("/"),
-        entry.mode().kind(),
-        entry.oid().to_owned(),
-    )
+    let (kind, oid) = lookup_path(repo, &tree, &components)?.ok_or(HfError::EntryNotFound)?;
+    make_tree_entry(repo, components.join("/"), kind, oid)
 }
 
 fn read_blob_sync(
@@ -575,21 +646,22 @@ fn read_blob_sync(
     max_bytes: Option<usize>,
 ) -> Result<Vec<u8>, HfError> {
     let oid = ObjectId::from_hex(oid_hex.as_bytes()).map_err(|_| HfError::EntryNotFound)?;
-    let mut object = repo
-        .try_find_object(oid)
+    let header = repo
+        .try_find_header(oid)
         .map_err(gix_error)?
         .ok_or(HfError::EntryNotFound)?;
-    if object.kind != gix::objs::Kind::Blob {
+    if header.kind() != gix::objs::Kind::Blob {
         return Err(HfError::EntryNotFound);
     }
     if let Some(cap) = max_bytes {
-        if object.data.len() > cap {
+        if header.size() > cap as u64 {
             return Err(HfError::BadRequest(format!(
                 "blob {oid_hex} is {} bytes, above the {cap} byte limit",
-                object.data.len()
+                header.size()
             )));
         }
     }
+    let mut object = repo.find_object(oid).map_err(gix_error)?;
     Ok(std::mem::take(&mut object.data))
 }
 
@@ -677,8 +749,9 @@ fn log_sync(
             }
         }
         index += 1;
-        match commit.parent_ids().next() {
-            Some(parent) => oid = parent.detach(),
+        let next = commit.parent_ids().next().map(|parent| parent.detach());
+        match next {
+            Some(parent) => oid = parent,
             None => break,
         }
     }

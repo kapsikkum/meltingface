@@ -8,8 +8,9 @@ use std::path::Path;
 use std::process::Stdio;
 
 use meltingface_core::HfError;
-use tokio::io::{AsyncRead, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, ChildStdout, Command};
+use tokio::task::JoinHandle;
 
 use crate::error::internal;
 
@@ -79,10 +80,12 @@ pub async fn advertise_refs_with(
     cmd.arg(service.cli_name())
         .arg("--stateless-rpc")
         .arg("--advertise-refs")
+        .arg("--")
         .arg(repo_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     apply_env(&mut cmd, git_protocol)?;
 
     let output = cmd
@@ -102,26 +105,51 @@ pub async fn advertise_refs_with(
     Ok(body)
 }
 
-/// A running `git <service> --stateless-rpc` process and its stdout stream.
+/// A running `git <service> --stateless-rpc` process.
+///
+/// Split it with a destructuring `let`: stream [`stdout`](Self::stdout) to the
+/// HTTP client, then await [`RpcExit::wait`] to reap the child. Dropping the
+/// child without waiting kills it.
 pub struct RpcProcess {
     /// Child stdout, to be streamed back to the HTTP client.
     pub stdout: ChildStdout,
-    /// The child process, for reaping.
-    pub child: Child,
+    /// Handle to wait for the child and collect its diagnostics.
+    pub exit: RpcExit,
 }
 
-impl RpcProcess {
-    /// Wait for the child and map a non-zero exit to an internal error.
+/// Completion handle of an [`RpcProcess`].
+pub struct RpcExit {
+    child: Child,
+    stdin_task: JoinHandle<Option<String>>,
+    stderr_task: JoinHandle<String>,
+}
+
+impl RpcExit {
+    /// Wait for the child.
+    ///
+    /// A non-zero exit, or a request body that could not be decoded, is
+    /// returned as an internal error carrying git's stderr (at most
+    /// [`STDERR_LIMIT`] bytes).
     pub async fn wait(mut self) -> Result<(), HfError> {
         let status = self
             .child
             .wait()
             .await
             .map_err(|err| internal("wait git", err))?;
+        let stderr = self.stderr_task.await.unwrap_or_default();
+        let body_error = if self.stdin_task.is_finished() {
+            self.stdin_task.await.ok().flatten()
+        } else {
+            self.stdin_task.abort();
+            None
+        };
+        if let Some(err) = body_error {
+            return Err(HfError::BadRequest(format!("request body: {err}")));
+        }
         if !status.success() {
             return Err(HfError::Internal(anyhow::anyhow!(
-                "git exited with {}",
-                status
+                "git exited with {status}: {}",
+                stderr.trim()
             )));
         }
         Ok(())
@@ -130,12 +158,14 @@ impl RpcProcess {
 
 /// Start `git <service> --stateless-rpc` and stream `body` into its stdin.
 ///
-/// `gzip` decodes a `Content-Encoding: gzip` request body on the fly.
-/// `git_protocol` is forwarded as `GIT_PROTOCOL` after validation (only
-/// `version=<digit>` is accepted).
+/// The body is written by a separate task while the caller reads stdout, so
+/// requests and responses of any size flow without deadlock. `gzip` decodes a
+/// `Content-Encoding: gzip` request body on the fly. `git_protocol` is
+/// forwarded as `GIT_PROTOCOL` after validation (only `version=<digit>` is
+/// accepted).
 ///
-/// The caller owns [`RpcProcess::stdout`] and must await
-/// [`RpcProcess::wait`] (or otherwise reap the child) afterwards.
+/// The caller must read [`RpcProcess::stdout`] to the end (or drop it) and
+/// await [`RpcExit::wait`].
 pub async fn service_rpc<R>(
     repo_path: &Path,
     service: Service,
@@ -150,10 +180,12 @@ where
     apply_server_config(&mut cmd);
     cmd.arg(service.cli_name())
         .arg("--stateless-rpc")
+        .arg("--")
         .arg(repo_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     apply_env(&mut cmd, git_protocol.as_deref())?;
 
     let mut child = cmd
@@ -163,26 +195,63 @@ where
         .stdin
         .take()
         .ok_or_else(|| internal("git service", "stdin pipe missing"))?;
-
-    tokio::spawn(async move {
-        let mut body = body;
-        if gzip {
-            let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(
-                tokio::io::BufReader::new(body),
-            );
-            let _ = tokio::io::copy(&mut decoder, &mut stdin).await;
-        } else {
-            let _ = tokio::io::copy(&mut body, &mut stdin).await;
-        }
-        let _ = stdin.shutdown().await;
-    });
-
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| internal("git service", "stdout pipe missing"))?;
-    Ok(RpcProcess { stdout, child })
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| internal("git service", "stderr pipe missing"))?;
+
+    let stdin_task = tokio::spawn(async move {
+        let mut body = body;
+        let result = if gzip {
+            let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(
+                tokio::io::BufReader::new(body),
+            );
+            tokio::io::copy(&mut decoder, &mut stdin).await
+        } else {
+            tokio::io::copy(&mut body, &mut stdin).await
+        };
+        // Closing stdin tells git the request is complete. A broken pipe means
+        // git already stopped reading, which its exit status reports.
+        let _ = stdin.shutdown().await;
+        match result {
+            Ok(_) => None,
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => None,
+            Err(err) => Some(err.to_string()),
+        }
+    });
+
+    // Always drain stderr so git never blocks on a full pipe; keep the head.
+    let stderr_task = tokio::spawn(async move {
+        let mut kept = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let room = STDERR_LIMIT.saturating_sub(kept.len());
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+        }
+        String::from_utf8_lossy(&kept).into_owned()
+    });
+
+    Ok(RpcProcess {
+        stdout,
+        exit: RpcExit {
+            child,
+            stdin_task,
+            stderr_task,
+        },
+    })
 }
+
+/// Most stderr bytes kept for error reports.
+pub const STDERR_LIMIT: usize = 16 * 1024;
 
 /// Server policy that must hold for every spawned service.
 fn apply_server_config(cmd: &mut Command) {
@@ -194,15 +263,18 @@ fn apply_server_config(cmd: &mut Command) {
 
 /// Clear the environment except what `git` needs to run, and validate the
 /// forwarded protocol version.
+///
+/// No user or system configuration is read: a shared, predictable `HOME` would
+/// let another local user plant a config that runs commands.
 fn apply_env(cmd: &mut Command, git_protocol: Option<&str>) -> Result<(), HfError> {
     cmd.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("PATH", path);
     }
-    let home = std::env::temp_dir().join("meltingface-git-home");
-    let _ = std::fs::create_dir_all(&home);
-    cmd.env("HOME", &home);
+    cmd.env("HOME", "/nonexistent");
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
 
     if let Some(protocol) = git_protocol {
