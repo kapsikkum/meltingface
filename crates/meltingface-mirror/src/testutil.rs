@@ -24,7 +24,7 @@ use meltingface_store::Oid;
 use reqwest::header::{HeaderName, ACCEPT, AUTHORIZATION, CONTENT_TYPE, RANGE};
 use reqwest::Url;
 use sha2::{Digest, Sha256};
-use tokio::net::SocketAddr;
+use std::net::SocketAddr;
 
 /// One recorded upstream request.
 #[derive(Debug, Clone)]
@@ -36,6 +36,7 @@ pub(crate) struct Recorded {
     pub content_type: Option<String>,
     pub accept: Option<String>,
     pub body: String,
+    pub headers: Vec<(String, String)>,
 }
 
 /// Configurable mock Hub.
@@ -50,6 +51,7 @@ pub(crate) struct Mock {
     fail_first: AtomicUsize,
     retry_after: AtomicU64,
     force_200: AtomicBool,
+    bad_content_range: AtomicBool,
     redirect: Mutex<Option<String>>,
 }
 
@@ -66,6 +68,7 @@ impl Mock {
             fail_first: AtomicUsize::new(0),
             retry_after: AtomicU64::new(0),
             force_200: AtomicBool::new(false),
+            bad_content_range: AtomicBool::new(false),
             redirect: Mutex::new(None),
         }
     }
@@ -126,6 +129,11 @@ impl Mock {
     /// Ignore `Range` and always answer with the full body.
     pub(crate) fn set_force_200(&self, force: bool) {
         self.force_200.store(force, Ordering::SeqCst);
+    }
+
+    /// Answer ranged requests with a 206 whose `Content-Range` starts at 0.
+    pub(crate) fn set_bad_content_range(&self, bad: bool) {
+        self.bad_content_range.store(bad, Ordering::SeqCst);
     }
 
     /// Answer `/redirect` with a 302 to `target`.
@@ -271,6 +279,16 @@ async fn dispatch(State(mock): State<Arc<Mock>>, request: Request) -> Response {
         content_type: header(request.headers(), CONTENT_TYPE),
         accept: header(request.headers(), ACCEPT),
         body: String::new(),
+        headers: request
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    value.to_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect(),
     };
     let body = to_bytes(request.into_body(), 1 << 20)
         .await
@@ -317,11 +335,16 @@ async fn dispatch(State(mock): State<Arc<Mock>>, request: Request) -> Response {
     }
 
     let content = mock.content();
-    serve_bytes(range, &content, mock.force_200.load(Ordering::SeqCst))
+    serve_bytes(
+        range,
+        &content,
+        mock.force_200.load(Ordering::SeqCst),
+        mock.bad_content_range.load(Ordering::SeqCst),
+    )
 }
 
 /// Serve `bytes` honouring a `Range: bytes=N-` request header.
-fn serve_bytes(range: Option<String>, bytes: &[u8], force_200: bool) -> Response {
+fn serve_bytes(range: Option<String>, bytes: &[u8], force_200: bool, bad_range: bool) -> Response {
     let total = bytes.len();
     if !force_200 {
         if let Some(start) = range
@@ -332,7 +355,8 @@ fn serve_bytes(range: Option<String>, bytes: &[u8], force_200: bool) -> Response
         {
             if start < total {
                 let body = bytes[start..].to_vec();
-                let content_range = format!("bytes {start}-{}/{total}", total - 1);
+                let first = if bad_range { 0 } else { start };
+                let content_range = format!("bytes {first}-{}/{total}", total - 1);
                 return reply(206, &[("content-range", content_range)], body);
             }
             return reply(

@@ -15,12 +15,24 @@
 //!   rather than relying on it.
 //! * Redirect targets must be `https`, unless the target origin is allowlisted
 //!   verbatim (an operator may run an internal plain-HTTP mirror).
+//! * DNS rebinding: [`UpstreamClient::check_target`] resolves before the
+//!   request, but a hostile resolver could answer differently when reqwest
+//!   resolves again. The client therefore installs [`GuardedResolver`], which
+//!   refuses non-public addresses for every host that is not allowlisted *at
+//!   connect time*, so the address that is checked is the address that is used.
+//!   Proxies are disabled for the same reason (a proxy resolves on its own).
+//! * Headers attached by the upstream to a presigned URL (LFS `action.header`)
+//!   are only sent to the origin they were issued for, never to a redirect
+//!   target on another origin.
 
-use std::net::IpAddr;
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use meltingface_core::{RepoId, RepoType, Revision};
 use meltingface_store::Oid;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderMap, ACCEPT, CONTENT_TYPE, LOCATION, RANGE, RETRY_AFTER};
 use reqwest::{Response, StatusCode, Url};
 use secrecy::ExposeSecret;
@@ -28,7 +40,7 @@ use serde::de::DeserializeOwned;
 
 use crate::download::DownloadSource;
 use crate::error::{MirrorError, MirrorResult};
-use crate::net::{is_forbidden_ip, split_rel_path};
+use crate::net::{is_forbidden_ip, split_rel_path, Origin};
 use crate::upstream::{LfsBatchItem, LfsBatchResponse, RepoInfo, UpstreamConfig};
 
 /// Media type required by the Git LFS batch API.
@@ -48,11 +60,18 @@ impl UpstreamClient {
     /// Build a client from a validated config.
     pub fn new(cfg: UpstreamConfig) -> MirrorResult<Self> {
         cfg.validate()?;
+        let trusted_hosts = cfg
+            .allowlist
+            .iter()
+            .map(|origin| origin.host().to_owned())
+            .collect();
         let http = reqwest::Client::builder()
             .user_agent(cfg.user_agent.clone())
             .connect_timeout(cfg.connect_timeout)
             .read_timeout(cfg.read_timeout)
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(GuardedResolver { trusted_hosts }))
             .build()?;
         Ok(Self { http, cfg })
     }
@@ -140,6 +159,9 @@ impl UpstreamClient {
     /// `{endpoint}/api/{models|datasets}/{repo}/...`.
     pub fn api_url(&self, ty: RepoType, repo: &RepoId, tail: &[&str]) -> MirrorResult<Url> {
         let mut segments = vec!["api".to_owned()];
+        if ty == RepoType::Model {
+            segments.push("models".to_owned());
+        }
         segments.extend(Self::repo_segments(ty, repo));
         segments.extend(tail.iter().map(|segment| (*segment).to_owned()));
         self.url_for(&segments)
@@ -258,6 +280,7 @@ impl UpstreamClient {
     ) -> MirrorResult<Response> {
         let mut current = url.clone();
         let mut hops = 0usize;
+        let issued_for = Origin::from_url(url);
 
         // The first hop may already be off-endpoint (an LFS presigned URL on a
         // CDN host), so it gets the same treatment as a redirect target.
@@ -265,8 +288,13 @@ impl UpstreamClient {
 
         loop {
             let mut request = self.http.get(current.clone());
-            for (name, value) in headers {
-                request = request.header(name.as_str(), value.as_str());
+            if issued_for
+                .as_ref()
+                .is_some_and(|origin| origin.matches(&current))
+            {
+                for (name, value) in headers {
+                    request = request.header(name.as_str(), value.as_str());
+                }
             }
             if let Some(start) = range_start {
                 request = request.header(RANGE, format!("bytes={start}-"));
@@ -323,41 +351,27 @@ impl UpstreamClient {
                 reason: format!("scheme {:?} is not https", to.scheme()),
             });
         }
-        let Some(host) = to.host_str() else {
-            return Err(MirrorError::RedirectBlocked {
-                url: to.to_string(),
-                reason: "redirect target has no host".to_owned(),
-            });
-        };
         let port = to.port_or_known_default().unwrap_or(443);
-
-        // Literal addresses do not need a DNS round trip.
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return check_ip(to, ip);
-        }
-
-        let addrs =
-            tokio::net::lookup_host((host, port))
-                .await
-                .map_err(|err| MirrorError::Decode {
-                    message: format!("DNS lookup for redirect target {host} failed: {err}"),
-                })?;
-        let mut resolved = 0usize;
-        for addr in addrs {
-            resolved += 1;
-            if is_forbidden_ip(addr.ip()) {
+        let host = match to.host() {
+            Some(url::Host::Ipv4(ip)) => return check_ip(to, IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => return check_ip(to, IpAddr::V6(ip)),
+            Some(url::Host::Domain(domain)) => domain,
+            None => {
                 return Err(MirrorError::RedirectBlocked {
                     url: to.to_string(),
-                    reason: format!("{host} resolves to non-public address {}", addr.ip()),
+                    reason: "redirect target has no host".to_owned(),
                 });
             }
-        }
-        if resolved == 0 {
-            return Err(MirrorError::RedirectBlocked {
-                url: to.to_string(),
-                reason: format!("{host} did not resolve"),
-            });
-        }
+        };
+
+        let addrs =
+            resolve_public(host, port)
+                .await
+                .map_err(|err| MirrorError::RedirectBlocked {
+                    url: to.to_string(),
+                    reason: err.to_string(),
+                })?;
+        debug_assert!(!addrs.is_empty());
         Ok(())
     }
 
@@ -369,6 +383,43 @@ impl UpstreamClient {
         let bytes = response.bytes().await?;
         serde_json::from_slice(&bytes).map_err(|err| MirrorError::Decode {
             message: format!("{url}: {err}"),
+        })
+    }
+}
+
+/// Resolve `host` and fail unless every address is public.
+async fn resolve_public(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::other(format!("{host} did not resolve")));
+    }
+    if let Some(bad) = addrs.iter().find(|addr| is_forbidden_ip(addr.ip())) {
+        return Err(std::io::Error::other(format!(
+            "{host} resolves to non-public address {}",
+            bad.ip()
+        )));
+    }
+    Ok(addrs)
+}
+
+/// DNS resolver used by the HTTP client: hosts that are not allowlisted must
+/// resolve exclusively to public addresses, checked at connect time.
+struct GuardedResolver {
+    trusted_hosts: HashSet<String>,
+}
+
+impl Resolve for GuardedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let trusted = self.trusted_hosts.contains(&host.to_ascii_lowercase());
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = if trusted {
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect()
+            } else {
+                resolve_public(&host, 0).await?
+            };
+            let addrs: Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
         })
     }
 }
@@ -560,5 +611,84 @@ mod tests {
             "unexpected path"
         );
         assert_eq!(request.method, "GET");
+    }
+
+    #[tokio::test]
+    async fn check_target_blocks_non_public_literals() {
+        let client = client();
+        for bad in [
+            "https://127.0.0.1/x",
+            "https://[::1]/x",
+            "https://[::ffff:127.0.0.1]/x",
+            "https://[::ffff:7f00:1]/x",
+            "https://0.0.0.0/x",
+            "https://224.0.0.1/x",
+            "https://[ff02::1]/x",
+            "https://100.64.0.1/x",
+            "https://[fc00::1]/x",
+            "https://[fe80::1]/x",
+            "https://169.254.169.254/latest/meta-data",
+            "https://2130706433/x",
+            "https://0x7f.1/x",
+            "http://8.8.8.8/x",
+        ] {
+            let url = Url::parse(bad).expect("url");
+            let error = client.check_target(&url).await.expect_err(bad);
+            assert!(
+                matches!(error, MirrorError::RedirectBlocked { .. }),
+                "{bad}: {error:?}"
+            );
+        }
+        client
+            .check_target(&Url::parse("https://8.8.8.8/x").expect("url"))
+            .await
+            .expect("public literal");
+        client
+            .check_target(&Url::parse("https://huggingface.co/x").expect("url"))
+            .await
+            .expect("allowlisted origin needs no DNS");
+    }
+
+    #[tokio::test]
+    async fn names_resolving_to_loopback_are_blocked() {
+        let client = client();
+        let url = Url::parse("https://localhost/x").expect("url");
+        let error = client.check_target(&url).await.expect_err("localhost");
+        assert!(
+            matches!(error, MirrorError::RedirectBlocked { .. }),
+            "{error:?}"
+        );
+        assert!(resolve_public("localhost", 443).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn token_is_not_sent_across_a_redirect_to_another_origin() {
+        use std::sync::Arc;
+
+        use crate::testutil::{serve, Mock};
+
+        let first = Arc::new(Mock::new(vec![1u8; 16]));
+        let second = Arc::new(Mock::new(vec![1u8; 16]));
+        let first_addr = serve(first.clone()).await;
+        let second_addr = serve(second.clone()).await;
+        first.set_redirect(format!("http://{second_addr}/cdn/x"));
+
+        let endpoint = format!("http://{first_addr}");
+        let other = format!("http://{second_addr}");
+        let cfg = UpstreamConfig::with_allowlist(&endpoint, &[endpoint.as_str(), other.as_str()])
+            .expect("config")
+            .with_token(Some(secrecy::SecretString::from("hf_tok".to_owned())));
+        let client = UpstreamClient::new(cfg).expect("client");
+        let response = client
+            .fetch(&first.url("/redirect"), &[], None, true)
+            .await
+            .expect("fetch");
+        assert!(response.status().is_success());
+
+        assert_eq!(
+            first.requests()[0].authorization.as_deref(),
+            Some("Bearer hf_tok")
+        );
+        assert_eq!(second.requests()[0].authorization, None);
     }
 }

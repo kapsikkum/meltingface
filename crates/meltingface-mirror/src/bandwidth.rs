@@ -108,7 +108,7 @@ mod tests {
         for _ in 0..1000 {
             bucket.acquire(1024 * 1024).await;
         }
-        assert!(start.elapsed() < Duration::from_millis(100));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]

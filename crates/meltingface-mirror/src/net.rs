@@ -133,10 +133,10 @@ fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
         || ip.is_multicast()            // 224/4
         || ip.is_unspecified()          // 0.0.0.0
         || octets[0] == 0               // 0/8 "this network"
-        || octets[0] == 127             // spelled out for clarity
         || (octets[0] == 100 && (64..=127).contains(&octets[1])) // CGNAT 100.64/10
         || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0) // IETF 192.0.0/24
         || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2) // TEST-NET-1
+        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99) // 6to4 relay anycast
         || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)) // 198.18/15
         || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100) // TEST-NET-2
         || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113) // TEST-NET-3
@@ -147,11 +147,30 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return true;
     }
-    let segments = ip.segments();
-    (segments[0] & 0xfe00) == 0xfc00            // ULA fc00::/7
-        || (segments[0] & 0xffc0) == 0xfe80     // link-local fe80::/10
-        || (segments[0] == 0x2001 && segments[1] == 0x0db8) // documentation
-        || (segments[0] == 0x0064 && segments[1] == 0xff9b) // NAT64 64:ff9b::/96
+    let s = ip.segments();
+    // IPv4-compatible `::a.b.c.d` (deprecated) and the whole ::/96 block.
+    if s[..6].iter().all(|segment| *segment == 0) {
+        return true;
+    }
+    // 6to4 `2002:AABB:CCDD::/48` embeds an IPv4 address.
+    if s[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (s[1] >> 8) as u8,
+            (s[1] & 0xff) as u8,
+            (s[2] >> 8) as u8,
+            (s[2] & 0xff) as u8,
+        );
+        if is_forbidden_v4(embedded) {
+            return true;
+        }
+    }
+    (s[0] & 0xfe00) == 0xfc00                       // ULA fc00::/7
+        || (s[0] & 0xffc0) == 0xfe80                // link-local fe80::/10
+        || (s[0] & 0xffc0) == 0xfec0                // site-local fec0::/10 (deprecated)
+        || (s[0] == 0x2001 && s[1] == 0x0000)       // Teredo 2001::/32
+        || (s[0] == 0x2001 && s[1] == 0x0db8)       // documentation
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // discard 100::/64
+        || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 64:ff9b::/32 (incl. local-use /48)
 }
 
 #[cfg(test)]
@@ -211,12 +230,37 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:10.1.2.3",
             "2001:db8::1",
+            "224.0.0.1",
+            "239.255.255.250",
+            "255.255.255.255",
+            "ff02::1",
+            "ff0e::1",
+            "::ffff:0.0.0.0",
+            "::ffff:100.64.0.1",
+            "::ffff:169.254.169.254",
+            "::127.0.0.1",
+            "2002:7f00:1::1",
+            "2002:0a00:1::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "fec0::1",
+            "febf::1",
+            "64:ff9b::7f00:1",
         ] {
             let ip: IpAddr = ip.parse().expect("ip");
             assert!(is_forbidden_ip(ip), "{ip} should be forbidden");
         }
 
-        for ip in ["1.1.1.1", "8.8.8.8", "140.82.121.3", "2606:4700::1111"] {
+        for ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.32.0.1",
+            "140.82.121.3",
+            "2606:4700::1111",
+            "2002:0808:0808::1",
+            "::ffff:8.8.8.8",
+        ] {
             let ip: IpAddr = ip.parse().expect("ip");
             assert!(!is_forbidden_ip(ip), "{ip} should be allowed");
         }

@@ -13,7 +13,12 @@
 //! Credentials never appear in `argv` (readable via `ps`/`/proc/<pid>/cmdline`).
 //! The token is injected as `http.extraHeader` through git's
 //! `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` environment
-//! mechanism, which keeps it in `environ` (same-uid only) instead.
+//! mechanism, which keeps it in `environ` (same-uid only) instead. The header
+//! is scoped to the remote's origin (`http.<origin>/.extraHeader`) so a redirect
+//! to another host never receives it, it is only configured for the `fetch`
+//! invocation, and any occurrence in captured output is redacted. The child
+//! environment is cleared (no proxy, askpass, or config variables leak in) and
+//! only `http`/`https` transports are allowed (plus `file` in tests).
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -166,10 +171,11 @@ pub async fn git_mirror_fetch_with(
     remote_url: &reqwest::Url,
     options: &GitFetchOptions,
 ) -> MirrorResult<GitFetchReport> {
+    check_remote(remote_url, options)?;
     tokio::fs::create_dir_all(local_bare_path).await?;
     let initialized = !local_bare_path.join("HEAD").exists();
     if initialized {
-        let mut command = base_command(options);
+        let mut command = base_command(options, None);
         command
             .arg("init")
             .arg("--bare")
@@ -183,7 +189,7 @@ pub async fn git_mirror_fetch_with(
     } else {
         options.refspecs.clone()
     };
-    let mut command = base_command(options);
+    let mut command = base_command(options, Some(remote_url));
     command
         .arg("--git-dir")
         .arg(local_bare_path)
@@ -222,7 +228,7 @@ pub async fn promote_staging_with(
 ) -> MirrorResult<PromoteReport> {
     validate_branch_name(default_branch)?;
 
-    let mut command = base_command(options);
+    let mut command = base_command(options, None);
     command
         .arg("--git-dir")
         .arg(local_bare_path)
@@ -260,7 +266,44 @@ pub async fn promote_staging_with(
     branches.sort();
     tags.sort();
 
-    let mut command = base_command(options);
+    // Check before touching any ref: a failed promotion must change nothing.
+    if !branches.iter().any(|branch| branch == default_branch) {
+        return Err(MirrorError::Git {
+            op: "promote",
+            message: format!(
+                "default branch {default_branch:?} was not fetched; available: {branches:?}"
+            ),
+        });
+    }
+
+    // Branches and tags deleted upstream must disappear locally too.
+    let mut command = base_command(options, None);
+    command
+        .arg("--git-dir")
+        .arg(local_bare_path)
+        .arg("for-each-ref")
+        .arg("--format=%(refname)")
+        .arg("refs/heads/")
+        .arg("refs/tags/");
+    let current = run(command, "for-each-ref", options).await?;
+    for refname in current.lines().map(str::trim) {
+        let kept = if let Some(name) = refname.strip_prefix("refs/heads/") {
+            branches
+                .binary_search_by(|branch| branch.as_str().cmp(name))
+                .is_ok()
+        } else if let Some(name) = refname.strip_prefix("refs/tags/") {
+            tags.binary_search_by(|tag| tag.as_str().cmp(name)).is_ok()
+        } else {
+            continue;
+        };
+        if !kept {
+            updates.push_str(&format!("delete {refname}\n"));
+        }
+    }
+
+    // One `update-ref --stdin` without explicit transaction verbs applies every
+    // line atomically when stdin closes.
+    let mut command = base_command(options, None);
     command
         .arg("--git-dir")
         .arg(local_bare_path)
@@ -268,17 +311,7 @@ pub async fn promote_staging_with(
         .arg("--stdin");
     run_with_stdin(command, updates, "update-ref", options).await?;
 
-    if !branches.iter().any(|branch| branch == default_branch) {
-        return Err(MirrorError::Git {
-            op: "promote",
-            message: format!(
-                "default branch {default_branch:?} was not fetched; available: {:?}",
-                branches
-            ),
-        });
-    }
-
-    let mut command = base_command(options);
+    let mut command = base_command(options, None);
     command
         .arg("--git-dir")
         .arg(local_bare_path)
@@ -300,7 +333,7 @@ pub async fn rev_parse(
     revision: &str,
     options: &GitFetchOptions,
 ) -> MirrorResult<String> {
-    let mut command = base_command(options);
+    let mut command = base_command(options, None);
     command
         .arg("--git-dir")
         .arg(local_bare_path)
@@ -319,9 +352,9 @@ pub async fn rev_parse(
     Ok(sha)
 }
 
-/// Build the git command with a scrubbed environment and the token passed as
-/// env-provided config.
-fn base_command(options: &GitFetchOptions) -> Command {
+/// Build the git command with a scrubbed environment. The token is attached
+/// only when `auth_scope` (the remote URL it is for) is given.
+fn base_command(options: &GitFetchOptions, auth_scope: Option<&reqwest::Url>) -> Command {
     let mut command = Command::new(&options.git_bin);
     command.env_clear();
     command.env("GIT_TERMINAL_PROMPT", "0");
@@ -329,6 +362,14 @@ fn base_command(options: &GitFetchOptions) -> Command {
     command.env("GIT_CONFIG_GLOBAL", null_device());
     command.env("GIT_LFS_SKIP_SMUDGE", "1");
     command.env("LC_ALL", "C");
+    command.env(
+        "GIT_ALLOW_PROTOCOL",
+        if options.allow_file_transport {
+            "http:https:file"
+        } else {
+            "http:https"
+        },
+    );
     command.kill_on_drop(true);
     for passthrough in ["PATH", "HOME"] {
         if let Some(value) = std::env::var_os(passthrough) {
@@ -337,13 +378,12 @@ fn base_command(options: &GitFetchOptions) -> Command {
     }
 
     let mut config: Vec<(String, String)> = options.extra_config.clone();
-    if let Some(token) = &options.token {
+    if let (Some(token), Some(scope)) = (&options.token, auth_scope) {
         config.push((
-            "http.extraHeader".to_owned(),
+            format!("http.{}.extraHeader", header_scope(scope)),
             format!("Authorization: Bearer {}", token.expose_secret()),
         ));
-        // Reset any credential helper inherited from the environment; we never
-        // want git to fall back to a stored credential for a different host.
+        // Never fall back to a stored credential for the remote.
         config.push(("credential.helper".to_owned(), String::new()));
     }
     if options.allow_file_transport {
@@ -357,6 +397,47 @@ fn base_command(options: &GitFetchOptions) -> Command {
         }
     }
     command
+}
+
+/// `scheme://host[:port]/` prefix for a URL-scoped git config key.
+fn header_scope(url: &reqwest::Url) -> String {
+    let mut scope = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+    if let Some(port) = url.port() {
+        scope.push_str(&format!(":{port}"));
+    }
+    scope.push('/');
+    scope
+}
+
+/// Refuse remotes that would put credentials in argv or use a transport other
+/// than http(s) (`ext::`, `ssh://`, `file://` unless enabled for tests).
+fn check_remote(url: &reqwest::Url, options: &GitFetchOptions) -> MirrorResult<()> {
+    let scheme_ok = match url.scheme() {
+        "http" | "https" => true,
+        "file" => options.allow_file_transport,
+        _ => false,
+    };
+    if !scheme_ok {
+        return Err(MirrorError::Config(format!(
+            "git remote scheme {:?} is not allowed",
+            url.scheme()
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(MirrorError::Config(
+            "git remote URL must not embed credentials".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn redact(text: String, options: &GitFetchOptions) -> String {
+    match &options.token {
+        Some(token) if !token.expose_secret().is_empty() => {
+            text.replace(token.expose_secret(), "<redacted>")
+        }
+        _ => text,
+    }
 }
 
 async fn run(
@@ -374,7 +455,7 @@ async fn run(
             op,
             message: format!("timed out after {:?}", options.timeout),
         })??;
-    finish(op, output)
+    finish(op, output, options)
 }
 
 async fn run_with_stdin(
@@ -389,8 +470,10 @@ async fn run_with_stdin(
         .stderr(Stdio::piped());
     let mut child = command.spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).await?;
-        stdin.shutdown().await?;
+        // A write error means git exited early; its own message is more useful.
+        if stdin.write_all(input.as_bytes()).await.is_ok() {
+            let _ = stdin.shutdown().await;
+        }
     }
     let output = tokio::time::timeout(options.timeout, child.wait_with_output())
         .await
@@ -398,10 +481,14 @@ async fn run_with_stdin(
             op,
             message: format!("timed out after {:?}", options.timeout),
         })??;
-    finish(op, output)
+    finish(op, output, options)
 }
 
-fn finish(op: &'static str, output: std::process::Output) -> MirrorResult<String> {
+fn finish(
+    op: &'static str,
+    output: std::process::Output,
+    options: &GitFetchOptions,
+) -> MirrorResult<String> {
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !stderr.trim().is_empty() {
@@ -411,6 +498,7 @@ fn finish(op: &'static str, output: std::process::Output) -> MirrorResult<String
         text.push_str(stderr.trim_end());
         text.push('\n');
     }
+    let text = redact(text, options);
     if !output.status.success() {
         return Err(MirrorError::Git {
             op,
@@ -429,6 +517,8 @@ fn validate_branch_name(branch: &str) -> MirrorResult<()> {
         || branch.starts_with('/')
         || branch.ends_with('/')
         || branch.starts_with('.')
+        || branch.starts_with('-')
+        || branch.contains(char::is_control)
         || branch.contains("..")
         || branch.contains("//")
         || branch.contains(char::is_whitespace)
@@ -440,6 +530,10 @@ fn validate_branch_name(branch: &str) -> MirrorResult<()> {
         || branch.contains('*')
         || branch.contains('[')
         || branch.contains("@{")
+        || branch.ends_with('.')
+        || branch.contains("/.")
+        || branch.contains(".lock/")
+        || branch == "@"
         || branch.ends_with(".lock");
     if invalid {
         return Err(MirrorError::Config(format!(
@@ -479,6 +573,8 @@ mod tests {
         let status = StdCommand::new("git")
             .args(args)
             .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Test")
@@ -492,7 +588,8 @@ mod tests {
     fn token_never_appears_in_argv() {
         let options = GitFetchOptions::new()
             .with_token(Some(SecretString::from("hf_super_secret".to_owned())));
-        let command = base_command(&options);
+        let remote = reqwest::Url::parse("https://huggingface.co/acme/tiny").expect("url");
+        let command = base_command(&options, Some(&remote));
         let argv: Vec<String> = command
             .as_std()
             .get_args()
@@ -511,7 +608,8 @@ mod tests {
     fn env_carries_the_bearer_config() {
         let options =
             GitFetchOptions::new().with_token(Some(SecretString::from("hf_token".to_owned())));
-        let command = base_command(&options);
+        let remote = reqwest::Url::parse("https://huggingface.co/acme/tiny").expect("url");
+        let command = base_command(&options, Some(&remote));
         let envs = command.as_std().get_envs().collect::<Vec<_>>();
         let value = |key: &str| -> Option<String> {
             envs.iter()
@@ -522,7 +620,7 @@ mod tests {
         assert_eq!(value("GIT_CONFIG_COUNT"), Some("2".to_owned()));
         assert_eq!(
             value("GIT_CONFIG_KEY_0"),
-            Some("http.extraHeader".to_owned())
+            Some("http.https://huggingface.co/.extraHeader".to_owned())
         );
         assert_eq!(
             value("GIT_CONFIG_VALUE_0"),
@@ -640,12 +738,115 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let local = dir.path().join("empty.git");
         let options = GitFetchOptions::new();
-        let mut command = base_command(&options);
+        let mut command = base_command(&options, None);
         command.arg("init").arg("--bare").arg("--quiet").arg(&local);
         run(command, "init", &options).await.expect("init");
         let error = promote_staging_with(&local, "main", &options)
             .await
             .expect_err("nothing to promote");
         assert!(matches!(error, MirrorError::Git { op: "promote", .. }));
+    }
+
+    #[test]
+    fn token_is_only_attached_to_the_scoped_fetch() {
+        let options =
+            GitFetchOptions::new().with_token(Some(SecretString::from("hf_token".to_owned())));
+        let command = base_command(&options, None);
+        let has_auth = command
+            .as_std()
+            .get_envs()
+            .any(|(name, _)| name.to_string_lossy().starts_with("GIT_CONFIG_KEY_"));
+        assert!(
+            !has_auth,
+            "init/update-ref/for-each-ref must not see the token"
+        );
+    }
+
+    #[test]
+    fn remote_urls_are_restricted() {
+        let options = GitFetchOptions::new();
+        for ok in ["https://huggingface.co/a/b", "http://127.0.0.1:8080/a/b"] {
+            check_remote(&reqwest::Url::parse(ok).expect("url"), &options).expect(ok);
+        }
+        for bad in [
+            "ssh://git@example.com/a/b",
+            "file:///tmp/x",
+            "ext::sh -c id",
+            "https://user:pw@huggingface.co/a/b",
+            "https://user@huggingface.co/a/b",
+        ] {
+            if let Ok(url) = reqwest::Url::parse(bad) {
+                assert!(check_remote(&url, &options).is_err(), "{bad}");
+            }
+        }
+        let file = reqwest::Url::parse("file:///tmp/x").expect("url");
+        check_remote(&file, &options.clone().with_file_transport(true)).expect("tests only");
+    }
+
+    #[test]
+    fn token_is_redacted_from_output() {
+        let options =
+            GitFetchOptions::new().with_token(Some(SecretString::from("hf_leaky".to_owned())));
+        let text = redact("fatal: Authorization: Bearer hf_leaky".to_owned(), &options);
+        assert!(!text.contains("hf_leaky"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn promote_prunes_deleted_refs_and_is_all_or_nothing() {
+        if !git_available() {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).expect("work dir");
+        git(&["init", "--quiet", "--initial-branch=main"], &work);
+        std::fs::write(work.join("a"), "a\n").expect("write");
+        git(&["add", "."], &work);
+        git(&["commit", "--quiet", "-m", "one"], &work);
+        git(&["branch", "old"], &work);
+        git(&["tag", "gone"], &work);
+
+        let remote = reqwest::Url::parse(&format!("file://{}", work.join(".git").display()))
+            .expect("file url");
+        let local = dir.path().join("mirror.git");
+        let options = GitFetchOptions::new()
+            .with_file_transport(true)
+            .with_timeout(Duration::from_secs(60));
+        git_mirror_fetch_with(&local, &remote, &options)
+            .await
+            .expect("fetch");
+        promote_staging_with(&local, "main", &options)
+            .await
+            .expect("promote");
+        rev_parse(&local, "refs/heads/old", &options)
+            .await
+            .expect("old promoted");
+
+        git(&["branch", "-D", "old"], &work);
+        git(&["tag", "-d", "gone"], &work);
+        git_mirror_fetch_with(&local, &remote, &options)
+            .await
+            .expect("refetch prunes staging");
+
+        // A missing default branch must not change any ref.
+        let error = promote_staging_with(&local, "nope", &options)
+            .await
+            .expect_err("missing default branch");
+        assert!(matches!(error, MirrorError::Git { op: "promote", .. }));
+        rev_parse(&local, "refs/heads/old", &options)
+            .await
+            .expect("failed promote changed nothing");
+
+        let report = promote_staging_with(&local, "main", &options)
+            .await
+            .expect("promote");
+        assert_eq!(report.branches, vec!["main".to_owned()]);
+        assert!(report.tags.is_empty());
+        assert!(rev_parse(&local, "refs/heads/old", &options).await.is_err());
+        assert!(rev_parse(&local, "refs/tags/gone", &options).await.is_err());
+        rev_parse(&local, "refs/heads/main", &options)
+            .await
+            .expect("main kept");
     }
 }

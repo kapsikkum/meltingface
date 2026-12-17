@@ -176,7 +176,7 @@ impl UpstreamConfig {
     /// Check that the endpoint origin is allowlisted.
     pub fn validate(&self) -> MirrorResult<()> {
         let origin = self.base_origin()?;
-        if self.allowlist.iter().any(|allowed| *allowed == origin) {
+        if self.allowlist.contains(&origin) {
             Ok(())
         } else {
             Err(MirrorError::EndpointNotAllowed {

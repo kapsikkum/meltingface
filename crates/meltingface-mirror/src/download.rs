@@ -12,6 +12,12 @@
 //! 4. Hand the part file to [`BlobStore::put_stream`] as a stream (the store
 //!    re-hashes and atomically renames it), then delete the part file.
 //!
+//! Concurrency: downloads of the same part file (same temp root and oid) are
+//! serialised by a process-wide lock, so two tasks never interleave writes into
+//! one `.part`. The second task finds the blob in the store and returns a cache
+//! hit. Separate processes sharing a temp root are not coordinated; give each
+//! process its own temp root.
+//!
 //! Fallback: the caller passes every source it has for the object (the
 //! presigned LFS batch href first, the resolve URL second). Sources are tried
 //! in order on every attempt, so a dead CDN still completes via `resolve`.
@@ -19,8 +25,9 @@
 //! Retries: exponential backoff (base 1 s, doubling, capped at 60 s, 5
 //! attempts by default) with `Retry-After` from 429/503 taking precedence.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError, Weak};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -46,6 +53,30 @@ pub const DEFAULT_BACKOFF_BASE: Duration = Duration::from_secs(1);
 
 /// Default backoff ceiling.
 pub const DEFAULT_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Longest `Retry-After` we are willing to sit out between attempts.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
+
+type PartLocks = StdMutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>;
+
+static PART_LOCKS: LazyLock<PartLocks> = LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+/// Exclusive, process-wide access to one part file.
+async fn lock_part(part: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut locks = PART_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        match locks.get(part).and_then(Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(part.to_path_buf(), Arc::downgrade(&lock));
+                lock
+            }
+        }
+    };
+    lock.lock_owned().await
+}
 
 /// Read buffer for the verification pass.
 const HASH_BUF: usize = 256 * 1024;
@@ -207,6 +238,16 @@ impl Downloader {
         }
 
         let part = self.part_path(&oid);
+        let _guard = lock_part(&part).await;
+        if store.exists(&oid).await? {
+            return Ok(DownloadReport {
+                oid,
+                size,
+                source: "cache".to_owned(),
+                attempts: 0,
+                resumed_from: 0,
+            });
+        }
         if let Some(parent) = part.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -229,7 +270,10 @@ impl Downloader {
             attempt += 1;
             any_retryable = false;
             for source in sources {
-                match self.try_source(&oid, size, &part, source, progress).await {
+                match self
+                    .try_source(store, &oid, size, &part, source, progress)
+                    .await
+                {
                     Ok(mut report) => {
                         report.attempts = attempt;
                         return Ok(report);
@@ -254,8 +298,7 @@ impl Downloader {
                 break;
             }
 
-            let hint = last.as_ref().and_then(MirrorError::retry_after);
-            let delay = hint.unwrap_or_else(|| self.retry.delay(attempt));
+            let delay = self.retry_delay(attempt, last.as_ref());
             tracing::debug!(
                 oid = %oid,
                 attempt,
@@ -276,25 +319,39 @@ impl Downloader {
         })
     }
 
+    /// Wait before attempt `attempt + 1`: the upstream's `Retry-After` (capped)
+    /// when it sent one, exponential backoff otherwise.
+    fn retry_delay(&self, attempt: u32, last: Option<&MirrorError>) -> Duration {
+        match last.and_then(MirrorError::retry_after) {
+            Some(hint) => hint.min(MAX_RETRY_AFTER),
+            None => self.retry.delay(attempt),
+        }
+    }
+
     /// One attempt against one source.
     async fn try_source(
         &self,
+        store: &dyn BlobStore,
         oid: &Oid,
         size: u64,
         part: &Path,
         source: &DownloadSource,
         progress: Option<&ProgressFn>,
     ) -> MirrorResult<DownloadReport> {
-        let existing = match tokio::fs::metadata(part).await {
+        let mut existing = match tokio::fs::metadata(part).await {
             Ok(meta) => meta.len(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
             Err(err) => return Err(err.into()),
         };
+        if existing > size {
+            tokio::fs::remove_file(part).await?;
+            existing = 0;
+        }
 
         // Complete part file from a previous run: verify instead of re-fetching.
         if existing == size && size > 0 {
             return self
-                .finish(oid, size, part, source.label.clone(), existing)
+                .finish(store, oid, size, part, source.label.clone(), existing)
                 .await;
         }
 
@@ -351,10 +408,30 @@ impl Downloader {
                     source.url
                 )));
             }
+            if let Some(total) = parse_content_range_total(&header) {
+                if total != size {
+                    return Err(MirrorError::Transient(format!(
+                        "{} reports a total of {total} bytes, expected {size}",
+                        source.url
+                    )));
+                }
+            }
             existing
         } else {
             0
         };
+        if response
+            .content_length()
+            .is_some_and(|length| length > size - resumed_from)
+        {
+            if append {
+                let _ = tokio::fs::remove_file(part).await;
+            }
+            return Err(MirrorError::Transient(format!(
+                "{} announced more than the declared {size} bytes",
+                source.url
+            )));
+        }
 
         let mut file = if append {
             tokio::fs::OpenOptions::new()
@@ -399,13 +476,14 @@ impl Downloader {
             )));
         }
 
-        self.finish(oid, size, part, source.label.clone(), resumed_from)
+        self.finish(store, oid, size, part, source.label.clone(), resumed_from)
             .await
     }
 
     /// Verify the finished part file, move it into the store, delete it.
     async fn finish(
         &self,
+        store: &dyn BlobStore,
         oid: &Oid,
         size: u64,
         part: &Path,
@@ -415,6 +493,13 @@ impl Downloader {
         let actual = hash_file(part).await?;
         if &actual != oid {
             let _ = tokio::fs::remove_file(part).await;
+            if resumed_from > 0 {
+                // The corruption may sit in the reused prefix; a clean restart
+                // can still succeed, so let the retry loop try once more.
+                return Err(MirrorError::Transient(format!(
+                    "resumed part file hashed to {actual}, expected {oid}; restarting"
+                )));
+            }
             return Err(MirrorError::HashMismatch {
                 expected: oid.clone(),
                 actual,
@@ -466,6 +551,13 @@ pub async fn hash_file(path: &Path) -> MirrorResult<Oid> {
     Oid::from_hex(hex::encode(hasher.finalize())).map_err(|err| MirrorError::Decode {
         message: format!("invalid digest: {err}"),
     })
+}
+
+/// Parse the total length of `bytes <start>-<end>/<total>` (`*` is unknown).
+fn parse_content_range_total(value: &str) -> Option<u64> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (_range, total) = rest.split_once('/')?;
+    total.trim().parse().ok()
 }
 
 /// Parse the start offset of `bytes <start>-<end>/<total>`.
@@ -540,7 +632,7 @@ mod tests {
 
         let batch = harness
             .client
-            .lfs_batch_download(RepoType::Model, &repo(), &[expected.clone()])
+            .lfs_batch_download(RepoType::Model, &repo(), std::slice::from_ref(&expected))
             .await
             .expect("batch");
         assert_eq!(batch.transfer.as_deref(), Some("basic"));
@@ -624,7 +716,12 @@ mod tests {
 
         let downloader = harness.downloader();
         downloader
-            .download(&harness.store, expected.clone(), &[source.clone()], None)
+            .download(
+                &harness.store,
+                expected.clone(),
+                std::slice::from_ref(&source),
+                None,
+            )
             .await
             .expect("first download");
         let requests_after_first = mock.request_count();
@@ -648,7 +745,7 @@ mod tests {
 
         let batch = harness
             .client
-            .lfs_batch_download(RepoType::Model, &repo(), &[expected.clone()])
+            .lfs_batch_download(RepoType::Model, &repo(), std::slice::from_ref(&expected))
             .await
             .expect("batch request itself succeeds");
         assert_eq!(batch.objects.len(), 1);
@@ -803,6 +900,48 @@ mod tests {
         assert_eq!(mock.request_count(), 1);
     }
 
+    fn fast_retry() -> RetryPolicy {
+        RetryPolicy {
+            max_attempts: 3,
+            base: Duration::from_millis(1),
+            max_delay: Duration::from_millis(5),
+        }
+    }
+
+    #[test]
+    fn retry_after_wins_over_backoff_and_is_capped() {
+        let downloader = Downloader::new(
+            Arc::new(UpstreamClient::new(UpstreamConfig::huggingface()).expect("client")),
+            "/nonexistent",
+        )
+        .with_retry(RetryPolicy {
+            max_attempts: 5,
+            base: Duration::from_secs(1),
+            max_delay: Duration::from_secs(60),
+        });
+        let limited = |secs| MirrorError::RateLimited {
+            url: "https://x".to_owned(),
+            retry_after: Some(Duration::from_secs(secs)),
+        };
+        assert_eq!(
+            downloader.retry_delay(1, Some(&limited(7))),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            downloader.retry_delay(1, Some(&limited(3600))),
+            MAX_RETRY_AFTER
+        );
+        let no_hint = MirrorError::RateLimited {
+            url: "https://x".to_owned(),
+            retry_after: None,
+        };
+        assert_eq!(
+            downloader.retry_delay(3, Some(&no_hint)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(downloader.retry_delay(3, None), Duration::from_secs(4));
+    }
+
     #[tokio::test]
     async fn honours_retry_after_on_429() {
         let bytes = blob_bytes(512);
@@ -813,17 +952,21 @@ mod tests {
         let expected = (oid.clone(), mock.len());
         let source = DownloadSource::new(mock.url("/cdn/x"), "cdn");
 
+        // Backoff is 1 ms, so waiting about a second can only come from the
+        // `Retry-After` header. Only a lower bound is asserted: sleeping never
+        // wakes early, so this cannot flake under load.
         let started = Instant::now();
         let report = harness
             .downloader()
+            .with_retry(fast_retry())
             .download(&harness.store, expected, &[source], None)
             .await
             .expect("download after retry");
-        let elapsed = started.elapsed();
         assert_eq!(report.attempts, 2);
         assert!(
-            elapsed >= Duration::from_millis(900),
-            "Retry-After: 1 should be honoured, waited {elapsed:?}"
+            started.elapsed() >= Duration::from_millis(900),
+            "Retry-After: 1 should be honoured, waited {:?}",
+            started.elapsed()
         );
         assert_eq!(mock.request_count(), 2);
         assert_eq!(
@@ -832,6 +975,176 @@ mod tests {
                 .expect("blob"),
             bytes
         );
+    }
+
+    #[tokio::test]
+    async fn resume_with_wrong_content_range_restarts() {
+        let bytes = blob_bytes(4096);
+        let mock = Arc::new(Mock::new(bytes.clone()));
+        mock.set_bad_content_range(true);
+        let harness = Harness::new(&mock).await;
+        let oid = mock.oid();
+        let expected = (oid.clone(), mock.len());
+        let part = harness.downloader().part_path(&oid);
+        tokio::fs::create_dir_all(part.parent().expect("parent"))
+            .await
+            .expect("part dir");
+        tokio::fs::write(&part, &bytes[..1000]).await.expect("part");
+
+        let source = DownloadSource::new(mock.url("/cdn/x"), "cdn");
+        let report = harness
+            .downloader()
+            .with_retry(fast_retry())
+            .download(&harness.store, expected, &[source], None)
+            .await
+            .expect("restarted download");
+        assert_eq!(report.attempts, 2);
+        assert_eq!(report.resumed_from, 0);
+        let requests = mock.requests();
+        assert_eq!(requests[0].range.as_deref(), Some("bytes=1000-"));
+        assert_eq!(requests[1].range, None, "second attempt starts from zero");
+        assert_eq!(
+            tokio::fs::read(harness.store.path(&oid))
+                .await
+                .expect("blob"),
+            bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_resume_prefix_is_retried_from_scratch() {
+        let bytes = blob_bytes(4096);
+        let mock = Arc::new(Mock::new(bytes.clone()));
+        let harness = Harness::new(&mock).await;
+        let oid = mock.oid();
+        let expected = (oid.clone(), mock.len());
+        let part = harness.downloader().part_path(&oid);
+        tokio::fs::create_dir_all(part.parent().expect("parent"))
+            .await
+            .expect("part dir");
+        tokio::fs::write(&part, vec![0x55; 1000])
+            .await
+            .expect("part");
+
+        let source = DownloadSource::new(mock.url("/cdn/x"), "cdn");
+        let report = harness
+            .downloader()
+            .with_retry(fast_retry())
+            .download(&harness.store, expected, &[source], None)
+            .await
+            .expect("recovered download");
+        assert_eq!(report.attempts, 2);
+        assert_eq!(
+            tokio::fs::read(harness.store.path(&oid))
+                .await
+                .expect("blob"),
+            bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_rejected_and_not_stored() {
+        let bytes = blob_bytes(1024);
+        let mock = Arc::new(Mock::new(bytes.clone()));
+        let mut longer = bytes.clone();
+        longer.extend_from_slice(&[0u8; 512]);
+        mock.set_served(longer);
+        let harness = Harness::new(&mock).await;
+        let oid = mock.oid();
+        let expected = (oid.clone(), mock.len());
+        let source = DownloadSource::new(mock.url("/cdn/x"), "cdn");
+
+        let error = harness
+            .downloader()
+            .with_retry(fast_retry())
+            .download(&harness.store, expected, &[source], None)
+            .await
+            .expect_err("oversized body");
+        assert!(
+            matches!(error, MirrorError::DownloadFailed { .. }),
+            "{error:?}"
+        );
+        assert!(!harness.store.exists(&oid).await.expect("exists"));
+        let part = harness.downloader().part_path(&oid);
+        let size = tokio::fs::metadata(&part)
+            .await
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        assert!(
+            size <= 1024,
+            "never writes past the declared size, wrote {size}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_downloads_of_one_oid_share_one_transfer() {
+        let bytes = blob_bytes(64 * 1024);
+        let mock = Arc::new(Mock::new(bytes.clone()));
+        let harness = Harness::new(&mock).await;
+        let oid = mock.oid();
+        let expected = (oid.clone(), mock.len());
+        let source = DownloadSource::new(mock.url("/cdn/x"), "cdn");
+
+        let downloader = Arc::new(harness.downloader());
+        let store = Arc::new(harness.store);
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let downloader = downloader.clone();
+            let store = store.clone();
+            let expected = expected.clone();
+            let source = source.clone();
+            tasks.push(tokio::spawn(async move {
+                downloader
+                    .download(store.as_ref(), expected, &[source], None)
+                    .await
+            }));
+        }
+        for task in tasks {
+            task.await.expect("join").expect("download");
+        }
+        assert_eq!(mock.request_count(), 1, "later tasks must hit the cache");
+        assert_eq!(
+            tokio::fs::read(store.path(&oid)).await.expect("blob"),
+            bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn presigned_headers_do_not_follow_a_cross_origin_redirect() {
+        let bytes = blob_bytes(128);
+        let first = Arc::new(Mock::new(bytes.clone()));
+        let second = Arc::new(Mock::new(bytes.clone()));
+        let first_addr = serve(first.clone()).await;
+        let second_addr = serve(second.clone()).await;
+        first.set_redirect(format!("http://{second_addr}/cdn/x"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = format!("http://{first_addr}");
+        let other = format!("http://{second_addr}");
+        let cfg = UpstreamConfig::with_allowlist(&endpoint, &[endpoint.as_str(), other.as_str()])
+            .expect("config");
+        let client = Arc::new(UpstreamClient::new(cfg).expect("client"));
+        let store = FsBlobStore::new(dir.path().join("store"))
+            .await
+            .expect("store");
+        let source = DownloadSource::new(first.url("/redirect"), "presigned")
+            .with_headers(vec![("x-amz-signature".to_owned(), "sig".to_owned())]);
+        Downloader::new(client, dir.path().join("tmp"))
+            .download(&store, (first.oid(), first.len()), &[source], None)
+            .await
+            .expect("download");
+
+        let header = |mock: &Mock| {
+            mock.requests()
+                .into_iter()
+                .next()
+                .expect("request")
+                .headers
+                .into_iter()
+                .any(|(name, _)| name == "x-amz-signature")
+        };
+        assert!(header(&first), "headers go to the issuing origin");
+        assert!(!header(&second), "headers must not follow the redirect");
     }
 
     #[tokio::test]
@@ -845,7 +1158,12 @@ mod tests {
         mock.set_redirect("https://10.0.0.1/blob");
         let error = harness
             .downloader()
-            .download(&harness.store, expected.clone(), &[source.clone()], None)
+            .download(
+                &harness.store,
+                expected.clone(),
+                std::slice::from_ref(&source),
+                None,
+            )
             .await
             .expect_err("private IP redirect");
         assert!(
@@ -862,6 +1180,30 @@ mod tests {
         assert!(
             matches!(error, MirrorError::RedirectBlocked { .. }),
             "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_loop_is_cut_off() {
+        let mock = Arc::new(Mock::new(blob_bytes(64)));
+        let harness = Harness::new(&mock).await;
+        let expected = (mock.oid(), mock.len());
+        mock.set_redirect(mock.url("/redirect").to_string());
+        let source = DownloadSource::new(mock.url("/redirect"), "loop");
+
+        let error = harness
+            .downloader()
+            .download(&harness.store, expected, &[source], None)
+            .await
+            .expect_err("redirect loop");
+        assert!(
+            matches!(error, MirrorError::TooManyRedirects { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            mock.request_count(),
+            6,
+            "limit of 5 redirects plus the first hop"
         );
     }
 
@@ -914,7 +1256,7 @@ mod tests {
         let expected = (oid.clone(), endpoint_mock.len());
 
         let batch = client
-            .lfs_batch_download(RepoType::Model, &repo(), &[expected.clone()])
+            .lfs_batch_download(RepoType::Model, &repo(), std::slice::from_ref(&expected))
             .await
             .expect("batch");
         let source = client
