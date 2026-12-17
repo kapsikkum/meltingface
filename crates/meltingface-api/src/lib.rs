@@ -1,5 +1,21 @@
-//! axum routers: Hugging Face API, resolve, LFS batch, and git smart-HTTP.
-//! Placeholder crate for the M1 milestone.
+//! axum routers and handlers for the Hugging Face compatible Hub API.
+//!
+//! Milestone M1 wiring: [`router`] serves `/healthz`, the `resolve` download
+//! endpoint (HEAD/GET with exact HF headers and Range support) and `repo_info`
+//! (`/api/{models,datasets}/{repo}[/revision/{rev}]`). Every other HF route is
+//! parsed into a typed [`route::Route`] and answered with `501 Not Implemented`
+//! plus a TODO, so a follow-up wave can fill them in without touching the
+//! dispatcher.
 
-/// Placeholder so the crate has a stable public path from day one.
-pub const CRATE_NAME: &str = "meltingface-api";
+pub mod app;
+pub mod auth;
+pub mod error;
+pub mod repo_info;
+pub mod resolve;
+pub mod route;
+pub mod state;
+pub mod util;
+
+pub use app::router;
+pub use error::ApiError;
+pub use state::AppState;

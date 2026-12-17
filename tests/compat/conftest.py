@@ -99,6 +99,14 @@ def _patch_hub_endpoint(endpoint: str) -> None:
     for attr in ("ENDPOINT", "HF_ENDPOINT"):
         if hasattr(hub_constants, attr):
             setattr(hub_constants, attr, endpoint)
+    # 0.x bakes ENDPOINT into these at import time (and `hf_hub_url` only swaps
+    # in `endpoint=` when the URL still starts with `constants.ENDPOINT`), so
+    # patching ENDPOINT alone leaves downloads and `file_exists` on huggingface.co.
+    template = endpoint + "/{repo_id}/resolve/{revision}/{filename}"
+    if hasattr(hub_constants, "HUGGINGFACE_CO_URL_TEMPLATE"):
+        hub_constants.HUGGINGFACE_CO_URL_TEMPLATE = template
+    if hasattr(hub_constants, "HUGGINGFACE_CO_URL_HOME"):
+        hub_constants.HUGGINGFACE_CO_URL_HOME = endpoint + "/"
     # Some client versions copy the constant into sibling modules; patch those too.
     for module_name in (
         "huggingface_hub.hf_api",
@@ -113,6 +121,8 @@ def _patch_hub_endpoint(endpoint: str) -> None:
         for attr in ("ENDPOINT", "HF_ENDPOINT"):
             if hasattr(module, attr):
                 setattr(module, attr, endpoint)
+        if hasattr(module, "HUGGINGFACE_CO_URL_TEMPLATE"):
+            module.HUGGINGFACE_CO_URL_TEMPLATE = template
 
 
 # --------------------------------------------------------------------------- #
