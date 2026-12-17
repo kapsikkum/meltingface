@@ -47,9 +47,10 @@ pub enum Direction {
 }
 
 impl Direction {
-    /// Parse `asc`/`desc` case-insensitively; anything else is the default.
+    /// `asc`/`1` is ascending; `desc`/`-1` (the 0.x client spelling) and anything else is descending.
     pub fn parse(value: &str) -> Self {
-        if value.trim().eq_ignore_ascii_case("asc") {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("asc") || value == "1" {
             Self::Asc
         } else {
             Self::Desc
@@ -191,12 +192,6 @@ impl ListQuery {
     pub fn wants_card_data(&self) -> bool {
         self.card_data || self.expand.iter().any(|field| field == "cardData")
     }
-
-    /// Does `repo` satisfy the tag filters? Matching is case-insensitive and
-    /// requires every requested tag.
-    pub fn matches_tags(&self, repo: &Repo) -> bool {
-        matches_tags(repo, &self.tags)
-    }
 }
 
 /// Remap the client's `sort` spelling onto [`RepoSort`].
@@ -214,20 +209,6 @@ pub fn parse_sort(value: &str) -> Option<RepoSort> {
         "relevance" => Some(RepoSort::Relevance),
         _ => None,
     }
-}
-
-/// Does `repo` carry every tag in `tags` (case-insensitive)?
-pub fn matches_tags(repo: &Repo, tags: &[String]) -> bool {
-    if tags.is_empty() {
-        return true;
-    }
-    let present: Vec<String> = repo
-        .tag_list()
-        .iter()
-        .map(|tag| tag.to_ascii_lowercase())
-        .collect();
-    tags.iter()
-        .all(|wanted| present.iter().any(|tag| tag == wanted))
 }
 
 /// Build one `ModelInfo`/`DatasetInfo` item for the listing.
@@ -359,7 +340,9 @@ async fn list(
         repo_type: Some(repo_type),
         search: parsed.search.clone(),
         author: parsed.author.clone(),
+        tags: parsed.tags.clone(),
         sort: parsed.sort,
+        ascending: parsed.direction == Direction::Asc,
         limit: parsed.effective_limit(),
         offset: parsed.cursor,
     };
@@ -368,24 +351,12 @@ async fn list(
         None => RepoViewer::anonymous(),
     };
 
-    let repos = state
+    let repos: Vec<Repo> = state
         .hub
         .db
         .list_repos(viewer, &filter)
         .await
         .map_err(|err| ApiError::new(HfError::Internal(anyhow::anyhow!(err))))?;
-
-    // Tag filtering happens here because the database filter has no tag clause;
-    // it therefore filters the current page only, which keeps pagination
-    // consistent with the absolute `cursor` links we hand out.
-    let mut repos: Vec<Repo> = repos
-        .into_iter()
-        .filter(|repo| parsed.matches_tags(repo))
-        .collect();
-
-    if parsed.direction == Direction::Asc {
-        repos.reverse();
-    }
 
     let mut items = Vec::with_capacity(repos.len());
     for repo in &repos {
@@ -520,18 +491,6 @@ mod tests {
     }
 
     #[test]
-    fn tag_filters_are_case_insensitive_and_all_required() {
-        let repo = repo(r#"["safetensors","text-generation"]"#);
-        assert!(matches_tags(&repo, &[]));
-        assert!(matches_tags(&repo, &["safetensors".to_owned()]));
-        assert!(matches_tags(
-            &repo,
-            &["SAFETENSORS".to_owned(), "text-generation".to_owned()]
-        ));
-        assert!(!matches_tags(&repo, &["diffusers".to_owned()]));
-    }
-
-    #[test]
     fn shapes_a_plain_item() {
         let query = ListQuery::default();
         let value = repo_list_item(&repo(r#"["safetensors"]"#), &query, None, None);
@@ -555,8 +514,10 @@ mod tests {
 
     #[test]
     fn shapes_a_full_item() {
-        let mut query = ListQuery::default();
-        query.card_data = true;
+        let query = ListQuery {
+            card_data: true,
+            ..ListQuery::default()
+        };
         let files = vec!["config.json".to_owned()];
         let value = repo_list_item(
             &repo(r#"["safetensors"]"#),

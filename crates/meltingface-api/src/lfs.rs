@@ -24,12 +24,12 @@ use meltingface_auth::{Action, Actor};
 use meltingface_core::{HfError, RepoId, RepoType};
 use meltingface_db::Repo;
 use meltingface_service::db_error;
-use meltingface_store::{BlobStore, Oid};
+use meltingface_store::Oid;
 use serde_json::{json, Value};
 use tokio_util::io::ReaderStream;
 
 use crate::error::header_value;
-use crate::resolve::plan_range;
+use crate::resolve::{plan_range, RangeUnsatisfiable};
 use crate::state::AppState;
 
 /// Content type every LFS response uses.
@@ -341,7 +341,7 @@ pub async fn object(
         .and_then(|value| value.to_str().ok());
     let plan = match plan_range(size, range) {
         Ok(plan) => plan,
-        Err(()) => return range_not_satisfiable(size),
+        Err(RangeUnsatisfiable) => return range_not_satisfiable(size),
     };
 
     let mut response_headers = HeaderMap::new();

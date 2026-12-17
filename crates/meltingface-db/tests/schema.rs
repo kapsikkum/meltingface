@@ -1047,3 +1047,75 @@ async fn namespace_rename_updates_the_owning_account() {
         .expect_err("collision");
     assert!(matches!(err, DbError::Conflict(_)), "{err:?}");
 }
+
+#[tokio::test]
+async fn tag_filter_and_direction_paginate_in_sql() {
+    let (_dir, db) = test_db().await;
+    // Ten repos; every third one is tagged "gguf", all of them "text".
+    let mut ids = Vec::new();
+    for index in 0..10 {
+        let repo = db
+            .create_repo(&NewRepo::new(
+                RepoType::Model,
+                &repo_id(&format!("acme/m{index}")),
+                false,
+            ))
+            .await
+            .expect("repo");
+        let mut tags = vec!["Text".to_owned()];
+        if index % 3 == 0 {
+            tags.push("gguf".to_owned());
+        }
+        db.update_repo_card(
+            &repo.id,
+            &CardMeta {
+                tags,
+                ..CardMeta::default()
+            },
+        )
+        .await
+        .expect("card");
+        set_created(&db, &repo.id, index).await;
+        ids.push(repo.id);
+    }
+
+    // Tag filter: case-insensitive, all tags required, paginates over matches.
+    let page = |offset: i64, tags: &[&str], ascending: bool| {
+        let filter = RepoFilter {
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            sort: RepoSort::CreatedAt,
+            ascending,
+            limit: 2,
+            offset,
+            ..RepoFilter::default()
+        };
+        let db = db.clone();
+        async move {
+            db.list_repos(RepoViewer::anonymous(), &filter)
+                .await
+                .expect("list")
+                .into_iter()
+                .map(|repo| repo.name)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(page(0, &["GGUF"], false).await, ["m9", "m6"]);
+    assert_eq!(page(2, &["gguf"], false).await, ["m3", "m0"]);
+    assert!(page(4, &["gguf"], false).await.is_empty());
+    assert_eq!(page(0, &["gguf", "text"], true).await, ["m0", "m3"]);
+    assert!(page(0, &["gguf", "nope"], false).await.is_empty());
+
+    // Direction applies before paging, not after.
+    assert_eq!(page(0, &[], true).await, ["m0", "m1"]);
+    assert_eq!(page(8, &[], true).await, ["m8", "m9"]);
+    assert_eq!(page(0, &[], false).await, ["m9", "m8"]);
+}
+
+async fn set_created(db: &Db, id: &str, created_at: i64) {
+    sqlx::query("UPDATE repos SET created_at = ? WHERE id = ?")
+        .bind(created_at)
+        .bind(id)
+        .execute(db.write_pool())
+        .await
+        .expect("set created_at");
+}
