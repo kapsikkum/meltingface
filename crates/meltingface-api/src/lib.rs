@@ -12,6 +12,7 @@ pub mod app;
 pub mod auth;
 pub mod commits;
 pub mod error;
+pub mod list;
 pub mod paths_info;
 pub mod refs;
 pub mod repo_info;
@@ -20,6 +21,7 @@ pub mod route;
 pub mod state;
 pub mod tree;
 pub mod util;
+pub mod whoami;
 
 pub use app::router;
 pub use error::ApiError;
