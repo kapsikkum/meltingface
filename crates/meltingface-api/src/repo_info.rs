@@ -140,7 +140,6 @@ async fn info(
     Ok(Json(repo_info_json(&repo, &resolved.commit, &entries, blobs)).into_response())
 }
 
-/// Handle `repo_info`; failures become [`ApiError`] responses.
 #[cfg(test)]
 mod tests {
     use super::*;

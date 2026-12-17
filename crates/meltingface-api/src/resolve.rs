@@ -16,7 +16,6 @@ use http::{HeaderMap, Method, StatusCode};
 use meltingface_auth::{Action, Actor};
 use meltingface_core::{HfError, RepoId, RepoType, Revision};
 use meltingface_git::EntryKind;
-use meltingface_store::BlobStore;
 use tokio_util::io::ReaderStream;
 
 use crate::error::{header_value, ApiError, X_REPO_COMMIT};
@@ -35,6 +34,10 @@ pub struct FileMeta {
     /// `(sha256, size)` for LFS entries; `None` for regular files.
     pub linked: Option<(String, u64)>,
 }
+
+/// The requested range lies outside the file (`416`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeUnsatisfiable;
 
 /// The byte range a response covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,8 +97,8 @@ impl RangePlan {
 ///
 /// Accepted: `bytes=N-`, `bytes=N-M`, `bytes=-N`. Multiple or malformed ranges
 /// are ignored (whole file, `200`) because clients never send them and
-/// answering them correctly is wasteful. `Err(())` means `416`.
-pub fn plan_range(size: u64, header: Option<&str>) -> Result<RangePlan, ()> {
+/// answering them correctly is wasteful. `Err(RangeUnsatisfiable)` means `416`.
+pub fn plan_range(size: u64, header: Option<&str>) -> Result<RangePlan, RangeUnsatisfiable> {
     let full = RangePlan::Full { length: size };
     let Some(header) = header else {
         return Ok(full);
@@ -117,7 +120,7 @@ pub fn plan_range(size: u64, header: Option<&str>) -> Result<RangePlan, ()> {
             return Ok(full);
         };
         if suffix == 0 || size == 0 {
-            return Err(());
+            return Err(RangeUnsatisfiable);
         }
         let start = size.saturating_sub(suffix);
         return Ok(RangePlan::Partial {
@@ -130,7 +133,7 @@ pub fn plan_range(size: u64, header: Option<&str>) -> Result<RangePlan, ()> {
         return Ok(full);
     };
     if start >= size {
-        return Err(());
+        return Err(RangeUnsatisfiable);
     }
     let end = if end.is_empty() {
         size - 1
@@ -141,7 +144,7 @@ pub fn plan_range(size: u64, header: Option<&str>) -> Result<RangePlan, ()> {
         }
     };
     if end < start {
-        return Err(());
+        return Err(RangeUnsatisfiable);
     }
     Ok(RangePlan::Partial {
         start,
@@ -205,6 +208,7 @@ fn content_disposition(filename: &str) -> Option<String> {
 }
 
 /// Handle a resolve request; all failures become [`ApiError`] responses.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     state: &AppState,
     actor: &Actor,
@@ -283,7 +287,7 @@ async fn resolve(
         let size = pointer.size();
         let plan = match plan_range(size, range) {
             Ok(plan) => plan,
-            Err(()) => return Ok(range_not_satisfiable(&commit, size)),
+            Err(RangeUnsatisfiable) => return Ok(range_not_satisfiable(&commit, size)),
         };
         let meta = FileMeta {
             size,
@@ -309,7 +313,7 @@ async fn resolve(
     let size = entry.size;
     let plan = match plan_range(size, range) {
         Ok(plan) => plan,
-        Err(()) => return Ok(range_not_satisfiable(&commit, size)),
+        Err(RangeUnsatisfiable) => return Ok(range_not_satisfiable(&commit, size)),
     };
     let meta = FileMeta {
         size,
@@ -452,10 +456,13 @@ mod tests {
 
     #[test]
     fn unsatisfiable_ranges() {
-        assert_eq!(plan_range(100, Some("bytes=100-")), Err(()));
-        assert_eq!(plan_range(100, Some("bytes=200-300")), Err(()));
-        assert_eq!(plan_range(100, Some("bytes=-0")), Err(()));
-        assert_eq!(plan_range(0, Some("bytes=0-")), Err(()));
+        assert_eq!(plan_range(100, Some("bytes=100-")), Err(RangeUnsatisfiable));
+        assert_eq!(
+            plan_range(100, Some("bytes=200-300")),
+            Err(RangeUnsatisfiable)
+        );
+        assert_eq!(plan_range(100, Some("bytes=-0")), Err(RangeUnsatisfiable));
+        assert_eq!(plan_range(0, Some("bytes=0-")), Err(RangeUnsatisfiable));
     }
 
     #[test]

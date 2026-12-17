@@ -357,9 +357,9 @@ fn parse_api(segments: &[&str]) -> Route {
 fn api_repo_len(tokens: &[&str]) -> usize {
     if tokens.len() >= 3 && tokens.get(2).is_some_and(|segment| is_api_keyword(segment)) {
         2
-    } else if tokens.len() >= 2 && tokens.get(1).is_some_and(|segment| is_api_keyword(segment)) {
-        1
-    } else if tokens.len() == 1 {
+    } else if tokens.len() == 1
+        || (tokens.len() >= 2 && tokens.get(1).is_some_and(|segment| is_api_keyword(segment)))
+    {
         1
     } else {
         2
