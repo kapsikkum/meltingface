@@ -111,17 +111,16 @@ impl Db {
 
     /// Objects referenced by a repo (`list refs for repo`), ordered by oid.
     pub async fn list_repo_lfs_objects(&self, repo_id: &str) -> Result<Vec<LfsObject>> {
-        let sql = format!(
+        let objects = sqlx::query_as::<_, LfsObject>(
             r#"SELECT o.oid, o.size, o.created_at, o.verified_at
                FROM lfs_objects o
                JOIN repo_lfs_refs f ON f.oid = o.oid
                WHERE f.repo_id = ?
-               ORDER BY o.oid"#
-        );
-        let objects = sqlx::query_as::<_, LfsObject>(&sql)
-            .bind(repo_id)
-            .fetch_all(self.read_pool())
-            .await?;
+               ORDER BY o.oid"#,
+        )
+        .bind(repo_id)
+        .fetch_all(self.read_pool())
+        .await?;
         Ok(objects)
     }
 

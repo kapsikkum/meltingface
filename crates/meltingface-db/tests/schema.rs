@@ -860,3 +860,190 @@ async fn namespace_rename_moves_repos() {
         1
     );
 }
+
+#[tokio::test]
+async fn fts_stays_in_sync_through_card_updates_and_deletes() {
+    let (_dir, db) = test_db().await;
+    let repo = db
+        .create_repo(&NewRepo::new(
+            RepoType::Model,
+            &repo_id("acme/sync-me"),
+            false,
+        ))
+        .await
+        .expect("repo");
+    let card = |tag: &str| CardMeta {
+        card_data: Some(format!(r#"{{"license":"{tag}"}}"#)),
+        tags: vec![tag.to_owned()],
+        pipeline_tag: None,
+        library_name: None,
+    };
+
+    db.update_repo_card(&repo.id, &card("oldtag"))
+        .await
+        .expect("card");
+    assert_eq!(search(&db, "oldtag").await.len(), 1);
+
+    // The old text must disappear, not linger next to the new text.
+    db.update_repo_card(&repo.id, &card("newtag"))
+        .await
+        .expect("card");
+    assert!(search(&db, "oldtag").await.is_empty());
+    assert_eq!(search(&db, "newtag").await.len(), 1);
+
+    // Counter updates do not touch the index and do not duplicate rows.
+    db.incr_repo_downloads(&repo.id).await.expect("downloads");
+    db.update_repo_settings(&repo.id, Some(false), Some(false), None)
+        .await
+        .expect("settings");
+    assert_eq!(search(&db, "newtag").await.len(), 1);
+    let rows: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM repos_fts")
+        .fetch_one(db.read_pool())
+        .await
+        .expect("count");
+    assert_eq!(rows.0, 1);
+
+    db.delete_repo(&repo.id).await.expect("delete");
+    assert!(search(&db, "newtag").await.is_empty());
+    assert!(search(&db, "sync").await.is_empty());
+}
+
+#[tokio::test]
+async fn admin_viewer_sees_private_and_disabled_repos() {
+    let (_dir, db) = test_db().await;
+    db.create_user("alice", None, None, false)
+        .await
+        .expect("user");
+    let secret = db
+        .create_repo(&NewRepo::new(
+            RepoType::Model,
+            &repo_id("alice/secret"),
+            true,
+        ))
+        .await
+        .expect("repo");
+    let off = db
+        .create_repo(&NewRepo::new(RepoType::Model, &repo_id("alice/off"), false))
+        .await
+        .expect("repo");
+    db.update_repo_settings(&off.id, None, None, Some(true))
+        .await
+        .expect("disable");
+
+    let admin = visible_ids(&db, RepoViewer::user(999, true)).await;
+    assert!(
+        admin.contains(&secret.id) && admin.contains(&off.id),
+        "{admin:?}"
+    );
+    let stranger = visible_ids(&db, RepoViewer::user(999, false)).await;
+    assert!(stranger.is_empty(), "{stranger:?}");
+}
+
+#[tokio::test]
+async fn exhausted_jobs_with_expired_leases_fail_instead_of_looping() {
+    let (_dir, db) = test_db().await;
+    let job = db
+        .enqueue_job("mirror_sync", "{}", None, None)
+        .await
+        .expect("job");
+    let claimed = db
+        .claim_next_job(None, 60)
+        .await
+        .expect("claim")
+        .expect("job");
+    assert_eq!(claimed.id, job.id);
+
+    // A stale worker cannot complete or fail a job it no longer owns.
+    sqlx::query("UPDATE jobs SET attempts = max_attempts, lease_until = 1 WHERE id = ?")
+        .bind(job.id)
+        .execute(db.write_pool())
+        .await
+        .expect("crash");
+    assert!(db.claim_next_job(None, 60).await.expect("claim").is_none());
+    assert_eq!(db.requeue_expired_jobs().await.expect("requeue"), 1);
+    let after = db.job_by_id(job.id).await.expect("get").expect("row");
+    assert_eq!(after.state, "failed");
+    assert!(after.finished_at.is_some());
+    assert!(db.complete_job(job.id).await.expect("complete").is_none());
+    assert!(db.fail_job(job.id, "late").await.expect("fail").is_none());
+
+    // Under budget the requeue returns the job to the queue.
+    let job = db
+        .enqueue_job("mirror_sync", "{}", None, None)
+        .await
+        .expect("job");
+    db.claim_next_job(None, 60).await.expect("claim");
+    sqlx::query("UPDATE jobs SET lease_until = 1 WHERE id = ?")
+        .bind(job.id)
+        .execute(db.write_pool())
+        .await
+        .expect("expire");
+    assert_eq!(db.requeue_expired_jobs().await.expect("requeue"), 1);
+    let after = db.job_by_id(job.id).await.expect("get").expect("row");
+    assert_eq!(after.state, "queued");
+    assert!(after.lease_until.is_none());
+}
+
+#[tokio::test]
+async fn fail_backoff_grows_exponentially() {
+    let (_dir, db) = test_db().await;
+    let job = db
+        .enqueue_job("mirror_sync", "{}", None, None)
+        .await
+        .expect("job");
+    let mut last_delay = 0;
+    for attempt in 1..=3 {
+        sqlx::query("UPDATE jobs SET run_after = 0 WHERE id = ?")
+            .bind(job.id)
+            .execute(db.write_pool())
+            .await
+            .expect("reset");
+        let claimed = db
+            .claim_next_job(None, 60)
+            .await
+            .expect("claim")
+            .expect("job");
+        assert_eq!(claimed.attempts, attempt);
+        let before = meltingface_db::now();
+        let failed = db
+            .fail_job(job.id, "boom")
+            .await
+            .expect("fail")
+            .expect("row");
+        let delay = failed.run_after - before;
+        assert!(
+            delay > last_delay,
+            "attempt {attempt}: {delay} <= {last_delay}"
+        );
+        last_delay = delay;
+    }
+}
+
+#[tokio::test]
+async fn namespace_rename_updates_the_owning_account() {
+    let (_dir, db) = test_db().await;
+    db.create_user("oldname", None, None, false)
+        .await
+        .expect("user");
+    db.create_org("oldorg").await.expect("org");
+    db.create_user("taken", None, None, false)
+        .await
+        .expect("user");
+
+    db.rename_namespace("oldname", "newname")
+        .await
+        .expect("rename");
+    assert!(db.user_by_name("newname").await.expect("get").is_some());
+    assert!(db.user_by_name("oldname").await.expect("get").is_none());
+
+    db.rename_namespace("oldorg", "neworg")
+        .await
+        .expect("rename");
+    assert!(db.org_by_name("neworg").await.expect("get").is_some());
+
+    let err = db
+        .rename_namespace("newname", "TAKEN")
+        .await
+        .expect_err("collision");
+    assert!(matches!(err, DbError::Conflict(_)), "{err:?}");
+}

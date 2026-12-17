@@ -178,9 +178,10 @@ impl RepoViewer {
 }
 
 /// Listing order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RepoSort {
     /// Most downloads first.
+    #[default]
     Downloads,
     /// Most likes first.
     Likes,
@@ -206,12 +207,6 @@ impl RepoSort {
             "relevance" => Some(Self::Relevance),
             _ => None,
         }
-    }
-}
-
-impl Default for RepoSort {
-    fn default() -> Self {
-        Self::Downloads
     }
 }
 
@@ -334,7 +329,7 @@ impl Db {
         let match_query = filter.search.as_deref().and_then(escape_fts_query);
         let searching = match_query.is_some();
         if searching {
-            qb.push(" JOIN repos_fts ON repos_fts.rowid = r.rowid");
+            qb.push(" JOIN repos_fts ON repos_fts.repo_id = r.id");
         }
 
         qb.push(" WHERE 1 = 1");
@@ -348,30 +343,33 @@ impl Db {
         }
 
         // Visibility: `private = 0`, or an explicit relation to the repo.
-        qb.push(" AND (r.private = 0");
-        if let Some(user_id) = viewer.user_id {
-            qb.push(
-                r#" OR EXISTS (SELECT 1 FROM namespaces vns
+        // Site admins see everything.
+        if !viewer.is_admin {
+            qb.push(" AND (r.private = 0");
+            if let Some(user_id) = viewer.user_id {
+                qb.push(
+                    r#" OR EXISTS (SELECT 1 FROM namespaces vns
                                WHERE vns.name = r.namespace AND vns.kind = 'user'
                                  AND vns.owner_id = "#,
-            )
-            .push_bind(user_id)
-            .push(")");
-            qb.push(
+                )
+                .push_bind(user_id)
+                .push(")");
+                qb.push(
                 " OR EXISTS (SELECT 1 FROM repo_collaborators vc WHERE vc.repo_id = r.id AND vc.user_id = ",
             )
             .push_bind(user_id)
             .push(")");
-            qb.push(
-                r#" OR EXISTS (SELECT 1 FROM org_members vom
+                qb.push(
+                    r#" OR EXISTS (SELECT 1 FROM org_members vom
                                JOIN namespaces vons
                                  ON vons.kind = 'org' AND vons.owner_id = vom.org_id
                                WHERE vons.name = r.namespace AND vom.user_id = "#,
-            )
-            .push_bind(user_id)
-            .push(")");
+                )
+                .push_bind(user_id)
+                .push(")");
+            }
+            qb.push(")");
         }
-        qb.push(")");
 
         if let Some(repo_type) = filter.repo_type {
             qb.push(" AND r.\"type\" = ")
@@ -390,9 +388,15 @@ impl Db {
             RepoSort::Relevance | RepoSort::LastModified | RepoSort::Trending => {
                 qb.push(" ORDER BY r.updated_at DESC, r.id");
             }
-            RepoSort::Likes => qb.push(" ORDER BY r.likes DESC, r.updated_at DESC, r.id"),
-            RepoSort::CreatedAt => qb.push(" ORDER BY r.created_at DESC, r.id"),
-            RepoSort::Downloads => qb.push(" ORDER BY r.downloads DESC, r.updated_at DESC, r.id"),
+            RepoSort::Likes => {
+                qb.push(" ORDER BY r.likes DESC, r.updated_at DESC, r.id");
+            }
+            RepoSort::CreatedAt => {
+                qb.push(" ORDER BY r.created_at DESC, r.id");
+            }
+            RepoSort::Downloads => {
+                qb.push(" ORDER BY r.downloads DESC, r.updated_at DESC, r.id");
+            }
         }
 
         qb.push(" LIMIT ")

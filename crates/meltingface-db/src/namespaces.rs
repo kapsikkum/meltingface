@@ -146,11 +146,24 @@ impl Db {
             .await
             .map_err(|err| DbError::unique_conflict(err, "namespace already taken"))?
             .ok_or(DbError::NotFound)?;
+        // Keep the owning account's own name in step with its namespace.
+        let owner_sql = if ns.is_org() {
+            "UPDATE orgs SET name = ? WHERE id = ?"
+        } else {
+            "UPDATE users SET username = ? WHERE id = ?"
+        };
+        sqlx::query(owner_sql)
+            .bind(new)
+            .bind(ns.owner_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| DbError::unique_conflict(err, "name already taken"))?;
         sqlx::query("UPDATE repos SET namespace = ? WHERE namespace = ?")
             .bind(new)
             .bind(old)
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(|err| DbError::unique_conflict(err, "repository already exists"))?;
         tx.commit().await?;
         Ok(ns)
     }

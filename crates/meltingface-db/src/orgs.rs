@@ -153,16 +153,15 @@ impl Db {
 
     /// Every organization the user belongs to, ordered by name.
     pub async fn list_user_orgs(&self, user_id: i64) -> Result<Vec<Org>> {
-        let sql = format!(
+        let orgs = sqlx::query_as::<_, Org>(
             r#"SELECT o.id, o.name, o.created_at FROM orgs o
                JOIN org_members m ON m.org_id = o.id
                WHERE m.user_id = ?
-               ORDER BY o.name"#
-        );
-        let orgs = sqlx::query_as::<_, Org>(&sql)
-            .bind(user_id)
-            .fetch_all(self.read_pool())
-            .await?;
+               ORDER BY o.name"#,
+        )
+        .bind(user_id)
+        .fetch_all(self.read_pool())
+        .await?;
         Ok(orgs)
     }
 

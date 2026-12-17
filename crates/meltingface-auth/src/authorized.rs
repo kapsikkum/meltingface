@@ -16,19 +16,12 @@ use crate::denied::{AuthDenied, AuthResult};
 
 /// Decide whether `actor` may perform `action` on `repo`.
 ///
-/// Token scopes cap the result: a `read` token can never write, even for the
-/// repo owner. Disabled repos are invisible to everyone but site admins.
+/// Token scopes cap the result for everyone, site admins included: a `read`
+/// token can never write, even for the repo owner or an admin. Disabled repos
+/// are only usable by site admins, but a private repo stays invisible to
+/// strangers even when disabled.
 pub async fn authorize(db: &Db, actor: &Actor, repo: &Repo, action: Action) -> AuthResult {
     let anonymous = actor.is_anonymous();
-
-    // Site admins may do anything, including reading disabled repos.
-    if actor.is_admin() {
-        return Ok(());
-    }
-
-    if repo.disabled {
-        return Err(AuthDenied::Disabled);
-    }
 
     let explicit = explicit_permission(db, actor, repo).await?;
 
@@ -37,15 +30,17 @@ pub async fn authorize(db: &Db, actor: &Actor, repo: &Repo, action: Action) -> A
         return Err(AuthDenied::not_found(anonymous));
     }
 
+    if repo.disabled && !actor.is_admin() {
+        return Err(AuthDenied::Disabled);
+    }
+
     if repo.gated && explicit.is_none() {
         return Err(AuthDenied::Gated);
     }
 
-    let granted = match explicit {
-        Some(permission) => permission,
-        // Gated and private repos were handled above, so this is a public repo.
-        None => Action::Read,
-    };
+    // Anyone who got past the checks above may read; explicit relationships
+    // (and site admin) can grant more.
+    let granted = explicit.unwrap_or(Action::Read);
 
     if actor.scope().apply(granted) < action {
         return Err(if anonymous {
@@ -123,13 +118,17 @@ async fn explicit_permission(
 /// Mirrors the write rule: own user namespace, organization membership of
 /// `write` or better, or site admin. Read-only tokens cannot create.
 pub async fn can_create_in(db: &Db, actor: &Actor, namespace: &Namespace) -> AuthResult {
-    if actor.is_admin() {
-        return Ok(());
-    }
-
     let Some(user_id) = actor.id() else {
         return Err(AuthDenied::Unauthorized);
     };
+
+    if actor.is_admin() {
+        return if actor.scope().apply(Action::Write) >= Action::Write {
+            Ok(())
+        } else {
+            Err(AuthDenied::Forbidden)
+        };
+    }
 
     if namespace.is_user() {
         if namespace.owner_id != user_id {

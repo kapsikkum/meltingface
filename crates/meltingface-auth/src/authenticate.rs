@@ -1,10 +1,12 @@
 //! Turning an `Authorization` header into an [`Actor`].
 
+use std::sync::OnceLock;
+
 use meltingface_db::{Db, User};
 
 use crate::actor::{Actor, Scope};
 use crate::denied::AuthDenied;
-use crate::password::verify_password;
+use crate::password::{hash_password, verify_password};
 use crate::token::{self, hash_token, Credentials};
 
 /// Credential policy knobs.
@@ -54,9 +56,15 @@ pub async fn authenticate(
             None => Err(AuthDenied::Unauthorized),
         },
         Credentials::Basic { username, password } => {
-            // git sends `<username>:<token>`; the username is advisory.
+            // git sends `<username>:<token>`; the username is advisory. Some
+            // clients put the token in the username with an empty password.
             if let Some(actor) = token_actor(db, &password).await? {
                 return Ok(Some(actor));
+            }
+            if password.is_empty() && token::is_token_shaped(&username) {
+                if let Some(actor) = token_actor(db, &username).await? {
+                    return Ok(Some(actor));
+                }
             }
             if config.allow_password_git_auth && !username.is_empty() && !password.is_empty() {
                 if let Some(actor) = password_actor(db, &username, &password).await? {
@@ -117,15 +125,13 @@ async fn password_actor(
         .await
         .map_err(|err| internal(err, "user lookup"))?;
 
-    let Some(user) = user else {
+    // Always burn one argon2 verification so unknown, disabled and
+    // password-less accounts cost the same as a wrong password.
+    let Some(user) = user.filter(|user| user.is_active() && user.password_hash.is_some()) else {
+        let _ = verify_password(password, dummy_hash());
         return Ok(None);
     };
-    if !user.is_active() {
-        return Ok(None);
-    }
-    let Some(hash) = user.password_hash.as_deref() else {
-        return Ok(None);
-    };
+    let hash = user.password_hash.as_deref().unwrap_or_default();
     if !verify_password(password, hash) {
         return Ok(None);
     }
@@ -137,6 +143,11 @@ async fn password_actor(
         user.is_admin,
         Scope::Full,
     )))
+}
+
+fn dummy_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| hash_password("meltingface-dummy").unwrap_or_default())
 }
 
 fn internal(err: meltingface_db::DbError, what: &'static str) -> AuthDenied {

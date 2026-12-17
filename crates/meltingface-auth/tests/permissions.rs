@@ -4,8 +4,8 @@ use meltingface_auth::{
     authenticate, authorize, can_create_in, hash_password, hash_token, is_reserved,
     verify_password, Action, Actor, AuthConfig, AuthDenied, Credentials, Scope,
 };
-use meltingface_core::RepoType;
-use meltingface_db::{Db, NewRepo, OrgRole, Repo, RepoId};
+use meltingface_core::{RepoId, RepoType};
+use meltingface_db::{Db, NewRepo, OrgRole, Repo};
 
 fn bearer(token: &str) -> String {
     format!("Bearer {token}")
@@ -70,7 +70,8 @@ async fn world() -> World {
         .create_repo(&NewRepo::new(RepoType::Model, &id("alice/gated"), false))
         .await
         .expect("gated");
-    db.update_repo_settings(&gated.id, None, Some(true), None)
+    let gated = db
+        .update_repo_settings(&gated.id, None, Some(true), None)
         .await
         .expect("gate");
     let secret = db
@@ -81,7 +82,8 @@ async fn world() -> World {
         .create_repo(&NewRepo::new(RepoType::Model, &id("alice/disabled"), false))
         .await
         .expect("disabled");
-    db.update_repo_settings(&disabled.id, None, None, Some(true))
+    let disabled = db
+        .update_repo_settings(&disabled.id, None, None, Some(true))
         .await
         .expect("disable");
     let internal = db
@@ -92,7 +94,8 @@ async fn world() -> World {
         .create_repo(&NewRepo::new(RepoType::Model, &id("alice/offlimits"), true))
         .await
         .expect("offlimits");
-    db.update_repo_settings(&offlimits.id, None, None, Some(true))
+    let offlimits = db
+        .update_repo_settings(&offlimits.id, None, None, Some(true))
         .await
         .expect("disable offlimits");
 
@@ -264,10 +267,10 @@ async fn permission_matrix() {
         ("org_writer", "org_internal", Write, Ok),
         ("org_writer", "org_internal", Admin, Forbidden),
         ("admin", "org_internal", Admin, Ok),
-        // --- disabled wins over private for non-admins ----------------------
-        ("anonymous", "private_disabled", Read, Disabled),
+        // --- private+disabled: strangers still see 'not found', owner gets Disabled
+        ("anonymous", "private_disabled", Read, NotFoundAnon),
+        ("bob", "private_disabled", Read, Expect::NotFound),
         ("alice", "private_disabled", Read, Disabled),
-        ("bob", "private_disabled", Read, Disabled),
         ("admin", "private_disabled", Read, Ok),
     ];
 
@@ -516,4 +519,172 @@ async fn reserved_names_are_route_safe() {
 fn base64_encode(value: &str) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(value.as_bytes())
+}
+
+#[tokio::test]
+async fn token_scope_caps_site_admins_too() {
+    let world = world().await;
+    let db = &world.db;
+    let public = world.repo("public");
+    let root = world.actor("admin").id().expect("id");
+    let read = Actor::user(root, "root", true, Scope::Read);
+    let write = Actor::user(root, "root", true, Scope::Write);
+
+    assert_eq!(
+        classify(authorize(db, &read, public, Action::Write).await),
+        Expect::Forbidden
+    );
+    assert_eq!(
+        classify(authorize(db, &read, world.repo("secret"), Action::Read).await),
+        Expect::Ok
+    );
+    assert_eq!(
+        classify(authorize(db, &write, public, Action::Write).await),
+        Expect::Ok
+    );
+    assert_eq!(
+        classify(authorize(db, &write, public, Action::Admin).await),
+        Expect::Forbidden
+    );
+
+    let alice_ns = db
+        .resolve_namespace("alice")
+        .await
+        .expect("resolve")
+        .expect("namespace");
+    assert_eq!(
+        classify(can_create_in(db, &read, &alice_ns).await),
+        Expect::Forbidden
+    );
+}
+
+#[tokio::test]
+async fn collaborator_and_org_roles_grant_matching_actions() {
+    let world = world().await;
+    let db = &world.db;
+    let secret = world.repo("secret");
+    let gated = world.repo("gated");
+
+    let dave = db
+        .create_user("dave", None, None, false)
+        .await
+        .expect("dave");
+    let erin = db
+        .create_user("erin", None, None, false)
+        .await
+        .expect("erin");
+    let dave_actor = Actor::user(dave.id, "dave", false, Scope::Full);
+    let erin_actor = Actor::user(erin.id, "erin", false, Scope::Full);
+
+    db.upsert_collaborator(&secret.id, dave.id, OrgRole::Write)
+        .await
+        .expect("write grant");
+    db.upsert_collaborator(&secret.id, erin.id, OrgRole::Admin)
+        .await
+        .expect("admin grant");
+    db.upsert_collaborator(&gated.id, dave.id, OrgRole::Read)
+        .await
+        .expect("gated grant");
+
+    let check = |actor: &Actor, repo: &Repo, action| {
+        let actor = actor.clone();
+        let repo = repo.clone();
+        let db = db.clone();
+        async move { classify(authorize(&db, &actor, &repo, action).await) }
+    };
+    assert_eq!(check(&dave_actor, secret, Action::Write).await, Expect::Ok);
+    assert_eq!(
+        check(&dave_actor, secret, Action::Admin).await,
+        Expect::Forbidden
+    );
+    assert_eq!(check(&erin_actor, secret, Action::Admin).await, Expect::Ok);
+
+    // A read grant opens a gated repo but never lets the grantee write.
+    assert_eq!(check(&dave_actor, gated, Action::Read).await, Expect::Ok);
+    assert_eq!(
+        check(&dave_actor, gated, Action::Write).await,
+        Expect::Forbidden
+    );
+    assert_eq!(check(&erin_actor, gated, Action::Read).await, Expect::Gated);
+
+    // Org admin role administers org repos; revoking membership removes access.
+    let org = db.org_by_name("lab").await.expect("org").expect("lab");
+    db.add_org_member(org.id, dave.id, OrgRole::Admin)
+        .await
+        .expect("member");
+    let internal = world.repo("org_internal");
+    assert_eq!(
+        check(&dave_actor, internal, Action::Admin).await,
+        Expect::Ok
+    );
+    db.remove_org_member(org.id, dave.id).await.expect("remove");
+    assert_eq!(
+        check(&dave_actor, internal, Action::Read).await,
+        Expect::NotFound
+    );
+}
+
+#[tokio::test]
+async fn legacy_namespaceless_repos_are_admin_write_only() {
+    let world = world().await;
+    let db = &world.db;
+    let legacy = db
+        .create_repo(&NewRepo::new(RepoType::Model, &id("gpt2"), false))
+        .await
+        .expect("legacy");
+    let ok = |r| classify(r);
+    assert_eq!(
+        ok(authorize(db, world.actor("alice"), &legacy, Action::Read).await),
+        Expect::Ok
+    );
+    assert_eq!(
+        ok(authorize(db, world.actor("alice"), &legacy, Action::Write).await),
+        Expect::Forbidden
+    );
+    assert_eq!(
+        ok(authorize(db, world.actor("admin"), &legacy, Action::Write).await),
+        Expect::Ok
+    );
+}
+
+#[tokio::test]
+async fn token_in_basic_username_and_unpadded_basic_are_accepted() {
+    let (_dir, db) = test_db().await;
+    let config = AuthConfig::default();
+    let user = db
+        .create_user("alice", None, None, false)
+        .await
+        .expect("user");
+    let token = meltingface_auth::generate_token();
+    db.insert_token(user.id, "t", &hash_token(&token), "write", None)
+        .await
+        .expect("token");
+
+    let header = format!("Basic {}", base64_encode(&format!("{token}:")));
+    let actor = authenticate(&db, Some(header.as_str()), &config)
+        .await
+        .expect("auth")
+        .expect("actor");
+    assert_eq!(actor.scope(), Scope::Write);
+
+    let header = format!(
+        "Basic {}",
+        base64_encode(&format!("alice:{token}")).trim_end_matches('=')
+    );
+    assert!(authenticate(&db, Some(header.as_str()), &config)
+        .await
+        .expect("auth")
+        .is_some());
+
+    // Empty/whitespace header means anonymous; a lone scheme is rejected.
+    assert_eq!(authenticate(&db, Some("  "), &config).await, Ok(None));
+    assert_eq!(
+        authenticate(&db, Some("Bearer"), &config).await,
+        Err(AuthDenied::Unauthorized)
+    );
+
+    // Anonymous private miss carries the RepoNotFound code on a 401.
+    let hf = AuthDenied::NotFound { anonymous: true }.into_hf_error();
+    assert_eq!(hf.status(), http::StatusCode::UNAUTHORIZED);
+    assert_eq!(hf.code(), Some("RepoNotFound"));
 }

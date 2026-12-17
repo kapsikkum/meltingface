@@ -62,14 +62,13 @@ impl AuthDenied {
 
     /// Convert into the shared error type used by the API and web layers.
     ///
-    /// Note: `meltingface-core` has no "401 with `RepoNotFound`" variant, so an
-    /// anonymous private-repo miss becomes [`HfError::Unauthorized`] (status
-    /// `401`), which keeps the existence-leak rule and is still mapped by
-    /// huggingface_hub onto `RepositoryNotFoundError`.
+    /// A private-repo miss becomes [`HfError::repo_not_found`]: `401` for
+    /// anonymous callers and `404` otherwise, both with
+    /// `X-Error-Code: RepoNotFound` (huggingface_hub over `http://` only maps
+    /// the error code, not the bare 401).
     pub fn into_hf_error(self) -> HfError {
         match self {
-            Self::NotFound { anonymous: true } => HfError::Unauthorized,
-            Self::NotFound { anonymous: false } => HfError::RepoNotFound,
+            Self::NotFound { anonymous } => HfError::repo_not_found(anonymous),
             Self::Unauthorized => HfError::Unauthorized,
             Self::Forbidden => HfError::Forbidden,
             Self::Gated => HfError::GatedRepo,

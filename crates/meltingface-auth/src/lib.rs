@@ -21,5 +21,5 @@ pub use password::{hash_password, verify_password, PasswordError};
 pub use reserved::{is_reserved, RESERVED_NAMES};
 pub use token::{
     base62_encode, generate_token, hash_token, is_token_shaped, parse_authorization, token_scope,
-    AuthHeaderError, Credentials, TOKEN_BYTES, TOKEN_PREFIX,
+    AuthHeaderError, Credentials, TOKEN_BYTES, TOKEN_ENCODED_LEN, TOKEN_PREFIX,
 };

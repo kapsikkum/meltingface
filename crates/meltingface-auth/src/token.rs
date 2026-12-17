@@ -1,6 +1,8 @@
 //! Access-token generation, hashing, and `Authorization` header parsing.
 
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::alphabet::STANDARD as BASE64_ALPHABET;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+use base64::engine::DecodePaddingMode;
 use base64::Engine as _;
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
@@ -12,6 +14,16 @@ pub const TOKEN_PREFIX: &str = "melt_";
 
 /// Number of random bytes in a token.
 pub const TOKEN_BYTES: usize = 32;
+
+/// Fixed width of the base62 body: `ceil(256 / log2(62))`.
+pub const TOKEN_ENCODED_LEN: usize = 43;
+
+/// Standard base64 that tolerates missing padding, since hand-built `Basic`
+/// headers often drop it.
+const BASE64_LENIENT: GeneralPurpose = GeneralPurpose::new(
+    &BASE64_ALPHABET,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
 
 /// Base62 alphabet (digits, upper, lower).
 const BASE62_ALPHABET: &[u8; 62] =
@@ -43,14 +55,16 @@ pub enum Credentials {
     },
 }
 
-/// Generate a new token: `melt_` followed by the base62 form of 32 random bytes.
+/// Generate a new token: `melt_` followed by the base62 form of 32 random bytes
+/// (256 bits from the OS RNG), left-padded with `0` to [`TOKEN_ENCODED_LEN`]
+/// characters so the length never varies.
 ///
 /// The plaintext is shown once; only [`hash_token`] output is stored.
 pub fn generate_token() -> String {
     let mut bytes = [0u8; TOKEN_BYTES];
-    let mut rng = OsRng;
-    rng.fill_bytes(&mut bytes);
-    format!("{TOKEN_PREFIX}{}", base62_encode(&bytes))
+    OsRng.fill_bytes(&mut bytes);
+    let body = base62_encode(&bytes);
+    format!("{TOKEN_PREFIX}{body:0>width$}", width = TOKEN_ENCODED_LEN)
 }
 
 /// sha256 of the plaintext, lowercase hex. This is what the database stores and
@@ -128,7 +142,7 @@ pub fn parse_authorization(value: &str) -> Result<Credentials, AuthHeaderError> 
     }
 
     if scheme.eq_ignore_ascii_case("basic") {
-        let decoded = BASE64_STANDARD
+        let decoded = BASE64_LENIENT
             .decode(rest.as_bytes())
             .map_err(|_| AuthHeaderError::BadBasic)?;
         let decoded = String::from_utf8(decoded).map_err(|_| AuthHeaderError::BadBasic)?;
@@ -145,6 +159,7 @@ pub fn parse_authorization(value: &str) -> Result<Credentials, AuthHeaderError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD;
 
     #[test]
     fn base62_is_big_endian_and_stable() {
@@ -161,13 +176,23 @@ mod tests {
         let token = generate_token();
         assert!(token.starts_with(TOKEN_PREFIX), "{token}");
         assert!(is_token_shaped(&token));
-        // 32 bytes ~= 44 base62 characters.
-        let encoded = token.trim_start_matches(TOKEN_PREFIX);
-        assert!((38..=43).contains(&encoded.len()), "{}", encoded.len());
+        assert_eq!(token.len(), TOKEN_PREFIX.len() + TOKEN_ENCODED_LEN);
         assert_ne!(token, generate_token());
         assert!(!is_token_shaped("melt_"));
         assert!(!is_token_shaped("ghp_abc"));
         assert!(!is_token_shaped("melt_ab-cd"));
+    }
+
+    #[test]
+    fn max_value_fits_the_fixed_width() {
+        assert_eq!(base62_encode(&[0xff; TOKEN_BYTES]).len(), TOKEN_ENCODED_LEN);
+    }
+
+    #[test]
+    fn generated_tokens_do_not_repeat() {
+        let tokens: std::collections::HashSet<String> =
+            (0..256).map(|_| generate_token()).collect();
+        assert_eq!(tokens.len(), 256);
     }
 
     #[test]
@@ -200,7 +225,7 @@ mod tests {
     #[test]
     fn parses_basic() {
         // base64("alice:melt_abc")
-        let header = format!("Basic {}", BASE64_STANDARD.encode("alice:melt_abc"));
+        let header = format!("Basic {}", STANDARD.encode("alice:melt_abc"));
         assert_eq!(
             parse_authorization(&header).expect("basic"),
             Credentials::Basic {
@@ -210,7 +235,7 @@ mod tests {
         );
 
         // A password may contain colons; only the first one separates.
-        let header = format!("Basic {}", BASE64_STANDARD.encode("alice:pa:ss"));
+        let header = format!("Basic {}", STANDARD.encode("alice:pa:ss"));
         assert_eq!(
             parse_authorization(&header).expect("basic"),
             Credentials::Basic {
@@ -219,9 +244,24 @@ mod tests {
             }
         );
 
-        let header = format!("Basic {}", BASE64_STANDARD.encode("nocolon"));
+        let header = format!("Basic {}", STANDARD.encode("nocolon"));
         assert!(parse_authorization(&header).is_err());
         assert!(parse_authorization("Basic !!!notbase64").is_err());
+        // Missing padding is tolerated; invalid UTF-8 and empty payloads are not.
+        let unpadded = format!("Basic {}", STANDARD.encode("a:b").trim_end_matches('='));
+        assert!(parse_authorization(&unpadded).is_ok());
+        assert!(parse_authorization("Basic").is_err());
+        assert!(
+            parse_authorization(&format!("Basic {}", STANDARD.encode([0xff, b':', 0xfe]))).is_err()
+        );
+        // Empty username (`:token`) is valid.
+        assert_eq!(
+            parse_authorization(&format!("Basic {}", STANDARD.encode(":melt_x"))).expect("basic"),
+            Credentials::Basic {
+                username: String::new(),
+                password: "melt_x".to_owned()
+            }
+        );
     }
 
     #[test]

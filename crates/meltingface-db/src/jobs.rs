@@ -130,7 +130,8 @@ impl Db {
     /// Claim the oldest claimable job, optionally restricted to `kind`.
     ///
     /// Claimable means `queued` and past its backoff, or `running` with an
-    /// expired lease. The claim is atomic: the `UPDATE` both selects and
+    /// expired lease and attempts left (a crash-looping job that exhausted its
+    /// budget is failed by [`Db::requeue_expired_jobs`] instead). The claim is atomic: the `UPDATE` both selects and
     /// stamps the row, so concurrent workers never get the same job.
     pub async fn claim_next_job(&self, kind: Option<&str>, lease_secs: i64) -> Result<Option<Job>> {
         let at = now();
@@ -146,7 +147,7 @@ impl Db {
                    SELECT id FROM jobs
                    WHERE ((state = 'queued' AND run_after <= ?1)
                           OR (state = 'running' AND lease_until IS NOT NULL
-                              AND lease_until < ?1))
+                              AND lease_until < ?1 AND attempts < max_attempts))
                      AND (?3 IS NULL OR kind = ?3)
                    ORDER BY run_after, id
                    LIMIT 1
@@ -194,12 +195,13 @@ impl Db {
         Ok(())
     }
 
-    /// Mark a job done.
+    /// Mark a running job done; `None` when it is not running (finished, or
+    /// its lease was lost and the job re-queued).
     pub async fn complete_job(&self, id: i64) -> Result<Option<Job>> {
         let sql = format!(
             r#"UPDATE jobs
                SET state = 'done', finished_at = ?1, lease_until = NULL, error = NULL
-               WHERE id = ?2
+               WHERE id = ?2 AND state = 'running'
                RETURNING {JOB_COLUMNS}"#
         );
         let job = sqlx::query_as::<_, Job>(&sql)
@@ -210,7 +212,7 @@ impl Db {
         Ok(job)
     }
 
-    /// Record a failure.
+    /// Record a failure of a running job (`None` when it is not running).
     ///
     /// While attempts remain the job returns to `queued` with exponential
     /// backoff (`5 * 2^attempts` seconds, capped by the shift); otherwise it
@@ -225,7 +227,7 @@ impl Db {
                    run_after = CASE WHEN attempts >= max_attempts
                                     THEN run_after
                                     ELSE ?1 + (5 * (1 << MIN(attempts, 8))) END
-               WHERE id = ?3
+               WHERE id = ?3 AND state = 'running'
                RETURNING {JOB_COLUMNS}"#
         );
         let job = sqlx::query_as::<_, Job>(&sql)
@@ -238,12 +240,19 @@ impl Db {
     }
 
     /// Return every job with an expired lease to the queue (startup recovery).
+    /// Jobs that already used their whole attempt budget become `failed`.
     pub async fn requeue_expired_jobs(&self) -> Result<u64> {
+        let at = now();
         let rows = sqlx::query(
-            "UPDATE jobs SET state = 'queued', lease_until = NULL
-             WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until < ?",
+            "UPDATE jobs
+             SET state = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
+                 finished_at = CASE WHEN attempts >= max_attempts THEN ?1 ELSE NULL END,
+                 error = CASE WHEN attempts >= max_attempts
+                              THEN COALESCE(error, 'lease expired') ELSE error END,
+                 lease_until = NULL
+             WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until < ?1",
         )
-        .bind(now())
+        .bind(at)
         .execute(self.write_pool())
         .await?
         .rows_affected();

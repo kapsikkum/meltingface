@@ -17,8 +17,8 @@ CREATE TABLE users (
     username      TEXT    NOT NULL COLLATE NOCASE UNIQUE,
     email         TEXT    COLLATE NOCASE,
     password_hash TEXT,
-    is_admin      INTEGER NOT NULL DEFAULT 0,
-    disabled      INTEGER NOT NULL DEFAULT 0,
+    is_admin      INTEGER NOT NULL DEFAULT 0 CHECK (is_admin IN (0, 1)),
+    disabled      INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1)),
     created_at    INTEGER NOT NULL
 );
 
@@ -73,9 +73,9 @@ CREATE TABLE repos (
     -- NULL for legacy single-segment ids (e.g. `gpt2`).
     namespace      TEXT    COLLATE NOCASE,
     name           TEXT    NOT NULL COLLATE NOCASE,
-    private        INTEGER NOT NULL DEFAULT 0,
-    gated          INTEGER NOT NULL DEFAULT 0,
-    disabled       INTEGER NOT NULL DEFAULT 0,
+    private        INTEGER NOT NULL DEFAULT 0 CHECK (private IN (0, 1)),
+    gated          INTEGER NOT NULL DEFAULT 0 CHECK (gated IN (0, 1)),
+    disabled       INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1)),
     created_at     INTEGER NOT NULL,
     updated_at     INTEGER NOT NULL,
     default_branch TEXT    NOT NULL DEFAULT 'main',
@@ -114,7 +114,7 @@ CREATE INDEX repo_collaborators_user ON repo_collaborators (user_id);
 
 CREATE TABLE lfs_objects (
     oid         TEXT    PRIMARY KEY,
-    size        INTEGER NOT NULL,
+    size        INTEGER NOT NULL CHECK (size >= 0),
     created_at  INTEGER NOT NULL,
     verified_at INTEGER
 );
@@ -192,16 +192,22 @@ CREATE INDEX audit_log_target ON audit_log (target);
 -- -------------------------------------------------------------------- search
 
 -- Full text index over the repo's full id (`ns/name`), tags and card text.
--- The rowid mirrors `repos.rowid`; triggers keep it in sync.
+--
+-- Plain (not external-content) FTS5 table, keyed by `repo_id` rather than
+-- `repos.rowid`: `repos` has a TEXT primary key, so its implicit rowid may be
+-- renumbered by VACUUM. Triggers keep the index in sync; because the table
+-- stores its own copy of the text, deleting a row needs no 'delete' command
+-- with the old values.
 CREATE VIRTUAL TABLE repos_fts USING fts5 (
+    repo_id UNINDEXED,
     full_id,
     tags,
     card,
     tokenize = 'unicode61 remove_diacritics 2'
 );
 
-INSERT INTO repos_fts (rowid, full_id, tags, card)
-SELECT r.rowid,
+INSERT INTO repos_fts (repo_id, full_id, tags, card)
+SELECT r.id,
        IFNULL(r.namespace || '/', '') || r.name,
        replace(r.tags, '"', ' '),
        IFNULL(r.card_data, '')
@@ -209,9 +215,9 @@ FROM repos r;
 
 CREATE TRIGGER repos_fts_after_insert AFTER INSERT ON repos
 BEGIN
-    INSERT INTO repos_fts (rowid, full_id, tags, card)
+    INSERT INTO repos_fts (repo_id, full_id, tags, card)
     VALUES (
-        new.rowid,
+        new.id,
         IFNULL(new.namespace || '/', '') || new.name,
         replace(new.tags, '"', ' '),
         IFNULL(new.card_data, '')
@@ -220,15 +226,17 @@ END;
 
 CREATE TRIGGER repos_fts_after_delete AFTER DELETE ON repos
 BEGIN
-    DELETE FROM repos_fts WHERE rowid = old.rowid;
+    DELETE FROM repos_fts WHERE repo_id = old.id;
 END;
 
-CREATE TRIGGER repos_fts_after_update AFTER UPDATE ON repos
+-- Only the indexed inputs: counters and `updated_at` change constantly.
+CREATE TRIGGER repos_fts_after_update
+AFTER UPDATE OF namespace, name, tags, card_data ON repos
 BEGIN
-    DELETE FROM repos_fts WHERE rowid = old.rowid;
-    INSERT INTO repos_fts (rowid, full_id, tags, card)
+    DELETE FROM repos_fts WHERE repo_id = old.id;
+    INSERT INTO repos_fts (repo_id, full_id, tags, card)
     VALUES (
-        new.rowid,
+        new.id,
         IFNULL(new.namespace || '/', '') || new.name,
         replace(new.tags, '"', ' '),
         IFNULL(new.card_data, '')

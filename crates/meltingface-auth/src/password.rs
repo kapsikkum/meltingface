@@ -8,16 +8,29 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use argon2::Argon2;
 use rand_core::OsRng;
 
+/// Longest password accepted, in bytes. Bounds the work an unauthenticated
+/// caller can make argon2 do.
+pub const MAX_PASSWORD_LEN: usize = 1024;
+
 /// Failure to produce a hash. Verification never fails, it returns `false`.
 #[derive(Debug, thiserror::Error)]
 pub enum PasswordError {
     /// The hash could not be computed.
     #[error("password hashing failed: {0}")]
     Hash(String),
+    /// The password exceeds [`MAX_PASSWORD_LEN`].
+    #[error("password is too long")]
+    TooLong,
 }
 
 /// Hash a password with argon2id and a fresh random salt.
+///
+/// Parameters are the argon2 crate defaults (argon2id, v19, m=19456 KiB, t=2,
+/// p=1), the OWASP minimum recommendation; they are embedded in the PHC string.
 pub fn hash_password(password: &str) -> Result<String, PasswordError> {
+    if password.len() > MAX_PASSWORD_LEN {
+        return Err(PasswordError::TooLong);
+    }
     let salt = SaltString::generate(&mut OsRng);
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)
@@ -31,6 +44,9 @@ pub fn hash_password(password: &str) -> Result<String, PasswordError> {
 /// between "no such user" and "wrong password" are the caller's problem (compare
 /// against a dummy hash when the user does not exist).
 pub fn verify_password(password: &str, phc_hash: &str) -> bool {
+    if password.len() > MAX_PASSWORD_LEN {
+        return false;
+    }
     let Ok(parsed) = PasswordHash::new(phc_hash) else {
         return false;
     };
@@ -54,6 +70,23 @@ mod tests {
             "not a phc string"
         ));
         assert!(!verify_password("", &hash));
+    }
+
+    #[test]
+    fn default_parameters_are_argon2id_owasp() {
+        let hash = hash_password("x").expect("hash");
+        assert!(
+            hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
+            "{hash}"
+        );
+    }
+
+    #[test]
+    fn overlong_passwords_are_refused() {
+        let long = "a".repeat(MAX_PASSWORD_LEN + 1);
+        assert!(matches!(hash_password(&long), Err(PasswordError::TooLong)));
+        let hash = hash_password("x").expect("hash");
+        assert!(!verify_password(&long, &hash));
     }
 
     #[test]

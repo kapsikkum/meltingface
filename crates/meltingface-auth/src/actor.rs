@@ -78,9 +78,10 @@ impl Scope {
 }
 
 /// Who is making a request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Actor {
     /// No credentials presented.
+    #[default]
     Anonymous,
     /// A user authenticated by a token or session.
     User {
@@ -151,12 +152,6 @@ impl Actor {
             Self::Anonymous => "anonymous".to_owned(),
             Self::User { name, .. } => format!("user:{name}"),
         }
-    }
-}
-
-impl Default for Actor {
-    fn default() -> Self {
-        Self::Anonymous
     }
 }
 
