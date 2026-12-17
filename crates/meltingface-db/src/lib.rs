@@ -1,5 +1,121 @@
-//! sqlx models, migrations, and queries. Placeholder crate for the M1
-//! milestone.
+//! sqlx models, migrations, and queries for meltingface.
+//!
+//! [`Db`] owns two SQLite pools: a single-connection write pool (SQLite has one
+//! writer) and a small read pool that can run concurrently under WAL. All query
+//! functions use the sqlx *runtime* API (`sqlx::query`, `query_as` + `FromRow`),
+//! never the compile-time checked macros, so the crate builds without a live
+//! database or offline query data.
+//!
+//! Functions are grouped by domain in sibling modules but exposed as inherent
+//! methods on [`Db`], e.g. [`Db::create_user`], [`Db::claim_next_job`].
 
-/// Placeholder so the crate has a stable public path from day one.
-pub const CRATE_NAME: &str = "meltingface-db";
+use std::str::FromStr;
+use std::time::Duration;
+
+use sqlx::migrate::Migrator;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::SqlitePool;
+
+mod audit;
+mod collaborators;
+mod error;
+mod jobs;
+mod lfs;
+mod mirrors;
+mod namespaces;
+mod orgs;
+mod repos;
+mod search;
+mod time;
+mod tokens;
+mod users;
+
+pub use audit::AuditEntry;
+pub use collaborators::Collaborator;
+pub use error::{DbError, Result};
+pub use jobs::{Job, JobState, DEFAULT_LEASE, DEFAULT_MAX_ATTEMPTS};
+pub use lfs::LfsObject;
+pub use mirrors::{Mirror, NewMirror};
+pub use namespaces::{Namespace, NamespaceKind};
+pub use orgs::{Org, OrgMember, OrgRole};
+pub use repos::{
+    CardMeta, NewRepo, Repo, RepoFilter, RepoSort, RepoViewer, DEFAULT_LIMIT, MAX_LIMIT,
+};
+pub use search::{escape_fts_query, fts_terms, has_search_terms};
+pub use time::now;
+pub use tokens::{Token, TokenWithUser, LAST_USED_THROTTLE};
+pub use users::User;
+
+/// Embedded migrations, run automatically by [`Db::connect`].
+///
+/// The path is relative to `crates/meltingface-db/`, so this points at the
+/// workspace-level `migrations/` directory.
+pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
+
+/// Open handle to the database.
+#[derive(Debug, Clone)]
+pub struct Db {
+    write: SqlitePool,
+    read: SqlitePool,
+}
+
+impl Db {
+    /// Connect to `url` (a `sqlite://path` URL), creating the file if needed and
+    /// applying migrations.
+    ///
+    /// Reads use WAL with `synchronous=NORMAL`; foreign keys are enforced on
+    /// every connection and a 5 s busy timeout absorbs short write bursts.
+    pub async fn connect(url: &str) -> Result<Self> {
+        let options = SqliteConnectOptions::from_str(url)?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+
+        // SQLite allows exactly one writer; serialising writes through one
+        // connection removes SQLITE_BUSY between our own tasks.
+        let write = SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_with(options.clone())
+            .await?;
+
+        let read = SqlitePoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_with(options)
+            .await?;
+
+        MIGRATOR.run(&write).await?;
+
+        Ok(Self { write, read })
+    }
+
+    /// The single-connection write pool.
+    pub fn write_pool(&self) -> &SqlitePool {
+        &self.write
+    }
+
+    /// The read pool.
+    pub fn read_pool(&self) -> &SqlitePool {
+        &self.read
+    }
+
+    /// Close both pools, waiting for in-flight queries.
+    pub async fn close(&self) {
+        self.write.close().await;
+        self.read.close().await;
+    }
+
+    /// Round-trip a trivial query; used by health checks and tests.
+    pub async fn ping(&self) -> Result<()> {
+        sqlx::query("SELECT 1").execute(&self.read).await?;
+        Ok(())
+    }
+}
+
+/// Convenience for tests and callers that build a URL from a path.
+pub fn sqlite_url(path: impl AsRef<std::path::Path>) -> String {
+    format!("sqlite://{}", path.as_ref().display())
+}

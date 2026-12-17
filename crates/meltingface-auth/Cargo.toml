@@ -5,3 +5,24 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+meltingface-core.workspace = true
+meltingface-db.workspace = true
+
+anyhow.workspace = true
+hex.workspace = true
+http.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+# argon2id password hashing (PHC strings) and its `rand_core::OsRng`, which also
+# supplies the randomness for token generation.
+argon2 = "0.5.3"
+base64 = "0.22.1"
+# Same `rand_core` the argon2 stack uses; the `getrandom` feature is what makes
+# `OsRng` exist, and enabling it here unifies features across the graph.
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile.workspace = true
