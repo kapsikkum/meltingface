@@ -6,7 +6,10 @@ requires-python = ">=3.11"
 dependencies = [
   "pytest>=8.0",
   "pytest-timeout>=2.3",
-  "huggingface_hub",
+  # Default resolution is the 2.x client line.  tests/compat/run.sh narrows this
+  # via `--with 'huggingface_hub<spec>'`; uv lets the --with requirement win, so
+  # the 0.3x / 1.x matrix lines still resolve.
+  "huggingface_hub>=2,<3",
   "requests>=2.31",
 ]
 

@@ -42,10 +42,12 @@ run_variant() {
   fi
 }
 
-# Base resolution comes from tests/compat/pyproject.toml; --with narrows the
-# huggingface_hub range for each run of the pinned matrix.
+# Base resolution comes from tests/compat/pyproject.toml (huggingface_hub>=2,<3);
+# --with narrows the huggingface_hub range for each run of the pinned matrix.
+# uv resolves against the --with requirement, so older lines still work.
 run_variant "huggingface_hub<1" "<1" "$@"
 run_variant "huggingface_hub>=1,<2" ">=1,<2" "$@"
+run_variant "huggingface_hub>=2,<3 (pyproject default)" ">=2,<3" "$@"
 
 echo
 echo "=== summary ==="

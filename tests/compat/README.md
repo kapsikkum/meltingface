@@ -14,17 +14,27 @@ the whole suite is skipped and exits 0.
 * a built server: `target/debug/melt`, or `MELT_BIN=/path/to/melt`
 
 ```sh
-nix develop -c uv run --project tests/compat pytest tests/compat          # one client line (locked in uv.lock)
+nix develop -c uv run --project tests/compat pytest tests/compat          # default line: huggingface_hub 2.x
 bash tests/compat/run.sh                                                  # full matrix, re-execs into nix develop
 bash tests/compat/run.sh -k download -q                                   # extra args go to pytest
 ```
 
-The matrix (`tests/compat/run.sh`) runs:
+The matrix (`tests/compat/run.sh`) runs three pinned client lines:
 
 ```sh
-uv run --project tests/compat --with 'huggingface_hub<1'    pytest tests/compat
-uv run --project tests/compat --with 'huggingface_hub>=1,<2' pytest tests/compat
+uv run --project tests/compat --with 'huggingface_hub<1'      pytest tests/compat   # 0.3x
+uv run --project tests/compat --with 'huggingface_hub>=1,<2'  pytest tests/compat   # 1.x
+uv run --project tests/compat --with 'huggingface_hub>=2,<3'  pytest tests/compat   # 2.x (= pyproject default)
 ```
+
+`tests/compat/pyproject.toml` pins `huggingface_hub>=2,<3`, so a plain
+`uv run --project tests/compat` resolves the 2.x line (currently 2.8.0);
+`--with` narrows the range for the older lines. Client-specific differences the
+helpers absorb: `ModelInfo.cardData` is a dict subclass (`CardData`) in every
+line, `RepoFile`/`RepoFolder`/`BlobLfsInfo`/`GitRefs`/`CommitInfo` field names
+are unchanged, error classes live in `huggingface_hub.errors` (also re-exported
+from `huggingface_hub.utils`), and the 2.x pytest plugin is disabled with
+`-p no:huggingface_hub` so a 2.x entry point cannot shadow a 0.3x install.
 
 ## Server contract assumed by the fixtures
 
