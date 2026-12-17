@@ -1,0 +1,37 @@
+//! Store error type.
+
+use crate::oid::{InvalidOid, Oid};
+use crate::pointer::PointerError;
+
+/// Failure while reading or writing blobs.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// Filesystem error.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// Blob not present.
+    #[error("blob {0} not found")]
+    NotFound(Oid),
+    /// Declared size does not match the written bytes.
+    #[error("size mismatch: expected {expected} bytes, got {actual}")]
+    SizeMismatch {
+        /// Expected size.
+        expected: u64,
+        /// Actual size.
+        actual: u64,
+    },
+    /// Written bytes hash to a different oid.
+    #[error("hash mismatch: expected {expected}, got {actual}")]
+    HashMismatch {
+        /// Expected oid.
+        expected: Oid,
+        /// Actual oid.
+        actual: Oid,
+    },
+    /// Invalid oid input.
+    #[error(transparent)]
+    InvalidOid(#[from] InvalidOid),
+    /// Invalid LFS pointer.
+    #[error(transparent)]
+    Pointer(#[from] PointerError),
+}

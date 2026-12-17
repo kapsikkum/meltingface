@@ -1,0 +1,168 @@
+//! Process configuration: defaults, optional TOML file, `MELT_*` environment.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use figment::providers::{Env, Format, Serialized, Toml};
+use figment::Figment;
+use serde::{Deserialize, Serialize};
+
+/// Default listen address.
+pub const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+
+/// Default upstream endpoint allowlist.
+pub const DEFAULT_UPSTREAM_ALLOWLIST: &[&str] = &["https://huggingface.co"];
+
+/// Runtime configuration.
+///
+/// Load order (later wins): built-in defaults, TOML file, `MELT_`-prefixed
+/// environment variables. CLI flags are applied on top by the binary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Address to bind the HTTP server to.
+    pub listen: SocketAddr,
+    /// Public base URL used in generated links and `Link` headers.
+    pub public_url: Option<String>,
+    /// Root data directory (blobs, repos, tmp, default database).
+    pub data_dir: PathBuf,
+    /// Database URL. Defaults to a SQLite file inside `data_dir`.
+    pub db_url: Option<String>,
+    /// Whether self-service registration is enabled.
+    pub allow_registration: bool,
+    /// Upstream endpoints that mirrors may use.
+    pub upstream_allowlist: Vec<String>,
+    /// Maximum number of concurrent mirror downloads.
+    pub mirror_concurrency: usize,
+    /// Free space kept on the data filesystem, in bytes.
+    pub storage_reserve_bytes: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: DEFAULT_LISTEN,
+            public_url: None,
+            data_dir: PathBuf::from("./data"),
+            db_url: None,
+            allow_registration: false,
+            upstream_allowlist: DEFAULT_UPSTREAM_ALLOWLIST
+                .iter()
+                .map(|url| (*url).to_owned())
+                .collect(),
+            mirror_concurrency: 4,
+            storage_reserve_bytes: 0,
+        }
+    }
+}
+
+impl Config {
+    /// Load the configuration from built-in defaults, an optional TOML file,
+    /// and `MELT_*` environment variables.
+    pub fn load(path: Option<&Path>) -> Result<Self, figment::Error> {
+        let mut figment = Figment::new().merge(Serialized::defaults(Self::default()));
+        if let Some(path) = path {
+            figment = figment.merge(Toml::file(path));
+        }
+        figment.merge(Env::prefixed("MELT_")).extract()
+    }
+
+    /// Effective database URL, defaulting to SQLite in the data directory.
+    pub fn database_url(&self) -> String {
+        match &self.db_url {
+            Some(url) => url.clone(),
+            None => format!(
+                "sqlite://{}",
+                self.data_dir.join("meltingface.db").display()
+            ),
+        }
+    }
+
+    /// Path of the SQLite database, when the default is in effect.
+    pub fn sqlite_path(&self) -> Option<PathBuf> {
+        self.db_url
+            .is_none()
+            .then(|| self.data_dir.join("meltingface.db"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn defaults() {
+        let cfg = Config::load(None).expect("defaults load");
+        assert_eq!(cfg.listen.to_string(), "127.0.0.1:8080");
+        assert_eq!(cfg.data_dir, PathBuf::from("./data"));
+        assert!(!cfg.allow_registration);
+        assert_eq!(cfg.upstream_allowlist, vec!["https://huggingface.co"]);
+        assert_eq!(cfg.mirror_concurrency, 4);
+        assert_eq!(cfg.storage_reserve_bytes, 0);
+        assert_eq!(cfg.public_url, None);
+        assert_eq!(
+            cfg.database_url(),
+            format!(
+                "sqlite://{}",
+                PathBuf::from("./data/meltingface.db").display()
+            )
+        );
+        assert_eq!(
+            cfg.sqlite_path(),
+            Some(PathBuf::from("./data/meltingface.db"))
+        );
+    }
+
+    #[test]
+    fn toml_overrides_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let mut file = std::fs::File::create(&path).expect("create config");
+        writeln!(
+            file,
+            r#"
+listen = "0.0.0.0:9000"
+data_dir = "/srv/meltingface"
+public_url = "https://hf.example.com"
+allow_registration = true
+mirror_concurrency = 16
+storage_reserve_bytes = 1073741824
+upstream_allowlist = ["https://huggingface.co", "https://hf.example.net"]
+"#
+        )
+        .expect("write config");
+        drop(file);
+
+        let cfg = Config::load(Some(&path)).expect("load config");
+        assert_eq!(cfg.listen.to_string(), "0.0.0.0:9000");
+        assert_eq!(cfg.data_dir, PathBuf::from("/srv/meltingface"));
+        assert_eq!(cfg.public_url.as_deref(), Some("https://hf.example.com"));
+        assert!(cfg.allow_registration);
+        assert_eq!(cfg.mirror_concurrency, 16);
+        assert_eq!(cfg.storage_reserve_bytes, 1_073_741_824);
+        assert_eq!(cfg.upstream_allowlist.len(), 2);
+        assert_eq!(
+            cfg.database_url(),
+            "sqlite:///srv/meltingface/meltingface.db"
+        );
+    }
+
+    #[test]
+    fn explicit_db_url_wins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "db_url = \"sqlite:///tmp/x.db\"\n").expect("write config");
+        let cfg = Config::load(Some(&path)).expect("load config");
+        assert_eq!(cfg.database_url(), "sqlite:///tmp/x.db");
+        assert_eq!(cfg.sqlite_path(), None);
+    }
+
+    #[test]
+    fn missing_file_is_ignored() {
+        let cfg = Config::load(Some(Path::new("/nonexistent/meltingface.toml")))
+            .expect("missing config file is not an error");
+        assert_eq!(cfg, Config::default());
+    }
+}
