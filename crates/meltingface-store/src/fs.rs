@@ -103,17 +103,20 @@ impl FsBlobStore {
     async fn commit(&self, tmp_path: &Path, oid: &Oid) -> Result<(), StoreError> {
         let dest = self.path(oid);
         if tokio::fs::try_exists(&dest).await? {
-            tokio::fs::remove_file(tmp_path).await?;
             return Ok(());
         }
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
+        let parent = dest.parent().expect("blob path has a parent");
+        tokio::fs::create_dir_all(parent).await?;
+        // Immutable before it becomes visible. Concurrent identical writers may
+        // both rename; the last one atomically replaces equal content.
+        set_read_only(tmp_path).await?;
         tokio::fs::rename(tmp_path, &dest).await?;
-        set_read_only(&dest).await?;
-        if let Some(parent) = dest.parent() {
-            fsync_dir(parent).await?;
+        // Persist the new entry and any directories created above it.
+        fsync_dir(parent).await?;
+        if let Some(fan) = parent.parent() {
+            fsync_dir(fan).await?;
         }
+        fsync_dir(&self.blob_dir()).await?;
         Ok(())
     }
 }
@@ -150,16 +153,13 @@ impl BlobStore for FsBlobStore {
         start: u64,
         len: Option<u64>,
     ) -> Result<BlobReader, StoreError> {
-        let total = self.size(oid).await?;
+        let mut file = self.open_read(oid).await?;
+        let total = file.metadata().await?.len();
         if start > total {
-            return Err(StoreError::SizeMismatch {
-                expected: total,
-                actual: start,
-            });
+            return Err(StoreError::RangeNotSatisfiable { start, size: total });
         }
         let available = total - start;
         let limit = len.map_or(available, |len| len.min(available));
-        let mut file = self.open_read(oid).await?;
         file.seek(io::SeekFrom::Start(start)).await?;
         Ok(file.take(limit))
     }
@@ -169,19 +169,11 @@ impl BlobStore for FsBlobStore {
         expected: Option<(Oid, u64)>,
         mut stream: ByteStream,
     ) -> Result<(Oid, u64), StoreError> {
-        let tmp_path = self.tmp_path();
-        let staged = self.stage(&tmp_path, expected, &mut stream).await;
-        let (oid, size) = match staged {
-            Ok(value) => value,
-            Err(err) => {
-                remove_if_exists(&tmp_path).await;
-                return Err(err);
-            }
-        };
-        if let Err(err) = self.commit(&tmp_path, &oid).await {
-            remove_if_exists(&tmp_path).await;
-            return Err(err);
-        }
+        // The guard removes the temporary file on error and when this future is
+        // dropped mid-write; after a successful rename the path no longer exists.
+        let guard = TmpGuard(self.tmp_path());
+        let (oid, size) = self.stage(&guard.0, expected, &mut stream).await?;
+        self.commit(&guard.0, &oid).await?;
         Ok((oid, size))
     }
 
@@ -244,8 +236,13 @@ impl BlobStore for FsBlobStore {
     }
 }
 
-async fn remove_if_exists(path: &Path) {
-    let _ = tokio::fs::remove_file(path).await;
+/// Removes a staged temporary file when dropped.
+struct TmpGuard(PathBuf);
+
+impl Drop for TmpGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[cfg(unix)]

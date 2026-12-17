@@ -34,24 +34,27 @@ impl LfsPointer {
     }
 
     /// Parse pointer bytes.
+    ///
+    /// Strict: the canonical layout emitted by [`LfsPointer`] is required, that
+    /// is the version line, then `oid`, then `size`, each terminated by a bare
+    /// `\n`. Carriage returns, blank lines, unknown keys and reordered keys are
+    /// rejected so that every accepted pointer round-trips byte for byte.
     pub fn parse(bytes: &[u8]) -> Result<Self, PointerError> {
         if bytes.len() > MAX_POINTER_LEN {
             return Err(PointerError::TooLong);
         }
         let text = std::str::from_utf8(bytes).map_err(|_| PointerError::NotUtf8)?;
         let mut lines = text.split('\n');
-        let version = lines.next().ok_or(PointerError::BadVersion)?;
-        if version.trim_end_matches('\r') != POINTER_VERSION_LINE {
+        if lines.next() != Some(POINTER_VERSION_LINE) {
             return Err(PointerError::BadVersion);
         }
+        let body = text[POINTER_VERSION_LINE.len() + 1..]
+            .strip_suffix('\n')
+            .ok_or(PointerError::MissingNewline)?;
 
         let mut oid = None;
         let mut size = None;
-        for raw in lines {
-            let line = raw.trim_end_matches('\r');
-            if line.is_empty() {
-                continue;
-            }
+        for line in body.split('\n') {
             let (key, value) = line
                 .split_once(' ')
                 .ok_or_else(|| PointerError::MalformedLine(line.to_owned()))?;
@@ -59,6 +62,9 @@ impl LfsPointer {
                 "oid" => {
                     if oid.is_some() {
                         return Err(PointerError::DuplicateField("oid"));
+                    }
+                    if size.is_some() {
+                        return Err(PointerError::FieldOrder);
                     }
                     let digest = value.strip_prefix(OID_PREFIX).ok_or_else(|| {
                         PointerError::InvalidField {
@@ -72,13 +78,14 @@ impl LfsPointer {
                     if size.is_some() {
                         return Err(PointerError::DuplicateField("size"));
                     }
-                    let parsed = value
-                        .parse::<u64>()
-                        .map_err(|_| PointerError::InvalidField {
-                            field: "size",
-                            value: value.to_owned(),
-                        })?;
-                    size = Some(parsed);
+                    let invalid = || PointerError::InvalidField {
+                        field: "size",
+                        value: value.to_owned(),
+                    };
+                    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(invalid());
+                    }
+                    size = Some(value.parse::<u64>().map_err(|_| invalid())?);
                 }
                 other => return Err(PointerError::UnknownField(other.to_owned())),
             }
@@ -134,6 +141,12 @@ pub enum PointerError {
     /// First line missing or wrong.
     #[error("unsupported or missing LFS pointer version line")]
     BadVersion,
+    /// Pointer does not end with a newline.
+    #[error("LFS pointer must end with a newline")]
+    MissingNewline,
+    /// Keys are not in the canonical `oid`, `size` order.
+    #[error("LFS pointer keys must appear in the order oid, size")]
+    FieldOrder,
     /// Required field absent.
     #[error("missing LFS pointer field {0:?}")]
     MissingField(&'static str),
@@ -165,17 +178,16 @@ mod tests {
 
     use super::*;
 
-    fn sample() -> (&'static str, &'static str, u64) {
+    fn sample() -> (&'static str, u64) {
         (
             "8f0b5be5e0f9c1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a",
-            "main",
             123456789,
         )
     }
 
     #[test]
     fn roundtrip() {
-        let (hex, _branch, size) = sample();
+        let (hex, size) = sample();
         let oid = Oid::from_hex(hex).expect("oid");
         let pointer = LfsPointer::new(oid.clone(), size);
         let bytes = pointer.to_bytes();
@@ -246,6 +258,55 @@ mod tests {
                 PointerError::MalformedLine("nokeyvalue".to_owned()),
             ),
             ("not a pointer".to_owned(), PointerError::BadVersion),
+            (
+                format!("{POINTER_VERSION_LINE}\noid sha256:{hex}\nsize 1"),
+                PointerError::MissingNewline,
+            ),
+            (
+                format!("{POINTER_VERSION_LINE}\r\noid sha256:{hex}\nsize 1\n"),
+                PointerError::BadVersion,
+            ),
+            (
+                format!("{POINTER_VERSION_LINE}\noid sha256:{hex}\r\nsize 1\n"),
+                PointerError::InvalidOid(InvalidOid(format!("{hex}\r"))),
+            ),
+            (
+                format!("{POINTER_VERSION_LINE}\nsize 1\noid sha256:{hex}\n"),
+                PointerError::FieldOrder,
+            ),
+            (
+                format!("{POINTER_VERSION_LINE}\noid sha256:{hex}\n\nsize 1\n"),
+                PointerError::MalformedLine(String::new()),
+            ),
+            (
+                format!("{POINTER_VERSION_LINE}\noid sha256:{hex}\nsize 1\n\n"),
+                PointerError::MalformedLine(String::new()),
+            ),
+            (
+                format!("{POINTER_VERSION_LINE}\noid sha256:{hex}\nsize +1\n"),
+                PointerError::InvalidField {
+                    field: "size",
+                    value: "+1".to_owned(),
+                },
+            ),
+            (
+                format!("{POINTER_VERSION_LINE}\noid sha256:{hex}\nsize 99999999999999999999\n"),
+                PointerError::InvalidField {
+                    field: "size",
+                    value: "99999999999999999999".to_owned(),
+                },
+            ),
+            (
+                format!(
+                    "{POINTER_VERSION_LINE}\noid sha256:{}\nsize 1\n",
+                    hex.to_uppercase()
+                ),
+                PointerError::InvalidOid(InvalidOid(hex.to_uppercase())),
+            ),
+            (
+                format!("{POINTER_VERSION_LINE}\noid sha256:{hex}\nsize 1\noid sha256:{hex}\n"),
+                PointerError::DuplicateField("oid"),
+            ),
         ];
         for (bytes, expected) in cases {
             assert_eq!(

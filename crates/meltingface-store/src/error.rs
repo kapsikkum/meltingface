@@ -12,6 +12,14 @@ pub enum StoreError {
     /// Blob not present.
     #[error("blob {0} not found")]
     NotFound(Oid),
+    /// Requested range starts past the end of the blob.
+    #[error("range start {start} is beyond blob size {size}")]
+    RangeNotSatisfiable {
+        /// Requested start offset.
+        start: u64,
+        /// Blob size.
+        size: u64,
+    },
     /// Declared size does not match the written bytes.
     #[error("size mismatch: expected {expected} bytes, got {actual}")]
     SizeMismatch {

@@ -10,7 +10,6 @@ use tokio::fs::File;
 use tokio::io::Take;
 
 use crate::error::StoreError;
-use crate::fs::FsBlobStore;
 use crate::oid::Oid;
 
 /// Chunk stream accepted by [`BlobStore::put_stream`].
@@ -65,8 +64,3 @@ pub trait BlobStore: Send + Sync {
 
 /// Object-safe handle used by the rest of the server.
 pub type DynBlobStore = std::sync::Arc<dyn BlobStore>;
-
-/// Convenience: erase a concrete store into a shared trait object.
-pub fn into_dyn(store: FsBlobStore) -> DynBlobStore {
-    std::sync::Arc::new(store)
-}

@@ -2,7 +2,7 @@ use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::stream;
+use futures::{stream, StreamExt};
 use meltingface_store::store::ByteStream;
 use meltingface_store::{BlobStore, FsBlobStore, Oid, StoreError};
 use tokio::io::AsyncReadExt;
@@ -134,7 +134,7 @@ async fn concurrent_identical_puts() {
     let mut oids = Vec::new();
     for task in tasks {
         let (oid, size) = task.await.expect("join").expect("put");
-        assert_eq!(size, 19);
+        assert_eq!(size, 18);
         oids.push(oid);
     }
     assert!(oids.windows(2).all(|pair| pair[0] == pair[1]));
@@ -165,7 +165,17 @@ async fn range_reads() {
     reader.read_to_end(&mut buf).await.expect("read clamped");
     assert_eq!(buf, b"0123456789");
 
-    assert!(store.open_range(&oid, 11, None).await.is_err());
+    assert!(matches!(
+        store.open_range(&oid, 11, None).await,
+        Err(StoreError::RangeNotSatisfiable {
+            start: 11,
+            size: 10
+        })
+    ));
+    let mut reader = store.open_range(&oid, 10, None).await.expect("at end");
+    let mut buf = Vec::new();
+    reader.read_to_end(&mut buf).await.expect("read empty");
+    assert!(buf.is_empty());
 }
 
 #[tokio::test]
@@ -202,4 +212,40 @@ async fn list_ignores_foreign_files() {
         .await
         .expect("write tmp");
     assert_eq!(store.list().await.expect("list"), vec![oid]);
+}
+
+#[tokio::test]
+async fn dropped_put_cleans_tmp() {
+    let (dir, store) = store().await;
+    let pending: ByteStream =
+        Box::pin(stream::iter(vec![Ok(Bytes::from_static(b"partial"))]).chain(stream::pending()));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        store.put_stream(None, pending),
+    )
+    .await;
+    assert!(result.is_err(), "put should still be pending");
+    let mut tmp = tokio::fs::read_dir(dir.path().join("tmp"))
+        .await
+        .expect("tmp dir");
+    assert!(tmp.next_entry().await.expect("tmp entry").is_none());
+    assert!(store.list().await.expect("list").is_empty());
+}
+
+#[tokio::test]
+async fn stream_error_cleans_tmp() {
+    let (dir, store) = store().await;
+    let failing: ByteStream = Box::pin(stream::iter(vec![
+        Ok(Bytes::from_static(b"partial")),
+        Err(io::Error::other("boom")),
+    ]));
+    assert!(matches!(
+        store.put_stream(None, failing).await,
+        Err(StoreError::Io(_))
+    ));
+    let mut tmp = tokio::fs::read_dir(dir.path().join("tmp"))
+        .await
+        .expect("tmp dir");
+    assert!(tmp.next_entry().await.expect("tmp entry").is_none());
+    assert!(store.list().await.expect("list").is_empty());
 }

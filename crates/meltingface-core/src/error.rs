@@ -22,10 +22,10 @@ pub enum HfError {
     #[error("You don't have access to this gated repository.")]
     GatedRepo,
     /// The repository has been disabled by the operator.
-    #[error("Repository is disabled.")]
+    #[error("Access to this resource is disabled.")]
     Disabled,
     /// Authentication is required or the credentials are invalid.
-    #[error("Invalid credentials.")]
+    #[error("Invalid credentials in Authorization header")]
     Unauthorized,
     /// Authenticated, but not allowed to perform the action.
     #[error("Permission denied.")]
@@ -148,6 +148,19 @@ mod tests {
             StatusCode::PRECONDITION_FAILED
         );
         assert_eq!(HfError::BadRequest("bad".into()).message(), "bad");
+    }
+
+    #[test]
+    fn client_visible_messages() {
+        // huggingface_hub keys off these exact strings.
+        assert_eq!(
+            HfError::Disabled.message(),
+            "Access to this resource is disabled."
+        );
+        assert_eq!(
+            HfError::Unauthorized.message(),
+            "Invalid credentials in Authorization header"
+        );
     }
 
     #[test]

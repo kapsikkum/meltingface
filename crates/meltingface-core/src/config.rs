@@ -59,12 +59,15 @@ impl Default for Config {
 impl Config {
     /// Load the configuration from built-in defaults, an optional TOML file,
     /// and `MELT_*` environment variables.
-    pub fn load(path: Option<&Path>) -> Result<Self, figment::Error> {
+    pub fn load(path: Option<&Path>) -> Result<Self, Box<figment::Error>> {
         let mut figment = Figment::new().merge(Serialized::defaults(Self::default()));
         if let Some(path) = path {
             figment = figment.merge(Toml::file(path));
         }
-        figment.merge(Env::prefixed("MELT_")).extract()
+        figment
+            .merge(Env::prefixed("MELT_"))
+            .extract()
+            .map_err(Box::new)
     }
 
     /// Effective database URL, defaulting to SQLite in the data directory.

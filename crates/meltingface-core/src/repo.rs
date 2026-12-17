@@ -67,9 +67,12 @@ impl fmt::Display for RepoType {
 ///
 /// The namespace is `None` for legacy single-segment ids, which the rest of the
 /// system maps onto a reserved empty namespace.
+///
+/// Serialized as its display string (`ns/name` or `name`); deserialization
+/// validates.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct RepoId {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     namespace: Option<String>,
     name: String,
 }
@@ -124,6 +127,20 @@ impl fmt::Display for RepoId {
     }
 }
 
+impl From<RepoId> for String {
+    fn from(id: RepoId) -> Self {
+        id.to_string()
+    }
+}
+
+impl TryFrom<String> for RepoId {
+    type Error = InvalidRepoId;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
 impl FromStr for RepoId {
     type Err = InvalidRepoId;
 
@@ -175,10 +192,8 @@ fn validate_segment(segment: &str) -> Result<(), InvalidRepoId> {
     {
         return Err(InvalidRepoId::InvalidSegment(segment.to_owned()));
     }
-    // `validate_segment` is used for both namespaces and names; only names are
-    // eligible for the `.git` transport suffix rule, but rejecting it everywhere
-    // is stricter and keeps route parsing unambiguous.
-    if segment.ends_with(".git") {
+    // Applied to namespaces too, which keeps route parsing unambiguous.
+    if segment.len() >= 4 && segment[segment.len() - 4..].eq_ignore_ascii_case(".git") {
         return Err(InvalidRepoId::GitSuffix);
     }
     Ok(())
@@ -189,6 +204,7 @@ fn validate_segment(segment: &str) -> Result<(), InvalidRepoId> {
 /// Percent-decoding is the caller's responsibility; this newtype only enforces
 /// that the value is non-empty.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Revision(String);
 
 impl Revision {
@@ -221,6 +237,20 @@ impl fmt::Display for Revision {
 impl AsRef<str> for Revision {
     fn as_ref(&self) -> &str {
         &self.0
+    }
+}
+
+impl From<Revision> for String {
+    fn from(rev: Revision) -> Self {
+        rev.0
+    }
+}
+
+impl TryFrom<String> for Revision {
+    type Error = InvalidRepoId;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
     }
 }
 
@@ -266,6 +296,12 @@ mod tests {
             "ns/..",
             "../name",
             "ns/name.git",
+            "ns/name.GIT",
+            "ns.git/name",
+            "ns/na\u{e9}me",
+            "ns/name\0",
+            "ns\\name",
+            "ns/name\n",
             "ns/.name",
             "ns/na me",
             "ns/na+me",
@@ -273,6 +309,24 @@ mod tests {
         ] {
             assert!(RepoId::parse(bad).is_err(), "{bad:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn serde_validates() {
+        let id: RepoId = serde_json::from_str("\"acme/model\"").expect("valid");
+        assert_eq!(serde_json::to_string(&id).expect("ser"), "\"acme/model\"");
+        let legacy: RepoId = serde_json::from_str("\"gpt2\"").expect("valid");
+        assert!(legacy.is_legacy());
+        for bad in ["\"../x\"", "\"a/b/c\"", "\"\"", "\"ns/x.git\""] {
+            assert!(serde_json::from_str::<RepoId>(bad).is_err(), "{bad}");
+        }
+        assert!(serde_json::from_str::<Revision>("\"\"").is_err());
+        assert_eq!(
+            serde_json::from_str::<Revision>("\"main\"")
+                .expect("rev")
+                .as_str(),
+            "main"
+        );
     }
 
     #[test]
