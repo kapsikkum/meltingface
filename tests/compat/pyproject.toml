@@ -1,0 +1,38 @@
+[project]
+name = "melt-compat"
+version = "0.0.0"
+description = "Black-box Hugging Face Hub wire-compatibility tests for the meltingface server"
+requires-python = ">=3.11"
+dependencies = [
+  "pytest>=8.0",
+  "pytest-timeout>=2.3",
+  "huggingface_hub",
+  "requests>=2.31",
+]
+
+# Optional ML-stack tests (test_ml.py). Everything here is skipped when the
+# extra is not installed; only config/tokenizer/dataset loading is exercised,
+# never an actual forward pass (no torch dependency on purpose).
+[project.optional-dependencies]
+ml = [
+  "transformers>=4.40",
+  "datasets>=2.18",
+]
+
+[tool.uv]
+# Not a distributable package: this tree only holds tests.
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+# `-p no:huggingface_hub`: the 2.x client ships a pytest plugin whose entry
+# point stays visible when `--with 'huggingface_hub<1'` overlays the project env
+# (0.3x has no such module).  We never want it anyway.
+addopts = "-m \"not m3\" -p no:huggingface_hub -ra"
+timeout = 300
+timeout_method = "thread"
+markers = [
+  "m3: write-path tests, only enabled once the M3 milestone lands",
+  "ml: optional transformers/datasets tests (install the `ml` extra)",
+  "slow: long-running tests (large uploads)",
+]
