@@ -12,6 +12,14 @@ pub enum HfError {
     /// The repository does not exist or is not visible to the caller.
     #[error("Repository not found.")]
     RepoNotFound,
+    /// Like [`HfError::RepoNotFound`] for a caller who presented no credentials:
+    /// status `401` (so a client may retry with a token) but still carrying
+    /// `X-Error-Code: RepoNotFound`.
+    ///
+    /// `huggingface_hub` only remaps a bare 401 to `RepositoryNotFoundError`
+    /// for `https://` endpoints, so the header is what makes `http://` work.
+    #[error("Repository not found.")]
+    RepoNotFoundAnonymous,
     /// The revision (branch, tag, sha) does not exist.
     #[error("Revision not found.")]
     RevisionNotFound,
@@ -45,6 +53,16 @@ pub enum HfError {
 }
 
 impl HfError {
+    /// The right "repository missing or invisible" error for a caller:
+    /// `401 RepoNotFound` when anonymous, `404 RepoNotFound` otherwise.
+    pub fn repo_not_found(anonymous: bool) -> Self {
+        if anonymous {
+            Self::RepoNotFoundAnonymous
+        } else {
+            Self::RepoNotFound
+        }
+    }
+
     /// HTTP status for this error.
     pub fn status(&self) -> StatusCode {
         match self {
@@ -52,7 +70,7 @@ impl HfError {
                 StatusCode::NOT_FOUND
             }
             Self::GatedRepo | Self::Disabled | Self::Forbidden => StatusCode::FORBIDDEN,
-            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::Unauthorized | Self::RepoNotFoundAnonymous => StatusCode::UNAUTHORIZED,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
@@ -64,7 +82,7 @@ impl HfError {
     /// stable Hugging Face code.
     pub fn code(&self) -> Option<&'static str> {
         match self {
-            Self::RepoNotFound => Some("RepoNotFound"),
+            Self::RepoNotFound | Self::RepoNotFoundAnonymous => Some("RepoNotFound"),
             Self::RevisionNotFound => Some("RevisionNotFound"),
             Self::EntryNotFound => Some("EntryNotFound"),
             Self::GatedRepo => Some("GatedRepo"),
@@ -108,6 +126,11 @@ mod tests {
         let cases = [
             (HfError::RepoNotFound, StatusCode::NOT_FOUND, "RepoNotFound"),
             (
+                HfError::RepoNotFoundAnonymous,
+                StatusCode::UNAUTHORIZED,
+                "RepoNotFound",
+            ),
+            (
                 HfError::RevisionNotFound,
                 StatusCode::NOT_FOUND,
                 "RevisionNotFound",
@@ -131,6 +154,18 @@ mod tests {
             assert_eq!(err.code(), Some(code), "{err:?}");
             assert!(!err.message().is_empty());
         }
+    }
+
+    #[test]
+    fn repo_not_found_depends_on_credentials() {
+        let anon = HfError::repo_not_found(true);
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(anon.code(), Some("RepoNotFound"));
+        assert_eq!(anon.message(), HfError::RepoNotFound.message());
+
+        let authed = HfError::repo_not_found(false);
+        assert_eq!(authed.status(), StatusCode::NOT_FOUND);
+        assert_eq!(authed.code(), Some("RepoNotFound"));
     }
 
     #[test]

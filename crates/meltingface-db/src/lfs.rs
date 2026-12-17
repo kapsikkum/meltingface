@@ -1,0 +1,170 @@
+//! LFS objects and the repo/blobs reference table.
+//!
+//! `lfs_objects` is the deduplicated blob inventory (shared across repos and
+//! mirrors); `repo_lfs_refs` records which repo references which blob, which
+//! drives download authorization and garbage collection.
+
+use crate::error::DbError;
+use crate::time::now;
+use crate::Db;
+use crate::Result;
+
+/// Columns selected for every LFS object query.
+pub(crate) const LFS_COLUMNS: &str = "oid, size, created_at, verified_at";
+
+/// A content-addressed LFS object.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct LfsObject {
+    /// Lowercase hex sha256.
+    pub oid: String,
+    /// Exact byte length.
+    pub size: i64,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds; set once the bytes have been hash-checked.
+    pub verified_at: Option<i64>,
+}
+
+impl Db {
+    /// Record an object, refreshing its size if it already exists.
+    ///
+    /// An existing row keeps its original `created_at` (the GC grace period
+    /// counts from first sight). Use [`Db::insert_lfs_object`] when the caller
+    /// needs to know whether the object was new.
+    pub async fn upsert_lfs_object(&self, oid: &str, size: i64) -> Result<()> {
+        sqlx::query(
+            r#"INSERT INTO lfs_objects (oid, size, created_at) VALUES (?, ?, ?)
+               ON CONFLICT (oid) DO UPDATE SET size = excluded.size"#,
+        )
+        .bind(oid)
+        .bind(size)
+        .bind(now())
+        .execute(self.write_pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Insert only, reporting whether the object was new.
+    pub async fn insert_lfs_object(&self, oid: &str, size: i64) -> Result<bool> {
+        let rows = sqlx::query(
+            "INSERT INTO lfs_objects (oid, size, created_at) VALUES (?, ?, ?)
+             ON CONFLICT (oid) DO NOTHING",
+        )
+        .bind(oid)
+        .bind(size)
+        .bind(now())
+        .execute(self.write_pool())
+        .await?
+        .rows_affected();
+        Ok(rows > 0)
+    }
+
+    /// Look up an object by oid.
+    pub async fn lfs_object(&self, oid: &str) -> Result<Option<LfsObject>> {
+        let sql = format!("SELECT {LFS_COLUMNS} FROM lfs_objects WHERE oid = ?");
+        let object = sqlx::query_as::<_, LfsObject>(&sql)
+            .bind(oid)
+            .fetch_optional(self.read_pool())
+            .await?;
+        Ok(object)
+    }
+
+    /// `true` when the object is recorded with exactly this size.
+    pub async fn lfs_object_exists(&self, oid: &str, size: Option<i64>) -> Result<bool> {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT size FROM lfs_objects WHERE oid = ?")
+            .bind(oid)
+            .fetch_optional(self.read_pool())
+            .await?;
+        Ok(match (row, size) {
+            (Some((stored,)), Some(expected)) => stored == expected,
+            (Some(_), None) => true,
+            (None, _) => false,
+        })
+    }
+
+    /// Mark the bytes as hash-checked; `false` when the oid or size mismatches.
+    pub async fn verify_lfs_object(&self, oid: &str, size: i64) -> Result<bool> {
+        let rows = sqlx::query("UPDATE lfs_objects SET verified_at = ? WHERE oid = ? AND size = ?")
+            .bind(now())
+            .bind(oid)
+            .bind(size)
+            .execute(self.write_pool())
+            .await?
+            .rows_affected();
+        Ok(rows > 0)
+    }
+
+    /// Record that `repo_id` references `oid`. Idempotent.
+    pub async fn mark_lfs_ref(&self, repo_id: &str, oid: &str) -> Result<()> {
+        sqlx::query(
+            r#"INSERT INTO repo_lfs_refs (repo_id, oid, first_seen) VALUES (?, ?, ?)
+               ON CONFLICT (repo_id, oid) DO NOTHING"#,
+        )
+        .bind(repo_id)
+        .bind(oid)
+        .bind(now())
+        .execute(self.write_pool())
+        .await
+        .map_err(|err| DbError::unique_conflict(err, "lfs ref already recorded"))?;
+        Ok(())
+    }
+
+    /// Objects referenced by a repo (`list refs for repo`), ordered by oid.
+    pub async fn list_repo_lfs_objects(&self, repo_id: &str) -> Result<Vec<LfsObject>> {
+        let objects = sqlx::query_as::<_, LfsObject>(
+            r#"SELECT o.oid, o.size, o.created_at, o.verified_at
+               FROM lfs_objects o
+               JOIN repo_lfs_refs f ON f.oid = o.oid
+               WHERE f.repo_id = ?
+               ORDER BY o.oid"#,
+        )
+        .bind(repo_id)
+        .fetch_all(self.read_pool())
+        .await?;
+        Ok(objects)
+    }
+
+    /// Oids referenced by a repo.
+    pub async fn list_repo_lfs_oids(&self, repo_id: &str) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT oid FROM repo_lfs_refs WHERE repo_id = ? ORDER BY oid")
+                .bind(repo_id)
+                .fetch_all(self.read_pool())
+                .await?;
+        Ok(rows.into_iter().map(|(oid,)| oid).collect())
+    }
+
+    /// Repos that reference an oid (download authorization).
+    pub async fn repo_ids_referencing_oid(&self, oid: &str) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT repo_id FROM repo_lfs_refs WHERE oid = ? ORDER BY repo_id")
+                .bind(oid)
+                .fetch_all(self.read_pool())
+                .await?;
+        Ok(rows.into_iter().map(|(repo_id,)| repo_id).collect())
+    }
+
+    /// Every oid still referenced by at least one repo (GC mark phase).
+    pub async fn all_referenced_oids(&self) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT DISTINCT oid FROM repo_lfs_refs ORDER BY oid")
+                .fetch_all(self.read_pool())
+                .await?;
+        Ok(rows.into_iter().map(|(oid,)| oid).collect())
+    }
+
+    /// Delete object rows that nothing references and that are older than
+    /// `grace_secs`. Returns the removed oids so the caller can delete files.
+    pub async fn prune_lfs_objects(&self, grace_secs: i64) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"DELETE FROM lfs_objects
+               WHERE created_at < ?
+                 AND oid NOT IN (SELECT oid FROM repo_lfs_refs)
+               RETURNING oid"#,
+        )
+        .bind(now() - grace_secs.max(0))
+        .fetch_all(self.write_pool())
+        .await?;
+        Ok(rows.into_iter().map(|(oid,)| oid).collect())
+    }
+}

@@ -5,3 +5,21 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+meltingface-core.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+# Runtime query functions only (`sqlx::query`, `query_as` + `FromRow`); no
+# compile-time checked macros, so no offline query data is needed. The `macros`
+# feature is required only for `sqlx::migrate!` and `#[derive(FromRow)]`.
+sqlx = { version = "0.8.6", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite",
+    "migrate",
+    "macros",
+] }
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile.workspace = true
