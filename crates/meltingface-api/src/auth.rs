@@ -1,0 +1,44 @@
+//! `Actor` extractor: turns the `Authorization` header into credentials.
+//!
+//! Both `Bearer <token>` and `Basic <username>:<token>` are accepted through
+//! [`meltingface_auth::authenticate`]. A malformed or unknown credential is a
+//! `401` with `X-Error-Message: Invalid credentials in Authorization header`
+//! (the exact string HF clients use to suppress the 401→RepoNotFound remap).
+
+use std::sync::Arc;
+
+use axum::extract::FromRequestParts;
+use http::header;
+use http::request::Parts;
+use meltingface_auth::{authenticate, Actor};
+use meltingface_core::HfError;
+
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// An authenticated (or explicitly anonymous) caller.
+#[derive(Debug, Clone)]
+pub struct AuthActor(pub Actor);
+
+impl FromRequestParts<Arc<AppState>> for AuthActor {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let header = match parts.headers.get(header::AUTHORIZATION) {
+            None => None,
+            Some(value) => Some(
+                value
+                    .to_str()
+                    .map_err(|_| ApiError::new(HfError::Unauthorized))?,
+            ),
+        };
+        match authenticate(&state.hub.db, header, &state.auth).await {
+            Ok(Some(actor)) => Ok(AuthActor(actor)),
+            Ok(None) => Ok(AuthActor(Actor::anonymous())),
+            Err(denied) => Err(ApiError::new(denied.into_hf_error())),
+        }
+    }
+}
