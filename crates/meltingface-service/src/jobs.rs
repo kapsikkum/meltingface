@@ -1,0 +1,460 @@
+//! Background job worker pool and the mirror scheduler.
+//!
+//! Plan §5.2: a DB-backed `jobs` table, N workers that claim with a lease and
+//! renew it while they work, and a scheduler tick that enqueues `mirror_sync`
+//! for mirrors whose schedule elapsed and that have no active job.
+//!
+//! Only one process may run the workers (single-node deployment, §1); the lease
+//! still protects against a crashed worker because an expired lease makes the
+//! job claimable again.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use meltingface_core::HfError;
+use meltingface_db::{now, Db, DbError, Job, DEFAULT_LEASE};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::db_error;
+use crate::hub::Hub;
+use crate::mirror::{self, MirrorSyncOptions};
+
+/// Lease length of a claimed job in seconds.
+pub const LEASE_SECS: i64 = DEFAULT_LEASE;
+
+/// How often a running job renews its lease.
+pub const LEASE_RENEW: Duration = Duration::from_secs(30);
+
+/// Idle poll interval when the queue is empty.
+pub const IDLE_POLL: Duration = Duration::from_secs(5);
+
+/// Scheduler tick.
+pub const SCHEDULER_TICK: Duration = Duration::from_secs(60);
+
+/// Worker tasks started by `melt serve`.
+pub const DEFAULT_WORKERS: usize = 2;
+
+/// How long shutdown waits for a worker that is mid-sync.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+// ---------------------------------------------------------------------------
+// Schedule arithmetic
+// ---------------------------------------------------------------------------
+
+/// Parse a schedule hint (`6h`, `30m`, `45s`, `1d`, bare seconds) into seconds.
+///
+/// Empty, malformed, and zero values fall back to the 6 hour default so a typo
+/// can never turn into a busy loop.
+pub fn parse_schedule(schedule: Option<&str>) -> i64 {
+    let Some(raw) = schedule else {
+        return mirror::DEFAULT_SCHEDULE_SECS;
+    };
+    let raw = raw.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return mirror::DEFAULT_SCHEDULE_SECS;
+    }
+    let (digits, factor) = match raw.char_indices().last() {
+        Some((index, 'h')) => (&raw[..index], 3_600),
+        Some((index, 'm')) => (&raw[..index], 60),
+        Some((index, 's')) => (&raw[..index], 1),
+        Some((index, 'd')) => (&raw[..index], 86_400),
+        _ => (raw.as_str(), 1),
+    };
+    match digits.trim().parse::<i64>() {
+        Ok(value) if value > 0 => value.saturating_mul(factor),
+        _ => mirror::DEFAULT_SCHEDULE_SECS,
+    }
+}
+
+/// Whether a mirror is due for a sync at `at` (unix seconds).
+pub fn is_due(last_sync_at: Option<i64>, schedule_secs: i64, at: i64) -> bool {
+    let schedule = schedule_secs.max(1);
+    match last_sync_at {
+        None => true,
+        Some(last) => last.saturating_add(schedule) <= at,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Queue helpers
+// ---------------------------------------------------------------------------
+
+/// Queue a `mirror_sync` job for `mirror_id`.
+pub async fn enqueue_sync(db: &Db, mirror_id: i64) -> Result<Job, DbError> {
+    let payload = serde_json::json!({ "mirror_id": mirror_id }).to_string();
+    db.enqueue_job(mirror::JOB_KIND, &payload, Some(mirror_id), None)
+        .await
+}
+
+/// Whether the mirror already has a queued or running sync job.
+pub async fn mirror_has_active_job(db: &Db, mirror_id: i64) -> Result<bool, DbError> {
+    let row: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM jobs
+         WHERE mirror_id = ? AND state IN ('queued', 'running')",
+    )
+    .bind(mirror_id)
+    .fetch_one(db.read_pool())
+    .await?;
+    Ok(row.0 > 0)
+}
+
+/// Recent jobs of a mirror, newest first.
+async fn jobs_for_mirror(db: &Db, mirror_id: i64, limit: i64) -> Result<Vec<Job>, DbError> {
+    // `SELECT *` keeps this in step with the `jobs` table without duplicating
+    // the column list the db crate owns.
+    let jobs = sqlx::query_as::<_, Job>(
+        "SELECT * FROM jobs WHERE mirror_id = ? ORDER BY id DESC LIMIT ?",
+    )
+    .bind(mirror_id)
+    .bind(limit.max(1))
+    .fetch_all(db.read_pool())
+    .await?;
+    Ok(jobs)
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler
+// ---------------------------------------------------------------------------
+
+/// What one scheduler pass did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SchedulerReport {
+    /// Mirrors inspected.
+    pub checked: usize,
+    /// Due mirrors that already had a queued or running job.
+    pub busy: usize,
+    /// Mirror ids that got a new job.
+    pub enqueued: Vec<i64>,
+}
+
+/// One scheduler tick: enqueue every due mirror without an active job.
+///
+/// `paused` and `error` mirrors are skipped: a mirror whose job exhausted its
+/// retries stays parked instead of re-queueing once a minute, and
+/// `melt mirror sync` is how an operator retries it.
+pub async fn scheduler_pass(hub: &Hub) -> Result<SchedulerReport, DbError> {
+    let at = now();
+    let mut report = SchedulerReport::default();
+    for mirror in hub.db.list_mirrors().await? {
+        report.checked += 1;
+        if mirror.state == "paused" || mirror.state == "error" {
+            continue;
+        }
+        if !is_due(
+            mirror.last_sync_at,
+            parse_schedule(mirror.schedule.as_deref()),
+            at,
+        ) {
+            continue;
+        }
+        if mirror_has_active_job(&hub.db, mirror.id).await? {
+            report.busy += 1;
+            continue;
+        }
+        enqueue_sync(&hub.db, mirror.id).await?;
+        report.enqueued.push(mirror.id);
+    }
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Job views (CLI)
+// ---------------------------------------------------------------------------
+
+/// One job as the CLI displays it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobView {
+    /// Job id.
+    pub id: i64,
+    /// Job kind.
+    pub kind: String,
+    /// `queued`, `running`, `done` or `failed`.
+    pub state: String,
+    /// Attempts started so far.
+    pub attempts: i64,
+    /// Attempt budget.
+    pub max_attempts: i64,
+    /// Last recorded error.
+    pub error: Option<String>,
+    /// Files finished, from the progress blob.
+    pub files_done: u64,
+    /// Files planned, from the progress blob.
+    pub files_total: u64,
+    /// Bytes finished, from the progress blob.
+    pub bytes_done: u64,
+    /// Bytes planned, from the progress blob.
+    pub bytes_total: u64,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds.
+    pub finished_at: Option<i64>,
+}
+
+impl JobView {
+    fn from_job(job: &Job) -> Self {
+        let progress = job
+            .progress
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        let field = |name: &str| {
+            progress
+                .as_ref()
+                .and_then(|value| value.get(name))
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0)
+        };
+        Self {
+            id: job.id,
+            kind: job.kind.clone(),
+            state: job.state.clone(),
+            attempts: job.attempts,
+            max_attempts: job.max_attempts,
+            error: job.error.clone(),
+            files_done: field("files_done"),
+            files_total: field("files_total"),
+            bytes_done: field("bytes_done"),
+            bytes_total: field("bytes_total"),
+            created_at: job.created_at,
+            finished_at: job.finished_at,
+        }
+    }
+}
+
+/// Recent jobs of a mirror, newest first.
+pub async fn job_views_for_mirror(
+    hub: &Hub,
+    mirror_id: i64,
+    limit: i64,
+) -> Result<Vec<JobView>, HfError> {
+    let jobs = jobs_for_mirror(&hub.db, mirror_id, limit)
+        .await
+        .map_err(db_error)?;
+    Ok(jobs.iter().map(JobView::from_job).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Workers
+// ---------------------------------------------------------------------------
+
+/// Background tasks started by `melt serve`.
+pub struct BackgroundTasks {
+    cancel: CancellationToken,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl BackgroundTasks {
+    /// Start `workers` job workers plus the scheduler.
+    pub fn spawn(hub: Arc<Hub>, workers: usize, options: MirrorSyncOptions) -> Self {
+        let cancel = CancellationToken::new();
+        let options = Arc::new(options);
+        let mut handles = Vec::with_capacity(workers.max(1) + 1);
+        for index in 0..workers.max(1) {
+            handles.push(tokio::spawn(worker_loop(
+                Arc::clone(&hub),
+                Arc::clone(&options),
+                cancel.clone(),
+                index,
+            )));
+        }
+        handles.push(tokio::spawn(scheduler_loop(hub, cancel.clone())));
+        Self { cancel, handles }
+    }
+
+    /// Stop everything and wait briefly for the tasks to finish.
+    ///
+    /// A worker that is mid-sync cannot be interrupted safely inside a
+    /// download, so shutdown does not block on it: the process may exit and the
+    /// lease expires, letting the next start resume from the blob store.
+    pub async fn shutdown(self) {
+        self.cancel.cancel();
+        for handle in self.handles {
+            let _ = tokio::time::timeout(SHUTDOWN_GRACE, handle).await;
+        }
+    }
+}
+
+async fn worker_loop(
+    hub: Arc<Hub>,
+    options: Arc<MirrorSyncOptions>,
+    cancel: CancellationToken,
+    index: usize,
+) {
+    // Startup recovery: a previous process may have died holding leases.
+    if let Err(err) = hub.db.requeue_expired_jobs().await {
+        tracing::warn!(
+            worker = index,
+            error = %err,
+            "could not re-queue expired jobs"
+        );
+    }
+
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        match hub
+            .db
+            .claim_next_job(Some(mirror::JOB_KIND), LEASE_SECS)
+            .await
+        {
+            Ok(Some(job)) => {
+                tracing::info!(
+                    worker = index,
+                    job = job.id,
+                    kind = %job.kind,
+                    mirror = ?job.mirror_id,
+                    "job claimed"
+                );
+                let lease = tokio::spawn(renew_lease_loop(
+                    hub.db.clone(),
+                    job.id,
+                    cancel.clone(),
+                ));
+                let result = mirror::run_mirror_sync(&hub, &job, &options).await;
+                lease.abort();
+                match result {
+                    Ok(outcome) => {
+                        if let Err(err) = hub.db.complete_job(job.id).await {
+                            tracing::warn!(job = job.id, error = %err, "could not mark the job done");
+                        }
+                        tracing::info!(
+                            job = job.id,
+                            mirror = outcome.mirror_id,
+                            skipped = outcome.skipped,
+                            downloaded = outcome.objects_downloaded,
+                            bytes = outcome.bytes_downloaded,
+                            "mirror sync finished"
+                        );
+                    }
+                    Err(err) => {
+                        let message = err.to_string();
+                        tracing::warn!(job = job.id, error = %message, "mirror sync failed");
+                        match hub.db.fail_job(job.id, &message).await {
+                            Ok(Some(retried)) => tracing::info!(
+                                job = retried.id,
+                                state = %retried.state,
+                                attempts = retried.attempts,
+                                "job failure recorded"
+                            ),
+                            Ok(None) => tracing::warn!(
+                                job = job.id,
+                                "lease lost before the failure was recorded"
+                            ),
+                            Err(err) => tracing::warn!(
+                                job = job.id,
+                                error = %err,
+                                "could not record the job failure"
+                            ),
+                        }
+                        if let Some(mirror_id) = job.mirror_id {
+                            if let Err(err) = hub.db.set_mirror_state(mirror_id, "error").await {
+                                tracing::warn!(
+                                    mirror = mirror_id,
+                                    error = %err,
+                                    "could not flag the mirror as failed"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(IDLE_POLL) => {}
+                }
+            }
+            Err(err) => {
+                tracing::warn!(worker = index, error = %err, "could not claim a job");
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(IDLE_POLL) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Keep a claimed job's lease alive while its sync runs.
+async fn renew_lease_loop(db: Db, job_id: i64, cancel: CancellationToken) {
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(LEASE_RENEW) => {}
+        }
+        match db.renew_job_lease(job_id, LEASE_SECS).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(job = job_id, "lease lost; another worker owns the job");
+                return;
+            }
+            Err(err) => tracing::warn!(job = job_id, error = %err, "could not renew the lease"),
+        }
+    }
+}
+
+async fn scheduler_loop(hub: Arc<Hub>, cancel: CancellationToken) {
+    loop {
+        match scheduler_pass(&hub).await {
+            Ok(report) if !report.enqueued.is_empty() => {
+                tracing::info!(mirrors = ?report.enqueued, "scheduled mirror syncs");
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!(error = %err, "mirror scheduler pass failed"),
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(SCHEDULER_TICK) => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_schedule_units() {
+        assert_eq!(parse_schedule(None), mirror::DEFAULT_SCHEDULE_SECS);
+        assert_eq!(parse_schedule(Some("6h")), 21_600);
+        assert_eq!(parse_schedule(Some("30m")), 1_800);
+        assert_eq!(parse_schedule(Some("45s")), 45);
+        assert_eq!(parse_schedule(Some("1d")), 86_400);
+        assert_eq!(parse_schedule(Some("3600")), 3_600);
+        assert_eq!(parse_schedule(Some(" 2H ")), 7_200);
+    }
+
+    #[test]
+    fn malformed_schedules_fall_back_to_six_hours() {
+        for raw in ["", "   ", "h", "0h", "-5h", "garbage", "6hh"] {
+            assert_eq!(
+                parse_schedule(Some(raw)),
+                mirror::DEFAULT_SCHEDULE_SECS,
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mirror_never_synced_is_due() {
+        assert!(is_due(None, 21_600, 0));
+    }
+
+    #[test]
+    fn due_once_the_schedule_elapsed() {
+        assert!(is_due(Some(100), 60, 160));
+        assert!(!is_due(Some(100), 60, 159));
+        assert!(!is_due(Some(100), 60, 100));
+    }
+
+    #[test]
+    fn zero_schedule_is_not_a_busy_loop() {
+        assert!(!is_due(Some(100), 0, 100));
+        assert!(is_due(Some(100), 0, 101));
+    }
+}

@@ -1,5 +1,7 @@
 //! `melt` — meltingface command line and server entry point.
 
+mod mirror_cmd;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,6 +12,8 @@ use clap::{Args, Parser, Subcommand};
 use meltingface_api::AppState;
 use meltingface_auth::AuthConfig;
 use meltingface_core::{Config, RepoId, RepoType};
+use meltingface_service::jobs::BackgroundTasks;
+use meltingface_service::mirror::MirrorSyncOptions;
 use meltingface_service::Hub;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
@@ -38,7 +42,7 @@ enum Command {
     /// Administrative user, token, and organization commands.
     Admin,
     /// Manage upstream mirrors.
-    Mirror,
+    Mirror(mirror_cmd::MirrorArgs),
     /// Sweep unreferenced blobs.
     Gc,
     /// Verify blob hashes and pointers.
@@ -97,7 +101,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Serve(args) => serve(args).await,
         Command::Import(args) => import(args).await,
         Command::Admin => not_implemented("admin"),
-        Command::Mirror => not_implemented("mirror"),
+        Command::Mirror(args) => mirror_cmd::run(args).await,
         Command::Gc => not_implemented("gc"),
         Command::Fsck => not_implemented("fsck"),
     }
@@ -131,7 +135,16 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         .public_url
         .clone()
         .unwrap_or_else(|| format!("http://{}", config.listen));
-    let state = Arc::new(AppState::new(hub, public_url, AuthConfig::default()));
+    let state = Arc::new(AppState::new(hub.clone(), public_url, AuthConfig::default()));
+
+    // Mirror workers and the scheduler run in this process: one node, one data
+    // directory (plan §3.5). They are stopped with the HTTP server below.
+    let mirror_options = MirrorSyncOptions::from_hub(&hub);
+    let background = BackgroundTasks::spawn(
+        hub,
+        meltingface_service::jobs::DEFAULT_WORKERS,
+        mirror_options,
+    );
 
     let app = meltingface_api::router(state)
         // Propagate an inbound request id (or the one we generate) onto the
@@ -152,6 +165,10 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("serving HTTP")?;
+
+    // Cancels the workers and the scheduler and waits for in-flight jobs to
+    // notice, so leases are released instead of expiring.
+    background.shutdown().await;
     Ok(())
 }
 
@@ -271,7 +288,7 @@ mod tests {
 
     #[test]
     fn stubs_parse() {
-        for name in ["admin", "mirror", "gc", "fsck"] {
+        for name in ["admin", "gc", "fsck"] {
             Cli::try_parse_from(["melt", name]).expect("parse stub");
         }
     }

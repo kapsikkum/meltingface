@@ -9,17 +9,37 @@ meltingface-auth.workspace = true
 meltingface-core.workspace = true
 meltingface-db.workspace = true
 meltingface-git.workspace = true
+meltingface-mirror.workspace = true
 meltingface-store.workspace = true
 
 anyhow.workspace = true
+futures.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+
+# Upstream token: the sync engine hands `UpstreamConfig` a `SecretString`
+# resolved from an environment variable at run time.
+secrecy = "0.10.3"
+
+# Git remotes and LFS batch hrefs are `url::Url` values (reqwest re-exports the
+# same type); `MirrorSyncOptions::remote_override` carries one.
+url = "2.5.9"
+
+# Two service-level job queries (`mirror_has_active_job`, `jobs_for_mirror`) and
+# the one-line `repos.mirror_id` link. Runtime queries only, like the db crate.
+sqlx = { version = "0.8.6", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite",
+] }
 
 # Model card frontmatter. `serde_yaml` is unmaintained; `serde_norway` is the
 # maintained fork with the same API.
 serde_norway = "0.9.42"
 
 [dev-dependencies]
+axum.workspace = true
+hex.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
