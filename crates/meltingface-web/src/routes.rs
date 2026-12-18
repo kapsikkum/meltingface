@@ -23,6 +23,7 @@ pub(crate) enum Page {
     AdminMirrorSelect,
     AdminMirrorEnqueue,
     AdminMirrorRetry,
+    AdminWatches,
     Profile(String),
     Static,
     Repo(RepoType, RepoId, RepoPage),
@@ -55,6 +56,7 @@ pub(crate) fn page(method: &Method, path: &str) -> Option<Page> {
             Page::Login | Page::New | Page::Tokens | Page::Repo(_, _, RepoPage::Settings),
             &Method::POST,
         ) => Some(page),
+        (Page::AdminWatches, &Method::POST) => Some(page),
         (
             Page::Logout
             | Page::RevokeToken
@@ -88,6 +90,7 @@ fn parse(path: &str) -> Option<Page> {
         ["admin", "mirrors", "select"] => Page::AdminMirrorSelect,
         ["admin", "mirrors", "enqueue"] => Page::AdminMirrorEnqueue,
         ["admin", "mirrors", "retry"] => Page::AdminMirrorRetry,
+        ["admin", "watches"] => Page::AdminWatches,
         ["users" | "organizations", name] if !name.is_empty() => {
             Page::Profile(percent_decode(name))
         }

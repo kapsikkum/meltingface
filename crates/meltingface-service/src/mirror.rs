@@ -1915,10 +1915,36 @@ mod tests {
         assert_eq!(stored.state, "ready");
         assert_eq!(stored.last_upstream_sha.as_deref(), Some(tip.as_str()));
 
-        let again = sync_mirror_now(&hub, mirror.id, &options)
+        hub.db
+            .record_mirror_sync(mirror.id, Some(&tip), Some(0))
             .await
-            .expect("resync");
-        assert!(again.skipped, "unchanged upstream takes the cheap path");
+            .expect("make the mirror due");
+        let scheduled = crate::jobs::scheduler_pass(&hub).await.expect("scheduler");
+        assert_eq!(scheduled.enqueued, vec![mirror.id]);
+        let owner = crate::jobs::new_lease_owner();
+        let job = hub
+            .db
+            .claim_job(Some(JOB_KIND), None, &owner, crate::jobs::LEASE_SECS)
+            .await
+            .expect("claim scheduled job")
+            .expect("scheduled job exists");
+        let again = crate::jobs::run_claimed_job(&hub, &job, &options, &owner)
+            .await
+            .expect("scheduled resync");
+        assert!(
+            again.skipped,
+            "unchanged scheduled sync takes the cheap path"
+        );
+        assert_eq!(again.objects_downloaded, 0);
+        assert!(
+            again.revisions.is_empty(),
+            "unchanged refs were not republished"
+        );
+        let next_pass = crate::jobs::scheduler_pass(&hub).await.expect("scheduler");
+        assert!(
+            next_pass.enqueued.is_empty(),
+            "the sync advanced the schedule"
+        );
     }
 
     #[tokio::test]

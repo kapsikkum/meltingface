@@ -28,9 +28,12 @@ pub mod download;
 pub mod error;
 pub mod filter;
 pub mod git;
+mod metadata;
 pub mod net;
 pub mod plan;
 pub mod upstream;
+
+pub use metadata::SEARCH_LIMIT;
 
 #[cfg(test)]
 mod testutil;
