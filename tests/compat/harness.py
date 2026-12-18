@@ -162,6 +162,7 @@ class MeltEnv:
             capture_output=True,
             text=True,
             timeout=timeout,
+            cwd=self.data_dir,
             env=run_env,
         )
         if check and proc.returncode != 0:
@@ -300,7 +301,6 @@ def start_env(
     endpoint = "http://127.0.0.1:{}".format(port)
     log_path = data_dir.parent / "logs" / "melt-serve.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_file = log_path.open("wb")
 
     cmd = [
         str(binary),
@@ -312,18 +312,19 @@ def start_env(
         "--public-url",
         endpoint,
     ]
-    proc = subprocess.Popen(
-        cmd,
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-        cwd=str(REPO_ROOT),
-        env={**os.environ, "NO_COLOR": "1"},
-    )
+    with log_path.open("wb") as log_file:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            cwd=str(data_dir),
+            # Do not enable request traces: LFS action URLs are signed.
+            env={**os.environ, "NO_COLOR": "1", "RUST_LOG": "info"},
+        )
     try:
         _wait_ready(endpoint, proc, log_path)
     except HarnessError:
         stop_proc(proc)
-        log_file.close()
         raise
 
     env = MeltEnv(
@@ -336,9 +337,13 @@ def start_env(
         proc=proc,
         log_path=log_path,
     )
-    if import_repos:
-        for repo_id in sorted(fixtures["repos"]):
-            env.import_repo(fixtures["repos"][repo_id])
+    try:
+        if import_repos:
+            for repo_id in sorted(fixtures["repos"]):
+                env.import_repo(fixtures["repos"][repo_id])
+    except BaseException:
+        stop_proc(proc)
+        raise
     return env
 
 
@@ -357,18 +362,26 @@ def cleanup_tree(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
-def xet_xorb_files(env: MeltEnv) -> int:
-    """Count stored `.xorb` files in the server's native Xet CAS store.
+def xet_files(env: MeltEnv) -> tuple[set[Path], set[Path]]:
+    """Server CAS receipts: footered xorbs (.xorb) and raw shards (no suffix)."""
+    root = env.data_dir / "xet" / "repos"
+    return (
+        {p for p in root.glob("*/xorbs/*/*/*.xorb") if p.is_file()},
+        {p for p in root.glob("*/shards/*/*/*") if p.is_file() and len(p.name) == 64},
+    )
 
-    `hf_xet` uploads reach the server only through
-    `/api/.../xet-write-token/...` + `/xet/v1/xorbs/...`; the LFS path never
-    writes here. A non-zero count therefore proves the *native* Xet ingest ran,
-    not just that some upload transport succeeded.
-    """
-    root = env.data_dir / "xet"
-    if not root.is_dir():
-        return 0
-    return sum(1 for path in root.rglob("*.xorb") if path.is_file())
+
+def assert_upload_transport(env: MeltEnv, before: tuple[set[Path], set[Path]]) -> None:
+    after = xet_files(env)
+    native = os.environ.get("MELT_COMPAT_XET_MODE", "native") == "native" and hub_major() == 2
+    if native:
+        xorbs, shards = (new - old for old, new in zip(before, after))
+        assert xorbs, "native Xet upload stored no xorbs"
+        assert shards, "native Xet upload stored no shards"
+        print(f"native Xet evidence: {len(xorbs)} new xorb(s), {len(shards)} new shard(s)")
+    else:
+        assert after == before, "LFS upload unexpectedly wrote to the native Xet store"
+        print("LFS evidence: no new xorbs or shards")
 
 
 # --------------------------------------------------------------------------- #
@@ -385,13 +398,14 @@ LFS_FILTER_CONFIG = (
 )
 
 
-def git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+def git_env(config: tuple[tuple[str, str], ...] = ()) -> dict[str, str]:
     """Environment for every test-created git process.
 
     Ignores the runner's global/system config, disables credential prompts and
     asks git-lfs not to inherit a smudge setting from the outer shell.
     """
     env = dict(os.environ)
+    config = LFS_FILTER_CONFIG + config
     env.update(
         {
             "GIT_TERMINAL_PROMPT": "0",
@@ -399,14 +413,12 @@ def git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_LFS_SKIP_SMUDGE": "",
-            "GIT_CONFIG_COUNT": str(len(LFS_FILTER_CONFIG)),
+            "GIT_CONFIG_COUNT": str(len(config)),
         }
     )
-    for index, (key, value) in enumerate(LFS_FILTER_CONFIG):
+    for index, (key, value) in enumerate(config):
         env["GIT_CONFIG_KEY_{}".format(index)] = key
         env["GIT_CONFIG_VALUE_{}".format(index)] = value
-    if extra:
-        env.update(extra)
     return env
 
 
@@ -416,6 +428,7 @@ def git(
     env: dict[str, str] | None = None,
     check: bool = True,
     timeout: float = 300.0,
+    redact: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         ["git", *args],
@@ -426,9 +439,13 @@ def git(
         timeout=timeout,
     )
     if check and proc.returncode != 0:
+        stdout, stderr = proc.stdout, proc.stderr
+        for secret in redact:
+            stdout = stdout.replace(secret, "[redacted]")
+            stderr = stderr.replace(secret, "[redacted]")
         raise HarnessError(
             "git {} failed (rc={})\nstdout: {}\nstderr: {}".format(
-                " ".join(args), proc.returncode, proc.stdout[-2000:], proc.stderr[-4000:]
+                " ".join(args), proc.returncode, stdout[-2000:], stderr[-4000:]
             )
         )
     return proc

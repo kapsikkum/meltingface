@@ -32,18 +32,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # --------------------------------------------------------------------------- #
 
 _HF_HOME = Path(tempfile.mkdtemp(prefix="melt-compat-hf-home-"))
-os.environ["HF_HOME"] = str(_HF_HOME)
-os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
-os.environ["HF_HUB_ETAG_TIMEOUT"] = os.environ.get("HF_HUB_ETAG_TIMEOUT", "10")
-for _var in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_ENDPOINT", "HF_HUB_TOKEN"):
-    os.environ.pop(_var, None)
+atexit.register(shutil.rmtree, _HF_HOME, ignore_errors=True)
+for _var in tuple(os.environ):
+    if _var.startswith(("HF_", "HUGGINGFACE_", "GIT_", "GITLFS_", "XET_")) or _var in (
+        "HUGGING_FACE_HUB_TOKEN", "TRANSFORMERS_CACHE", "NETRC",
+    ):
+        os.environ.pop(_var)
+os.environ.update(
+    HOME=str(_HF_HOME),
+    XDG_CACHE_HOME=str(_HF_HOME / "cache"),
+    XDG_DATA_HOME=str(_HF_HOME / "data"),
+    XDG_STATE_HOME=str(_HF_HOME / "state"),
+    HF_HOME=str(_HF_HOME),
+    HF_HUB_DISABLE_TELEMETRY="1",
+    HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
+    HF_HUB_ETAG_TIMEOUT="10",
+    GIT_CONFIG_GLOBAL=os.devnull,
+    GIT_CONFIG_SYSTEM=os.devnull,
+    GIT_CONFIG_NOSYSTEM="1",
+    GIT_TERMINAL_PROMPT="0",
+    XDG_CONFIG_HOME=str(_HF_HOME / "config"),
+    NO_PROXY="127.0.0.1,localhost",
+    no_proxy="127.0.0.1,localhost",
+)
 
-#: ``native`` (default): the 2.x client must upload through the Xet CAS; on
-#: 0.x/1.x the client is expected to use LFS.  ``lfs``: force the explicit
-#: ``HF_HUB_DISABLE_XET=1`` fallback on a 2.x client, replacing the legacy LFS
-#: path.  The mode is read before any hub import because the client snapshots
-#: ``HF_HUB_DISABLE_XET`` in ``constants``.
+# Set before the client snapshots its environment on import. Legacy legs also
+# select LFS explicitly, independent of whether they install hf_xet.
 _XET_MODES = ("native", "lfs")
 _XET_MODE = os.environ.get("MELT_COMPAT_XET_MODE", "native").strip().lower()
 if _XET_MODE not in _XET_MODES:
@@ -54,8 +68,6 @@ if _XET_MODE not in _XET_MODES:
     )
 if _XET_MODE == "lfs":
     os.environ["HF_HUB_DISABLE_XET"] = "1"
-else:
-    os.environ.pop("HF_HUB_DISABLE_XET", None)
 
 _EXPECT_HUB_MAJOR = os.environ.get("MELT_COMPAT_EXPECT_HUB_MAJOR", "").strip()
 if _EXPECT_HUB_MAJOR and _EXPECT_HUB_MAJOR not in ("0", "1", "2"):
@@ -64,21 +76,6 @@ if _EXPECT_HUB_MAJOR and _EXPECT_HUB_MAJOR not in ("0", "1", "2"):
             _EXPECT_HUB_MAJOR
         )
     )
-
-atexit.register(shutil.rmtree, _HF_HOME, ignore_errors=True)
-
-# Isolate git for every subprocess the session starts, including the `git
-# upload-pack`/`receive-pack` children spawned by `melt serve`. Tests that create
-# their own repositories use `harness.git_env()` on top of this.
-_GIT_HOME = Path(tempfile.mkdtemp(prefix="melt-compat-git-home-"))
-(_GIT_HOME / "git").mkdir()
-(_GIT_HOME / "xdg").mkdir()
-(_GIT_HOME / "git" / "config").touch()
-os.environ["GIT_CONFIG_GLOBAL"] = str(_GIT_HOME / "git" / "config")
-os.environ["GIT_CONFIG_SYSTEM"] = os.devnull
-os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
-os.environ["XDG_CONFIG_HOME"] = str(_GIT_HOME / "xdg")
-atexit.register(shutil.rmtree, _GIT_HOME, ignore_errors=True)
 
 import harness  # noqa: E402
 from fixtures import FixtureBuildError, build_all_fixtures  # noqa: E402
@@ -147,14 +144,7 @@ def pytest_sessionstart(session: pytest.Session) -> None:
                 returncode=1,
             )
 
-    if _XET_MODE == "lfs":
-        if major != 2:
-            pytest.exit(
-                "MELT_COMPAT_XET_MODE=lfs only applies to the 2.x client line "
-                "(resolved {})".format(_hub_version()),
-                returncode=1,
-            )
-    elif major == 2:
+    if _XET_MODE == "native" and major == 2:
         # 2.x has no LFS fallback; without hf_xet the upload tests would either
         # skip or exercise the wrong path. Fail instead.
         if importlib.util.find_spec("hf_xet") is None:
@@ -163,14 +153,19 @@ def pytest_sessionstart(session: pytest.Session) -> None:
                 "dependency of huggingface_hub 2.x); it is not installed",
                 returncode=1,
             )
-    elif major == 1 and importlib.util.find_spec("hf_xet") is not None:
-        # 1.x picks Xet from `is_xet_available()` too, so an hf_xet install
-        # would silently stop the 1.x leg from covering the LFS path.
-        pytest.exit(
-            "the 1.x LFS gate must not have hf_xet installed; uninstall the "
-            "optional extra so the client uses LFS",
-            returncode=1,
-        )
+
+    from huggingface_hub import __version__ as imported_version, constants, get_token
+
+    if imported_version != harness.hub_version():
+        pytest.exit("client line mismatch: imported version differs from distribution", returncode=1)
+    for key in ("HF_HOME", "HF_HUB_CACHE", "HF_XET_CACHE", "HF_ASSETS_CACHE", "HF_TOKEN_PATH"):
+        value = getattr(constants, key, None)
+        if value is not None and not Path(value).resolve().is_relative_to(_HF_HOME):
+            pytest.exit(f"client path {key} escaped the isolated test home", returncode=1)
+    if get_token() is not None:
+        pytest.exit("client has an unexpected implicit credential", returncode=1)
+    if major == 2 and constants.HF_HUB_DISABLE_XET != (_XET_MODE == "lfs"):
+        pytest.exit("2.x client did not honor the selected Xet mode", returncode=1)
 
 
 #: Skips that would hide a regression. ``ml`` tests are optional by design.
@@ -195,6 +190,13 @@ def pytest_collection_finish(session: pytest.Session) -> None:
             "selection and that tests/compat still contains test modules",
             returncode=1,
         )
+
+
+def pytest_collectreport(report: pytest.CollectReport) -> None:
+    # A module-level importorskip hides every test in that module; it is not
+    # reported by pytest_runtest_logreport.
+    if report.skipped and Path(report.nodeid).name != "test_ml.py":
+        _REQUIRED_SKIPS.append("{}: {}".format(report.nodeid, report.longrepr))
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
@@ -263,7 +265,7 @@ def _patch_hub_endpoint(endpoint: str) -> None:
 
 
 @pytest.fixture(scope="session")
-def melt(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> harness.MeltEnv:
+def melt(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory):
     """Build fixtures, start the server, import every fixture repo."""
     if not harness.binary_available():
         pytest.fail(harness.missing_binary_reason(), pytrace=False)
@@ -305,14 +307,16 @@ def melt(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactor
     except harness.HarnessError as exc:
         pytest.fail(str(exc), pytrace=False)
 
-    os.environ["HF_ENDPOINT"] = env.endpoint
-    _patch_hub_endpoint(env.endpoint)
-
-    yield env
-
-    harness.stop_env(env)
-    if not request.config.getoption("--melt-keep-artifacts"):
-        harness.cleanup_tree(root)
+    try:
+        os.environ["HF_ENDPOINT"] = env.endpoint
+        _patch_hub_endpoint(env.endpoint)
+        yield env
+    finally:
+        harness.stop_env(env)
+        if request.config.getoption("--melt-keep-artifacts"):
+            print(f"compat server data/logs: {root}")
+        else:
+            harness.cleanup_tree(root)
 
 
 @pytest.fixture(scope="session")
@@ -331,6 +335,13 @@ def api(melt: harness.MeltEnv):
     from huggingface_hub import HfApi
 
     return HfApi(endpoint=melt.endpoint, token=False)
+
+
+@pytest.fixture(scope="session")
+def write_api(melt, admin_token):
+    from huggingface_hub import HfApi
+
+    return HfApi(endpoint=melt.endpoint, token=admin_token)
 
 
 @pytest.fixture

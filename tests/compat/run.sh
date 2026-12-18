@@ -10,14 +10,13 @@
 # explicit LFS fallback):
 #
 #   MELT_BIN=target/debug/melt tests/compat/run.sh
-#   MELT_BIN=target/debug/melt tests/compat/run.sh -k download -q
 #
 # One CI slice (one client line, one suite):
 #
 #   MELT_COMPAT_SUITE=read|write|all|ml
 #   MELT_COMPAT_HUB_SPEC='<1'|'>=1,<2'|'>=2,<3'
 #   MELT_COMPAT_EXPECT_HUB_MAJOR=0|1|2
-#   MELT_COMPAT_XET_MODE=native|lfs      # lfs => 2.x + HF_HUB_DISABLE_XET=1
+#   MELT_COMPAT_XET_MODE=native|lfs      # lfs => HF_HUB_DISABLE_XET=1
 #
 # CI builds `melt` once and exports MELT_BIN; this script never builds it.
 set -uo pipefail
@@ -37,7 +36,7 @@ die() {
 
 [[ -n "${MELT_BIN:-}" ]] || die \
   "MELT_BIN must point at the built 'melt' binary (CI builds it once and exports the artifact path)"
-[[ -x "$MELT_BIN" ]] || die "MELT_BIN=$MELT_BIN is not an executable file"
+[[ -f "$MELT_BIN" && -x "$MELT_BIN" ]] || die "MELT_BIN=$MELT_BIN is not an executable file"
 
 if [[ -z "${MELT_COMPAT_NO_DEVSHELL:-}" ]] && ! command -v git-lfs >/dev/null 2>&1; then
   if command -v nix >/dev/null 2>&1; then
@@ -46,6 +45,7 @@ if [[ -z "${MELT_COMPAT_NO_DEVSHELL:-}" ]] && ! command -v git-lfs >/dev/null 2>
   fi
   die "git-lfs is required to build the compatibility fixtures and is not on PATH"
 fi
+command -v git-lfs >/dev/null 2>&1 || die "git-lfs is required"
 command -v uv >/dev/null 2>&1 || die "uv is required (the flake devshell provides it)"
 
 suite="${MELT_COMPAT_SUITE:-read}"
@@ -74,40 +74,29 @@ run_variant() {
   local label="$1" spec="$2" major="$3" variant_marker="$4" variant_xet="$5"
   shift 5
 
-  local work
-  work="$(mktemp -d "${TMPDIR:-/tmp}/melt-compat-gate-XXXXXX")" || die "mktemp failed"
-  mkdir -p "$work/git" "$work/xdg" "$work/hf"
-  : >"$work/git/config"
-
-  local -a uv_extra=()
-  if [[ "$variant_marker" == "ml" ]]; then
-    uv_extra=(--extra ml)
-  fi
-
   echo
   echo "=== ${label} ==="
   if (
     export MELT_COMPAT_EXPECT_HUB_MAJOR="$major"
     export MELT_COMPAT_XET_MODE="$variant_xet"
-    # Per-variant isolation: no global/system git config, fresh HF and XDG dirs.
-    export GIT_CONFIG_GLOBAL="$work/git/config"
-    export GIT_CONFIG_SYSTEM=/dev/null
-    export GIT_CONFIG_NOSYSTEM=1
-    export XDG_CONFIG_HOME="$work/xdg"
-    export HF_HOME="$work/hf"
-    export HF_HUB_CACHE="$work/hf/hub"
-    export HF_DATASETS_CACHE="$work/hf/datasets"
-    export TRANSFORMERS_CACHE="$work/hf/transformers"
-    uv run --project tests/compat "${uv_extra[@]}" \
-      --with "huggingface_hub${spec}" \
-      pytest tests/compat -m "$variant_marker" "$@"
+    unset VIRTUAL_ENV PYTHONPATH PYTHONHOME PYTEST_ADDOPTS PYTEST_PLUGINS
+    export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+    if [[ "$variant_marker" == "ml" ]]; then
+      uv run --isolated --locked --project tests/compat --extra ml \
+        --with "huggingface_hub${spec}" -- python -m pytest -p pytest_timeout \
+        tests/compat -m "$variant_marker" "$@"
+    else
+      # Do not overlay a legacy client onto a 2.x project environment.
+      uv run --no-project --isolated --with 'pytest>=8' --with 'pytest-timeout>=2.3' \
+        --with 'requests>=2.31' --with "huggingface_hub${spec}" -- \
+        python -m pytest -p pytest_timeout tests/compat -m "$variant_marker" "$@"
+    fi
   ); then
     results+=("PASS  ${label}")
   else
     results+=("FAIL  ${label}")
     status=1
   fi
-  rm -rf "$work"
 }
 
 # --------------------------------------------------------------------------- #
@@ -126,12 +115,12 @@ else
   [[ -z "${MELT_COMPAT_EXPECT_HUB_MAJOR:-}" ]] || die \
     "MELT_COMPAT_EXPECT_HUB_MAJOR is only valid with MELT_COMPAT_HUB_SPEC (single slice)"
 
-  run_variant "read / hub 0.x" "<1" 0 "not m3 and not ml" native "$@"
-  run_variant "read / hub 1.x" ">=1,<2" 1 "not m3 and not ml" native "$@"
+  run_variant "read / hub 0.x" "<1" 0 "not m3 and not ml" lfs "$@"
+  run_variant "read / hub 1.x" ">=1,<2" 1 "not m3 and not ml" lfs "$@"
   run_variant "read / hub 2.x" ">=2,<3" 2 "not m3 and not ml" native "$@"
 
-  run_variant "write / hub 0.x (LFS)" "<1" 0 "m3 and not ml" native "$@"
-  run_variant "write / hub 1.x (LFS)" ">=1,<2" 1 "m3 and not ml" native "$@"
+  run_variant "write / hub 0.x (LFS)" "<1" 0 "m3 and not ml" lfs "$@"
+  run_variant "write / hub 1.x (LFS)" ">=1,<2" 1 "m3 and not ml" lfs "$@"
   run_variant "write / hub 2.x (native Xet)" ">=2,<3" 2 "m3 and not ml" native "$@"
   run_variant "write / hub 2.x (explicit LFS fallback)" ">=2,<3" 2 "m3 and not ml" lfs "$@"
 fi

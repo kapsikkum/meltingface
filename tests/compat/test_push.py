@@ -9,6 +9,7 @@ indexed" and "LFS pointer indexed but blob not downloadable" bugs.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 from pathlib import Path
 
@@ -37,17 +38,19 @@ def sha256_bytes(data: bytes) -> str:
 def test_authenticated_push_then_snapshot_download(
     melt, write_api, admin_token, cache_dir, tmp_path
 ):
-    write_api.create_repo(REPO_ID, repo_type="model", exist_ok=True)
+    write_api.create_repo(REPO_ID, repo_type="model", private=True)
 
     work = tmp_path / "push-src"
     work.mkdir()
     env = harness.git_env()
     harness.git(work, "init", "-q", "-b", "main", env=env)
+    harness.git(work, "config", "user.name", "Melt Fixtures", env=env)
+    harness.git(work, "config", "user.email", "fixtures@melt.test", env=env)
     # Installs the filter config and the pre-push hook locally; the harness env
     # additionally ignores the runner's global/system git configuration.
     harness.git(work, "lfs", "install", "--local", env=env)
 
-    readme = "# pushed fixture\n"
+    readme = "---\ntags:\n  - pushed-by-git\n---\n# pushed fixture\n"
     config = b'{"model_type": "bert", "vocab_size": 8}\n'
     big = payload()
 
@@ -67,28 +70,32 @@ def test_authenticated_push_then_snapshot_download(
     stored = harness.git(work, "cat-file", "-p", "HEAD:big.bin", env=env).stdout
     assert stored.startswith(LFS_POINTER_PREFIX.decode())
 
-    # git sends HTTP Basic <username>:<token>; the server treats the token in
-    # the password field as the credential (the username is advisory).
-    auth_endpoint = melt.endpoint.replace(
-        "://", "://compatadmin:{}@".format(admin_token), 1
-    )
-    remote = "{}/{}".format(auth_endpoint, REPO_ID)
+    # Pass the Basic header through process-local Git config, not a URL,
+    # command argument, or on-disk config. Both Git and its LFS hook use it.
+    remote = melt.url(f"/{REPO_ID}.git")
+    denied = harness.git(work, "push", "-q", remote, "HEAD:refs/heads/main", env=env, check=False)
+    assert denied.returncode != 0, "anonymous push to private repo succeeded"
+    basic = base64.b64encode(f"compatadmin:{admin_token}".encode()).decode("ascii")
+    push_env = harness.git_env(((f"http.{remote}.extraHeader", f"Authorization: Basic {basic}"),))
     harness.git(
         work,
         "push",
         "-q",
         remote,
         "HEAD:refs/heads/main",
-        env=env,
+        env=push_env,
         timeout=300,
+        redact=(admin_token, basic),
     )
 
     info = write_api.model_info(REPO_ID)
     assert info.sha == head, "post-push indexing did not move the repo tip"
+    assert "pushed-by-git" in info.tags, "model card was not indexed after push"
     commits = list(write_api.list_repo_commits(REPO_ID))
     assert commits and commits[0].commit_id == head
 
-    root = Path(harness.snapshot(melt, REPO_ID, cache_dir=cache_dir))
+    root = Path(harness.snapshot(melt, REPO_ID, cache_dir=cache_dir, token=admin_token))
+    assert root.name == head
     assert (root / ".gitattributes").is_file()
     assert (root / "README.md").read_text(encoding="utf-8") == readme
     assert (root / "config.json").read_bytes() == config
@@ -97,3 +104,4 @@ def test_authenticated_push_then_snapshot_download(
     assert len(weights) == len(big), "snapshot served the LFS pointer, not content"
     assert not weights.startswith(LFS_POINTER_PREFIX)
     assert sha256_bytes(weights) == sha256_bytes(big)
+    print(f"authenticated Git/LFS push and snapshot: commit {head}, {len(weights)} verified bytes")

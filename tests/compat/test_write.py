@@ -13,7 +13,7 @@ Requires the documented admin CLI contract::
 from __future__ import annotations
 
 import hashlib
-import os
+import random
 from pathlib import Path
 
 import pytest
@@ -37,13 +37,6 @@ def big_payload() -> bytes:
 
 
 @pytest.fixture(scope="session")
-def write_api(melt, admin_token):
-    from huggingface_hub import HfApi
-
-    return HfApi(endpoint=melt.endpoint, token=admin_token)
-
-
-@pytest.fixture(scope="session")
 def anon_api(melt):
     from huggingface_hub import HfApi
 
@@ -64,6 +57,7 @@ def test_create_repo_and_upload_folder(melt, write_api, cache_dir, tmp_path):
     (folder / "nested" / "a.json").write_bytes(b'{"a": 1}\n')
     (folder / "big.bin").write_bytes(big)
 
+    before = harness.xet_files(melt)
     commit = write_api.upload_folder(
         repo_id=repo_id,
         folder_path=folder,
@@ -71,6 +65,7 @@ def test_create_repo_and_upload_folder(melt, write_api, cache_dir, tmp_path):
     )
     assert commit.oid
     assert commit.commit_url
+    harness.assert_upload_transport(melt, before)
 
     info = write_api.model_info(repo_id, files_metadata=True)
     siblings = {harness.sibling_name(s): s for s in info.siblings}
@@ -201,10 +196,10 @@ def test_read_scope_token_cannot_write(melt, write_api, other_token):
     assert excinfo.value.response.status_code in (401, 403)
 
 
-def test_upload_transport_is_native_xet_or_lfs(
+def test_same_payload_upload_to_distinct_repos(
     melt, write_api, admin_token, cache_dir, tmp_path
 ):
-    """Prove *which* ingest path a write took, not merely that it succeeded.
+    """Upload identical content to another repository in the same client session.
 
     ``huggingface_hub`` 2.x uploads through the Xet CAS and has no automatic LFS
     fallback, so a 2.x native-mode upload must create xorbs under the server's
@@ -222,7 +217,7 @@ def test_upload_transport_is_native_xet_or_lfs(
         "/api/models/{}/xet-write-token/main".format(repo_id)
     )
     token_resp = requests.get(token_url, headers=headers, timeout=10)
-    assert token_resp.status_code == 200, token_resp.text[:400]
+    assert token_resp.status_code == 200, "Xet write-token request failed"
     assert token_resp.headers.get("X-Xet-Cas-Url") == melt.endpoint + "/xet"
     assert token_resp.headers.get("X-Xet-Access-Token")
     assert token_resp.headers.get("X-Xet-Token-Expiration")
@@ -234,11 +229,24 @@ def test_upload_transport_is_native_xet_or_lfs(
     )
     assert read_resp.status_code == 404, "downloads must stay on plain HTTP/LFS"
 
-    payload = big_payload()
+    # Use a different object than upload_folder and seed it here so the
+    # regression does not depend on pytest selection or execution order.
+    payload = random.Random("transport regression").randbytes(LFS_SIZE)
     local = tmp_path / "transport.bin"
     local.write_bytes(payload)
+    source_repo = "compatadmin/transport-source"
+    write_api.create_repo(source_repo, repo_type="model")
+    before = harness.xet_files(melt)
+    source_commit = write_api.upload_file(
+        path_or_fileobj=local,
+        path_in_repo="transport.bin",
+        repo_id=source_repo,
+        commit_message="seed transport fixture",
+    )
+    assert source_commit.oid
+    harness.assert_upload_transport(melt, before)
 
-    before = harness.xet_xorb_files(melt)
+    before = harness.xet_files(melt)
     commit = write_api.upload_file(
         path_or_fileobj=local,
         path_in_repo="transport.bin",
@@ -246,25 +254,7 @@ def test_upload_transport_is_native_xet_or_lfs(
         commit_message="compat upload transport",
     )
     assert commit.oid
-    after = harness.xet_xorb_files(melt)
-
-    native_xet = (
-        harness.hub_major() == 2
-        and os.environ.get("MELT_COMPAT_XET_MODE", "native") == "native"
-    )
-    if native_xet:
-        assert after > before, (
-            "huggingface_hub 2.x in native mode must upload through the Xet CAS "
-            "(/xet/v1/xorbs); the server's xorb store did not grow"
-        )
-    else:
-        assert after == before, (
-            "the LFS fallback path must not create Xet xorbs (client major {}, "
-            "MELT_COMPAT_XET_MODE={})".format(
-                harness.hub_major(),
-                os.environ.get("MELT_COMPAT_XET_MODE", "native"),
-            )
-        )
+    harness.assert_upload_transport(melt, before)
 
     info = write_api.model_info(repo_id, files_metadata=True)
     siblings = {harness.sibling_name(s): s for s in info.siblings}

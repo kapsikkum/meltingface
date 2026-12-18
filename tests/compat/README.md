@@ -25,7 +25,6 @@ Only `test_ml.py` may skip (marker `ml`), and ML is never part of the gate.
 
 ```sh
 MELT_BIN=target/debug/melt tests/compat/run.sh                    # full mandatory matrix
-MELT_BIN=target/debug/melt tests/compat/run.sh -k download -q     # extra args go to pytest
 ```
 
 `run.sh` re-execs into `nix develop` when `git-lfs` is missing, so a Nix host
@@ -47,37 +46,38 @@ The full matrix (`tests/compat/run.sh` with no slice env) runs:
 
 Write legs include the authenticated `git push` → `snapshot_download`
 regression (`test_push.py`) and prove the transport actually used: the 2.x
-native leg requires the server's `{data}/xet` xorb store to grow, while the
-0.x/1.x and LFS-fallback legs require it to stay untouched.
+native leg requires new xorbs and shards in the server's `{data}/xet/repos`
+store, while the LFS legs require it to stay untouched. The transport
+regression also uploads identical bytes to two repos in the same client
+session; a shard referencing a xorb available only to the first repo fails.
 
 CI calls `run.sh` once per leg instead of the full matrix:
 
 ```sh
-MELT_COMPAT_SUITE=read|write|all|ml \
-MELT_COMPAT_HUB_SPEC='<1'|'>=1,<2'|'>=2,<3' \
-MELT_COMPAT_EXPECT_HUB_MAJOR=0|1|2 \
-MELT_COMPAT_XET_MODE=native|lfs \
-MELT_BIN=/path/to/melt tests/compat/run.sh
+MELT_BIN=/path/to/melt MELT_COMPAT_SUITE=write \
+  MELT_COMPAT_HUB_SPEC='>=2,<3' MELT_COMPAT_EXPECT_HUB_MAJOR=2 \
+  MELT_COMPAT_XET_MODE=native tests/compat/run.sh
 ```
 
-`MELT_COMPAT_XET_MODE=lfs` is only valid on the 2.x line and sets
-`HF_HUB_DISABLE_XET=1` before `huggingface_hub` is imported.
+`MELT_COMPAT_XET_MODE=lfs` sets `HF_HUB_DISABLE_XET=1` before import. The
+legacy legs also use this mode: their wheel can install `hf_xet`, but the
+gate checks the transport, not the absence of that package.
 
 ## Client isolation
 
-`conftest.py` sets, **before** `huggingface_hub` is imported: `HF_HOME` (fresh
-temp dir), `HF_HUB_DISABLE_TELEMETRY=1`, `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`;
-it unsets `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `HF_ENDPOINT`. Every client call
-passes `endpoint=` explicitly; the session fixture also patches
+`conftest.py` sets a fresh `HOME`, `HF_HOME`, and XDG dirs before importing
+`huggingface_hub`; it clears inherited Git, Hub, and Xet overrides. It checks
+that the client sees no implicit token and that its cache/token paths are
+under the temporary home. Every mandatory client call uses the local endpoint;
+the session fixture also patches
 `huggingface_hub.constants.ENDPOINT` and sets `HF_ENDPOINT` for the
 `transformers`/`datasets` paths that cannot take an endpoint argument.
 
-`run.sh` additionally gives every variant its own `GIT_CONFIG_GLOBAL` (empty
-file), `GIT_CONFIG_SYSTEM=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`,
-`XDG_CONFIG_HOME`, `HF_HOME` and `HF_HUB_CACHE`. `conftest.py` repeats that git
-isolation for the server's `git upload-pack`/`receive-pack` subprocesses, and
-test-created git processes use `harness.git_env()`: no credential helpers, no
-user/system config, no inherited `GIT_LFS_SKIP_SMUDGE`.
+`run.sh` resolves each mandatory client in an isolated uv environment, not
+an overlay on the default 2.x project. Git ignores user/system config,
+including in the server's `git upload-pack`/`receive-pack` subprocesses. The
+push credential is scoped to the local repo URL in process-only Git config;
+it is not part of the URL, a command argument, or an on-disk Git setting.
 
 The 2.x native leg also requires `hf_xet` to be installed; 2.x has no automatic
 LFS fallback, so a missing package is a gate failure, not a skip.
@@ -171,6 +171,6 @@ nix develop -c python3 tests/compat/build_fixtures.py /tmp/melt-fixtures
 * No `X-Xet-Hash` / xet-auth `Link` headers on `resolve`: tests fail if any
   `*xet*` response header is advertised. Write tokens and the v1 CAS subset are
   implemented for uploads.
-* `--melt-keep-artifacts` keeps the temp data dir + server log (path printed in
-  the header) for post-mortems; `MELT_READY_TIMEOUT` (default 120 s) tunes
+* `--melt-keep-artifacts` keeps the temp data dir + server log (use `-s` or `-rP`
+  to see the path) for post-mortems; `MELT_READY_TIMEOUT` (default 120 s) tunes
   server startup.

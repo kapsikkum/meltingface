@@ -68,6 +68,7 @@ def _clean_env() -> dict[str, str]:
             "GIT_COMMITTER_DATE": FIXED_GIT_DATE,
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
             "TZ": "UTC",
         }
     )
