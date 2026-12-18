@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}Admin: mirrors · meltingface{% endblock %}
+{% block content %}
+<nav class="subnav" aria-label="Admin">
+  <a href="/admin/users">Users</a>
+  <a href="/admin/mirrors" aria-current="page">Mirrors</a>
+</nav>
+
+<div class="page-head">
+  <div>
+    <h1>Mirrors</h1>
+    <p class="lede">Repositories copied from an upstream Hub endpoint. Jobs resume after a restart.</p>
+  </div>
+  <div class="stat">
+    <span class="stat-value">{{ queued }}</span>
+    <span class="stat-label">jobs queued</span>
+  </div>
+</div>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Configured mirrors</h2>
+    <span class="muted">{{ mirrors.len() }} total</span>
+  </div>
+  {% if mirrors.is_empty() %}
+  <p class="empty">No mirrors configured. Add one with <code class="mono">melt mirror add</code>.</p>
+  {% else %}
+  <div class="tbl-wrap">
+    <table class="tbl">
+      <thead><tr><th>Upstream repository</th><th>Type</th><th>State</th><th>Last sync</th></tr></thead>
+      <tbody>
+      {% for mirror in mirrors %}
+      <tr>
+        <td><span class="mono">{{ mirror.repo }}</span></td>
+        <td>{{ mirror.kind }}</td>
+        <td><span class="pill">{{ mirror.state }}</span></td>
+        <td class="muted">{{ mirror.synced }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

@@ -83,6 +83,14 @@ pub struct CommitInfo {
     pub message: String,
 }
 
+/// File-level difference between a commit and its first parent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChange {
+    Added(String),
+    Modified(String),
+    Deleted(String),
+}
+
 /// A bare or non-bare git repository.
 ///
 /// Cloning the handle is cheap; every operation opens the repository in a
@@ -298,6 +306,43 @@ impl GitRepo {
         let start = start_sha.to_owned();
         self.with_repo(move |repo| log_sync(repo, &start, skip, limit))
             .await
+    }
+
+    /// List up to `limit` changes without reading file contents. An initial
+    /// commit is compared to the empty tree. Renames appear as add + delete.
+    pub async fn changed_files(&self, sha: &str, limit: usize) -> Result<Vec<FileChange>, HfError> {
+        use gix::object::tree::diff::Change;
+        use std::ops::ControlFlow;
+
+        let sha = sha.to_owned();
+        self.with_repo(move |repo| {
+            let commit = repo.find_commit(lookup_commit(repo, &sha)?).map_err(gix_error)?;
+            let tree = commit.tree().map_err(gix_error)?;
+            let base = match commit.parent_ids().next() {
+                Some(parent) => parent.object().map_err(gix_error)?.into_commit().tree().map_err(gix_error)?,
+                None => repo.empty_tree(),
+            };
+            let mut changes = Vec::new();
+            base.changes().map_err(gix_error)?
+                .options(|options| { options.track_path().track_rewrites(None); })
+                .for_each_to_obtain_tree(&tree, |change| {
+                    let row = match change {
+                        Change::Addition { location, entry_mode, .. } if !entry_mode.is_tree() =>
+                            Some(FileChange::Added(location.to_string())),
+                        Change::Modification { location, entry_mode, .. } if !entry_mode.is_tree() =>
+                            Some(FileChange::Modified(location.to_string())),
+                        Change::Deletion { location, entry_mode, .. } if !entry_mode.is_tree() =>
+                            Some(FileChange::Deleted(location.to_string())),
+                        _ => None,
+                    };
+                    if changes.len() == limit {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    changes.extend(row);
+                    Ok(ControlFlow::Continue(()))
+                }).map_err(gix_error)?;
+            Ok(changes)
+        }).await
     }
 
     /// Snapshot of every reference name and its raw target id.

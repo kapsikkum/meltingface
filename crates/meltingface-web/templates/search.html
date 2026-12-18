@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% import "partials/ui.html" as ui %}
+{% block title %}Search · meltingface{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Search</h1>
+    <p class="lede">Repository ids, tags and model-card text.</p>
+  </div>
+</div>
+
+<form class="search-bar" method="get" action="/search" role="search">
+  <input type="search" name="q" value="{{ filters.q }}" placeholder="Search repositories" aria-label="Search query" autofocus>
+  <select name="kind" aria-label="Repository type">
+    <option value=""{% if filters.kind.is_empty() %} selected{% endif %}>All types</option>
+    <option value="model"{% if filters.kind == "model" %} selected{% endif %}>Models</option>
+    <option value="dataset"{% if filters.kind == "dataset" %} selected{% endif %}>Datasets</option>
+  </select>
+  <input type="text" name="tag" value="{{ filters.tag }}" placeholder="Tag" aria-label="Tag filter">
+  <button class="btn btn-primary" type="submit">Search</button>
+</form>
+
+{% if !filters.tag.is_empty() %}
+<p class="filter-note">Filtered by tag <span class="tag">{{ filters.tag }}</span> <a href="/search?q={{ filters.q|urlencode }}&amp;kind={{ filters.kind|urlencode }}">Clear</a></p>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>{% if filters.q.is_empty() && filters.tag.is_empty() %}All repositories{% else %}Results{% endif %}</h2>
+    <span class="muted">{{ repos.len() }} on this page</span>
+  </div>
+  {% if repos.is_empty() %}
+  <p class="empty">Nothing matched. Try a shorter query, another type, or drop the tag filter.</p>
+  {% else %}
+  <div class="repo-list">
+    {% for row in repos %}{% call ui::repo_card(row) %}{% endfor %}
+  </div>
+  {% endif %}
+</section>
+
+{% call ui::pager_nav(pager) %}
+{% endblock %}

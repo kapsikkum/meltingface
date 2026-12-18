@@ -16,6 +16,7 @@ meltingface-api = { path = "../meltingface-api" }
 meltingface-auth.workspace = true
 meltingface-core.workspace = true
 meltingface-service = { path = "../meltingface-service" }
+meltingface-web.workspace = true
 tokio.workspace = true
 tower-http = { workspace = true, features = ["trace", "request-id"] }
 tracing.workspace = true

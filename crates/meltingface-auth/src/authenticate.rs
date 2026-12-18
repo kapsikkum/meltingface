@@ -114,8 +114,9 @@ async fn token_actor(db: &Db, plaintext: &str) -> Result<Option<Actor>, AuthDeni
     )))
 }
 
-/// Resolve a username/password pair (only when the config flag is on).
-async fn password_actor(
+/// Resolve a username/password pair for browser login. HTTP Basic callers
+/// must check their separate password-auth policy before calling this.
+pub async fn password_actor(
     db: &Db,
     username: &str,
     password: &str,

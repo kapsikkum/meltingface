@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% import "partials/ui.html" as ui %}
+{% block title %}{{ repo.id }} · meltingface{% endblock %}
+{% block content %}
+{% call ui::repo_header(repo) %}
+<div class="cols">
+  <div class="repo-main">
+    <article class="panel readme">
+      {% if let Some(html) = html %}{{ html|safe }}{% else %}<p class="empty">{{ empty }}</p>{% endif %}
+    </article>
+  </div>
+  <aside class="repo-side">
+    <section class="panel">
+      <h2>Metadata</h2>
+      <dl class="kv">
+        {% if let Some(license) = license %}<dt>License</dt><dd>{{ license }}</dd>{% endif %}
+        {% if let Some(pipeline) = pipeline %}<dt>Pipeline</dt><dd><a href="/search?tag={{ pipeline|urlencode }}">{{ pipeline }}</a></dd>{% endif %}
+        {% if let Some(library) = library %}<dt>Library</dt><dd><a href="/search?tag={{ library|urlencode }}">{{ library }}</a></dd>{% endif %}
+        <dt>Downloads</dt><dd>{{ downloads }}</dd>
+        <dt>Updated</dt><dd>{{ updated }}</dd>
+      </dl>
+      {% if !tags.is_empty() %}
+      <h3>Tags</h3>
+      <ul class="tag-list">
+        {% for tag in tags %}<li><a class="tag" href="{{ tag.url }}">{{ tag.label }}</a></li>{% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+
+    <section class="panel">
+      <h2>Use this repository</h2>
+      <h3>hf CLI</h3>
+      <pre class="code">{{ cli }}</pre>
+      <h3>hf CLI without Xet</h3>
+      <p class="muted small">For clients that have not been validated against this hub's Xet ingest.</p>
+      <pre class="code">{{ xet }}</pre>
+      <h3>huggingface-cli</h3>
+      <pre class="code">{{ legacy }}</pre>
+      <h3>Python</h3>
+      <pre class="code">{{ python }}</pre>
+      <h3>git</h3>
+      <pre class="code">{{ clone }}</pre>
+    </section>
+  </aside>
+</div>
+{% endblock %}

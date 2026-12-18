@@ -164,6 +164,11 @@ pub async fn revoke_token(hub: &Hub, username: &str, name: &str) -> Result<bool,
     Ok(revoked)
 }
 
+/// Revoke exactly one token owned by the caller, even when names repeat.
+pub async fn revoke_token_by_id(hub: &Hub, user_id: i64, token_id: i64) -> Result<bool, HfError> {
+    hub.db.revoke_token(user_id, token_id).await.map_err(db_error)
+}
+
 /// Create an organization (and its namespace).
 pub async fn create_org(hub: &Hub, name: &str) -> Result<String, HfError> {
     check_name("organization", name)?;

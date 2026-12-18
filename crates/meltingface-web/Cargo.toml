@@ -5,3 +5,29 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+meltingface-api.workspace = true
+meltingface-auth.workspace = true
+meltingface-core.workspace = true
+meltingface-db.workspace = true
+meltingface-git.workspace = true
+meltingface-service = { path = "../meltingface-service" }
+
+ammonia = "4.2"
+anyhow.workspace = true
+askama = "0.14"
+axum.workspace = true
+percent-encoding = "2.3"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+rust-embed = { version = "8", features = ["debug-embed"] }
+serde.workspace = true
+serde_json.workspace = true
+subtle = "2.6"
+time = "0.3"
+tokio.workspace = true
+tower = { version = "0.5", features = ["util"] }
+tower-sessions = { version = "0.15", default-features = false, features = ["axum-core"] }
+tower-sessions-sqlx-store = { version = "0.15", features = ["sqlite"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% import "partials/ui.html" as ui %}
+{% block title %}{{ name }} · meltingface{% endblock %}
+{% block content %}
+<div class="profile-head">
+  <span class="avatar" aria-hidden="true">{{ badge }}</span>
+  <div>
+    <h1>{{ name }}</h1>
+    <p class="muted">{{ label }} · joined {{ since }}</p>
+  </div>
+</div>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Repositories</h2>
+    <a href="/search?q={{ name|urlencode }}">Search</a>
+  </div>
+  {% if repos.is_empty() %}
+  <p class="empty">This {{ label|lowercase }} has no repositories visible to you.</p>
+  {% else %}
+  <div class="repo-list">
+    {% for row in repos %}{% call ui::repo_card(row) %}{% endfor %}
+  </div>
+  {% endif %}
+</section>
+
+{% call ui::pager_nav(pager) %}
+{% endblock %}

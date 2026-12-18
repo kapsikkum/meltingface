@@ -1,0 +1,47 @@
+{% macro repo_card(row) %}
+<article class="repo-card">
+  <div class="repo-card-title">
+    <a class="repo-card-name" href="{{ row.url }}">{% if let Some(owner) = row.owner %}<span class="owner">{{ owner }}/</span>{% endif %}{{ row.name }}</a>
+    <span class="pill">{{ row.kind }}</span>
+    {% if row.private %}<span class="pill pill-muted">private</span>{% endif %}
+    {% if row.gated %}<span class="pill pill-muted">gated</span>{% endif %}
+    {% if row.disabled %}<span class="pill pill-warn">disabled</span>{% endif %}
+  </div>
+  {% if let Some(description) = row.description %}<p class="repo-card-desc">{{ description }}</p>{% endif %}
+  <div class="repo-card-meta">
+    {% for badge in row.badges %}<a class="tag" href="/search?tag={{ badge|urlencode }}">{{ badge }}</a>{% endfor %}
+    <span class="muted">updated {{ row.updated }}</span>
+  </div>
+</article>
+{% endmacro %}
+
+{% macro pager_nav(pager) %}
+{% if pager.prev.is_some() || pager.next.is_some() %}
+<nav class="pager" aria-label="Pagination">
+  {% if let Some(prev) = pager.prev %}<a class="btn btn-small" href="{{ prev }}" rel="prev">Previous</a>{% endif %}
+  <span class="muted">Page {{ pager.page }}</span>
+  {% if let Some(next) = pager.next %}<a class="btn btn-small" href="{{ next }}" rel="next">Next</a>{% endif %}
+</nav>
+{% endif %}
+{% endmacro %}
+
+{% macro repo_header(repo) %}
+<div class="repo-head">
+  <div class="repo-title">
+    <h1>{% if let Some(owner) = repo.owner %}<a href="/users/{{ owner }}">{{ owner }}</a><span class="slash">/</span>{% endif %}{{ repo.name }}</h1>
+    <div class="repo-flags">
+      <span class="pill">{{ repo.kind }}</span>
+      {% if repo.private %}<span class="pill pill-muted">private</span>{% endif %}
+      {% if repo.gated %}<span class="pill pill-muted">gated</span>{% endif %}
+      {% if repo.disabled %}<span class="pill pill-warn">disabled</span>{% endif %}
+    </div>
+  </div>
+  <nav class="tabs" aria-label="Repository sections">
+    <a href="{{ repo.base }}"{% if repo.tab == "card" %} aria-current="page"{% endif %}>Card</a>
+    <a href="{{ repo.files }}"{% if repo.tab == "files" %} aria-current="page"{% endif %}>Files</a>
+    <a href="{{ repo.commits }}"{% if repo.tab == "commits" %} aria-current="page"{% endif %}>Commits</a>
+    <a href="{{ repo.base }}/refs"{% if repo.tab == "refs" %} aria-current="page"{% endif %}>Branches &amp; tags</a>
+    {% if repo.can_admin %}<a href="{{ repo.base }}/settings"{% if repo.tab == "settings" %} aria-current="page"{% endif %}>Settings</a>{% endif %}
+  </nav>
+</div>
+{% endmacro %}

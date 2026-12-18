@@ -12,6 +12,7 @@ use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
 use http::{HeaderMap, Method, StatusCode, Uri};
+use meltingface_auth::Actor;
 use uuid::Uuid;
 
 use crate::auth::AuthActor;
@@ -37,9 +38,15 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
+/// Browser session identity, accepted only by the read-only resolve handler.
+/// Explicit HTTP credentials still take precedence.
+#[derive(Clone)]
+pub struct ResolveSessionActor(pub Actor);
+
 async fn dispatch(
     State(state): State<Arc<AppState>>,
     actor: AuthActor,
+    session_actor: Option<axum::Extension<ResolveSessionActor>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -65,8 +72,12 @@ async fn dispatch(
             if let Some(response) = guard(&method, &GET_OR_HEAD) {
                 response
             } else {
+                let actor = match session_actor.as_ref() {
+                    Some(session) if !headers.contains_key(http::header::AUTHORIZATION) => &session.0.0,
+                    _ => &actor,
+                };
                 resolve::handle(
-                    &state, &actor, &method, &headers, repo_type, &id, &revision, &path,
+                    &state, actor, &method, &headers, repo_type, &id, &revision, &path,
                 )
                 .await
             }

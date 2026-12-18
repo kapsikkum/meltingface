@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}Access tokens · meltingface{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Access tokens</h1>
+    <p class="lede">Tokens authenticate the Hub API, git and LFS. Treat them like passwords; each is shown once.</p>
+  </div>
+</div>
+
+{% if let Some(secret) = created %}
+<div class="alert alert-ok" role="status">
+  <p><strong>New token created.</strong> Copy it now; it will not be shown again.</p>
+  <p><code class="mono token-secret">{{ secret }}</code></p>
+</div>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head"><h2>Create a token</h2></div>
+  <form class="row-form" method="post" action="/settings/tokens">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <label class="field">
+      <span>Name</span>
+      <input type="text" name="name" required maxlength="80" placeholder="laptop, ci, ...">
+    </label>
+    <label class="field">
+      <span>Scope</span>
+      <select name="scope">
+        <option value="read">read</option>
+        <option value="write">write</option>
+      </select>
+    </label>
+    <button class="btn btn-primary" type="submit">Create token</button>
+  </form>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Your tokens</h2>
+    <span class="muted">{{ tokens.len() }} total</span>
+  </div>
+  {% if tokens.is_empty() %}
+  <p class="empty">No tokens yet. Create one when a client needs authenticated access.</p>
+  {% else %}
+  <div class="tbl-wrap">
+    <table class="tbl">
+      <thead><tr><th>Name</th><th>Scope</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+      <tbody>
+      {% for token in tokens %}
+      <tr>
+        <td>{{ token.name }}</td>
+        <td><span class="pill">{{ token.scope }}</span></td>
+        <td class="muted">{{ token.created }}</td>
+        <td class="muted">{{ token.used }}</td>
+        <td class="num">
+          <form class="inline" method="post" action="/settings/tokens/revoke">
+            <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+            <input type="hidden" name="id" value="{{ token.id }}">
+            <button class="link-btn danger" type="submit">Revoke</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

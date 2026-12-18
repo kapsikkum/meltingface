@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use meltingface_auth::{authorize_or_hf, is_reserved, Action, Actor};
+use meltingface_auth::{authorize_or_hf, can_create_in, is_reserved, Action, Actor};
 use meltingface_core::{Config, HfError, RepoId, RepoType};
 use meltingface_db::{CardMeta, Db, DbError, NewRepo, Repo};
 use meltingface_git::{EntryKind, GitRepo};
@@ -96,8 +96,8 @@ impl Hub {
     /// Create a repo row and an empty bare repository, rolling the row back if
     /// `git init` fails.
     ///
-    /// `actor` is accepted so the M3 write path can reuse this; it does not
-    /// change the outcome yet.
+    /// An authenticated caller must have write access to an existing namespace.
+    /// `None` is reserved for trusted local operations such as CLI tooling.
     pub async fn create_repo(
         &self,
         actor: Option<&Actor>,
@@ -106,8 +106,14 @@ impl Hub {
         private: bool,
         default_branch: &str,
     ) -> Result<Repo, HfError> {
-        let _ = actor;
-        if let Some(namespace) = id.namespace() {
+        if let Some(actor) = actor {
+            let name = id.namespace().ok_or_else(|| {
+                HfError::BadRequest("Repository must have an owner namespace.".into())
+            })?;
+            let namespace = self.db.resolve_namespace(name).await.map_err(db_error)?
+                .ok_or_else(|| HfError::BadRequest("Owner namespace does not exist.".into()))?;
+            can_create_in(&self.db, actor, &namespace).await.map_err(|err| err.into_hf_error())?;
+        } else if let Some(namespace) = id.namespace() {
             self.ensure_namespace(namespace).await?;
         }
 
@@ -131,6 +137,13 @@ impl Hub {
         action: Action,
     ) -> Result<(), HfError> {
         authorize_or_hf(&self.db, actor, repo, action).await
+    }
+
+    /// Change who can discover and access a repository. Write permission alone
+    /// does not grant control over visibility.
+    pub async fn set_visibility(&self, actor: &Actor, repo: &Repo, private: bool) -> Result<Repo, HfError> {
+        self.authorize(actor, repo, Action::Admin).await?;
+        self.db.update_repo_settings(&repo.id, Some(private), None, None).await.map_err(db_error)
     }
 
     /// Create `name` as an organization namespace when it is not claimed yet.

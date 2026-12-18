@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}{{ status }} · meltingface{% endblock %}
+{% block content %}
+<div class="error-page">
+  <p class="error-code">{{ status }}</p>
+  <h1>{{ message }}</h1>
+  <p><a class="btn" href="/">Back to repositories</a> <a class="btn btn-ghost" href="/search">Search</a></p>
+</div>
+{% endblock %}

@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% import "partials/ui.html" as ui %}
+{% block title %}meltingface{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Models and datasets, self-hosted</h1>
+    <p class="lede">A Hugging Face–compatible hub on your own hardware. Point clients at this host with
+      <code class="mono">HF_ENDPOINT</code>; git and LFS work unchanged.</p>
+  </div>
+  <div class="row">
+    <a class="btn" href="/search">Browse all</a>
+    {% if !ctx.actor.is_anonymous() %}<a class="btn btn-primary" href="/new">New repository</a>{% endif %}
+  </div>
+</div>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Trending</h2>
+    <span class="muted">most downloads, newest first</span>
+  </div>
+  {% if trending.is_empty() %}
+  <p class="empty">Nothing has been downloaded yet.</p>
+  {% else %}
+  <div class="repo-list">
+    {% for row in trending %}{% call ui::repo_card(row) %}{% endfor %}
+  </div>
+  {% endif %}
+</section>
+
+<div class="cols">
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Recent models</h2>
+      <a href="/search?kind=model">All models</a>
+    </div>
+    {% if models.is_empty() %}
+    <p class="empty">No models yet.{% if !ctx.actor.is_anonymous() %} <a href="/new">Create one</a> or push with git.{% endif %}</p>
+    {% else %}
+    <div class="repo-list">
+      {% for row in models %}{% call ui::repo_card(row) %}{% endfor %}
+    </div>
+    {% endif %}
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Recent datasets</h2>
+      <a href="/search?kind=dataset">All datasets</a>
+    </div>
+    {% if datasets.is_empty() %}
+    <p class="empty">No datasets yet.</p>
+    {% else %}
+    <div class="repo-list">
+      {% for row in datasets %}{% call ui::repo_card(row) %}{% endfor %}
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

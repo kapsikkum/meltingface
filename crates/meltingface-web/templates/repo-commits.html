@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% import "partials/ui.html" as ui %}
+{% block title %}{{ repo.id }} · Commits · meltingface{% endblock %}
+{% block content %}
+{% call ui::repo_header(repo) %}
+
+<div class="tree-bar">
+  <details class="picker">
+    <summary class="btn btn-small"><span class="mono">{{ picker.current }}</span> <span class="caret">▾</span></summary>
+    <div class="picker-panel">
+      <h3>Branches</h3>
+      {% if picker.branches.is_empty() %}
+      <p class="muted small">No branches yet.</p>
+      {% else %}
+      <ul>{% for link in picker.branches %}<li><a class="mono" href="{{ link.url }}">{{ link.label }}</a></li>{% endfor %}</ul>
+      {% endif %}
+      <h3>Tags</h3>
+      {% if picker.tags.is_empty() %}
+      <p class="muted small">No tags.</p>
+      {% else %}
+      <ul>{% for link in picker.tags %}<li><a class="mono" href="{{ link.url }}">{{ link.label }}</a></li>{% endfor %}</ul>
+      {% endif %}
+    </div>
+  </details>
+  <span class="muted small">history of <span class="mono">{{ picker.current }}</span></span>
+</div>
+
+<section class="panel">
+  {% if commits.is_empty() %}
+  <p class="empty">No commits on this revision yet.</p>
+  {% else %}
+  <ol class="commit-list">
+    {% for commit in commits %}
+    <li class="commit-row">
+      <div class="commit-row-main"><a class="commit-title" href="{{ commit.url }}">{{ commit.title }}</a></div>
+      <div class="commit-row-meta">
+        <code class="mono">{{ commit.sha }}</code>
+        <span>{{ commit.author }}</span>
+        <span class="muted">{{ commit.date }}</span>
+      </div>
+    </li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+</section>
+
+{% call ui::pager_nav(pager) %}
+{% endblock %}

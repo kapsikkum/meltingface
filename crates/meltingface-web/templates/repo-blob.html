@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% import "partials/ui.html" as ui %}
+{% block title %}{{ repo.id }} · {{ name }} · meltingface{% endblock %}
+{% block content %}
+{% call ui::repo_header(repo) %}
+
+<div class="tree-bar">
+  <nav class="crumbs" aria-label="Breadcrumb">
+    {% for crumb in crumbs %}
+    <a href="{{ crumb.url }}">{{ crumb.label }}</a><span class="sep">/</span>
+    {% endfor %}
+    <span aria-current="page">{{ name }}</span>
+  </nav>
+  <span class="muted small">revision <span class="mono">{{ rev }}</span> · {{ size }}{% if lfs %} · <span class="pill pill-lfs">LFS</span>{% endif %}</span>
+  <a class="btn btn-small" href="{{ raw }}">Raw</a>
+</div>
+
+<section class="panel blob">
+  {% if let Some(text) = text %}
+  <pre class="code blob-code">{{ text }}</pre>
+  {% else %}
+  <p class="empty">{{ empty }}</p>
+  <p><a class="btn btn-small" href="{{ raw }}">Download the file</a></p>
+  {% endif %}
+</section>
+{% endblock %}

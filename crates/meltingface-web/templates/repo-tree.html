@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% import "partials/ui.html" as ui %}
+{% block title %}{{ repo.id }} · Files · meltingface{% endblock %}
+{% block content %}
+{% call ui::repo_header(repo) %}
+
+<div class="tree-bar">
+  <details class="picker">
+    <summary class="btn btn-small"><span class="mono">{{ picker.current }}</span> <span class="caret">▾</span></summary>
+    <div class="picker-panel">
+      <h3>Branches</h3>
+      {% if picker.branches.is_empty() %}
+      <p class="muted small">No branches yet.</p>
+      {% else %}
+      <ul>{% for link in picker.branches %}<li><a class="mono" href="{{ link.url }}">{{ link.label }}</a></li>{% endfor %}</ul>
+      {% endif %}
+      <h3>Tags</h3>
+      {% if picker.tags.is_empty() %}
+      <p class="muted small">No tags.</p>
+      {% else %}
+      <ul>{% for link in picker.tags %}<li><a class="mono" href="{{ link.url }}">{{ link.label }}</a></li>{% endfor %}</ul>
+      {% endif %}
+    </div>
+  </details>
+
+  <nav class="crumbs" aria-label="Breadcrumb">
+    {% for crumb in crumbs %}
+    {% if loop.last %}<span aria-current="page">{{ crumb.label }}</span>{% else %}<a href="{{ crumb.url }}">{{ crumb.label }}</a><span class="sep">/</span>{% endif %}
+    {% endfor %}
+  </nav>
+
+  {% if let Some(oid) = oid %}<span class="muted small">at <a class="mono" href="{{ oid.url }}">{{ oid.label }}</a></span>{% endif %}
+</div>
+
+<section class="panel">
+  {% if empty %}
+  <p class="empty">This directory is empty.</p>
+  {% else %}
+  {% if let Some(parent) = parent %}<p class="up"><a href="{{ parent }}">← Parent directory</a></p>{% endif %}
+  <div class="tbl-wrap">
+    <table class="tbl files">
+      <thead><tr><th>Name</th><th class="num">Size</th></tr></thead>
+      <tbody>
+      {% for file in files %}
+      <tr>
+        <td>
+          {% if let Some(url) = file.url %}
+          <a class="file" href="{{ url }}"><span class="ficon ficon-{{ file.kind }}"></span>{{ file.label }}</a>
+          {% else %}
+          <span class="file"><span class="ficon ficon-{{ file.kind }}"></span>{{ file.label }}</span>
+          {% endif %}
+          {% if file.lfs %}<span class="pill pill-lfs">LFS</span>{% endif %}
+        </td>
+        <td class="num muted">{{ file.size }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+
+{% call ui::pager_nav(pager) %}
+{% endblock %}
