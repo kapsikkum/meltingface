@@ -591,9 +591,57 @@ Xet upload ingest in M3).
 
 ## 14. Execution notes for agents
 
-- Every milestone is delegated per crate to separate workers in separate worktrees; M1
-  `meltingface-git` + `meltingface-api` resolve path and M3 Xet ingest are correctness-critical →
-  `worker` (Sonnet); store/db/CLI boilerplate → `cheap-worker`; UI → `frontend`; `docs/*.md`
-  (`api-compat.md`, `xet-ingest.md`) → `docs`.
+- Assign one isolated worktree and one DeepSeek Flash worker per feature. Workers write code
+  and tests but never compile. After each handoff, GPT-6.2-Sol reviews the diff, runs the
+  relevant checks, fixes defects and records the tested commit. Reuse Cargo artifacts and
+  serialize builds. A quota failure leaves the change pending review. The lead integrates
+  reviewed commits and verifies interactions. Sol owns the unslop audit and visual checks.
 - No milestone is "done" without the compat pytest suite passing for that milestone's scope.
 - Record durable decisions in `~/.config/opencode/memory/-mnt-nvme-1tb-code-src-web-localhf.md`.
+
+## 15. Post-M4 delivery plan (baseline `d5267b0`)
+
+Each numbered item is independently reviewable. Run the three tasks in each wave in
+parallel where their contracts allow. Start from the previous wave's integrated commit.
+
+### P0 — Reliability
+
+1. **Compatibility gate.** Build once in CI. Require actual client reads and writes on
+   0.x, 1.x, 2.x, native Xet and explicit LFS fallback on 2.x, and authenticated Git push
+   followed by snapshot download. Missing inputs, wrong versions and required skips fail.
+2. **Storage recovery.** Provide read-only fsck, non-destructive GC inventory and an
+   offline backup/restore drill. Distinguish intentional mirror omissions from corruption.
+   Include history, outstanding grants, active jobs and staging data. Never delete on an
+   incomplete scan. Destructive collection is a separate future decision.
+3. **Push integrity.** Validate introduced pointers before publishing refs. Reject missing,
+   mismatched or unauthorized bytes atomically. Exercise multi-ref rejection, deletions,
+   valid uploads, and unchanged refs after failures using real Git.
+
+### P1 — Mirror management and large downloads
+
+4. **Mirror planner.** Reuse the sync engine's selection logic for an admin preview of
+   pinned SHA, files, local hits, missing bytes and reserve. Revalidate before enqueue;
+   show progress, retry and the last published revision. Test drift and insufficient disk.
+5. **Discovery and watches.** Search configured upstreams explicitly, keeping local and
+   remote results distinct. Show added, removed and changed files since the last sync.
+   Test token isolation, rate limits, offline local search and unchanged scheduled sync.
+6. **Xet reads.** First prove reconstruction and ranged fetch against a real client.
+   Account for Git/LFS imports that lack Xet metadata. Advertise Xet only for verified,
+   authorized objects. Check byte parity, resume and private access; validate large-file
+   behavior separately from small fixtures. Keep HTTP fallback for other clients.
+
+Sol applies the approved unslop direction to current pages and reviews new P1 screens for
+keyboard use, long paths, light/dark contrast and narrow layouts. Preserve the brand.
+
+### P2 — Storage and automation
+
+7. **S3.** Remove filesystem assumptions from blob reads/writes first. Exercise both
+   backends with the same integrity, range and recovery tests. Keep local storage default.
+8. **Quotas.** Define logical per-namespace usage separately from physical deduplication.
+   Reserve before accepting bytes, reconcile on completion and expiry, and test concurrent
+   uploads, failed jobs and mirrors. Use a common accounting contract across backends.
+9. **MCP.** Start with opt-in scoped search, inspection and mirror status. Reuse existing
+   authorization, redact secrets and audit requests. Test denied access and revoked tokens.
+
+At each wave boundary run the integrated Rust tests, strict clippy, formatting and client
+matrix. Validate the final Nix package with isolated fixture data before deployment.
