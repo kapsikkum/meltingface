@@ -13,6 +13,7 @@ mod import;
 pub mod jobs;
 pub mod mirror;
 mod push;
+pub mod push_check;
 pub mod repo_admin;
 pub mod secret;
 pub mod users;

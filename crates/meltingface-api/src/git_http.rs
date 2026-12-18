@@ -129,12 +129,18 @@ pub async fn rpc(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
 
+    // Every receive-pack runs behind the server-owned pre-receive hook: a push
+    // whose history needs LFS objects this repository cannot serve is refused
+    // while the objects are still in quarantine, so no reference moves.
+    let guard = push.then(|| meltingface_service::push_check::guard_spec(&state.hub, &repo, &git));
+
     let process = match smart_http::service_rpc(
         git.path(),
         service,
         BodyReader::new(body),
         gzip,
         git_protocol,
+        guard.as_ref(),
     )
     .await
     {

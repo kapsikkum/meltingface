@@ -4,7 +4,7 @@
 //! arguments, streaming the request body into the child and the child's stdout
 //! back to the HTTP layer.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use meltingface_core::HfError;
@@ -13,6 +13,59 @@ use tokio::process::{Child, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
 use crate::error::internal;
+
+/// File name of the server-owned push guard inside [`PushGuardSpec::hooks_path`].
+pub const PRE_RECEIVE_HOOK: &str = "pre-receive";
+
+/// Server-side push validation wiring for `git receive-pack`.
+///
+/// The guard is a `pre-receive` hook from a directory the server owns, mounted
+/// with `-c core.hooksPath=<hooks_path>`. That command-line setting wins over
+/// any repository configuration, so a repository can never supply (or suppress)
+/// the hook that decides whether its own refs move.
+///
+/// `env` is handed to the receive-pack process (and therefore to the hook and
+/// everything the hook runs). It is never inherited from the parent process.
+#[derive(Clone, Debug)]
+pub struct PushGuardSpec {
+    /// Directory holding the server's `pre-receive` executable.
+    pub hooks_path: PathBuf,
+    /// Extra environment: where the hook finds its data directory and database.
+    pub env: Vec<(String, String)>,
+}
+
+impl PushGuardSpec {
+    /// Check that the guarded hook is installed and executable.
+    ///
+    /// `git` happily proceeds when a configured hook file is missing, so a
+    /// missing guard would silently skip validation. Fail closed instead.
+    pub fn verify(&self) -> Result<(), HfError> {
+        let hook = self.hooks_path.join(PRE_RECEIVE_HOOK);
+        let metadata = std::fs::metadata(&hook).map_err(|err| {
+            internal(
+                "push guard is not installed",
+                format!("{}: {err}", hook.display()),
+            )
+        })?;
+        if !metadata.is_file() {
+            return Err(internal(
+                "push guard is not installed",
+                format!("{}: not a regular file", hook.display()),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return Err(internal(
+                    "push guard is not executable",
+                    hook.display().to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// The two smart-HTTP services.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +129,7 @@ pub async fn advertise_refs_with(
     git_protocol: Option<&str>,
 ) -> Result<Vec<u8>, HfError> {
     let mut cmd = Command::new("git");
-    apply_server_config(&mut cmd);
+    apply_server_config(&mut cmd, None);
     cmd.arg(service.cli_name())
         .arg("--stateless-rpc")
         .arg("--advertise-refs")
@@ -86,7 +139,7 @@ pub async fn advertise_refs_with(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    apply_env(&mut cmd, git_protocol)?;
+    apply_env(&mut cmd, git_protocol, None)?;
 
     let output = cmd
         .output()
@@ -164,6 +217,10 @@ impl RpcExit {
 /// forwarded as `GIT_PROTOCOL` after validation (only `version=<digit>` is
 /// accepted).
 ///
+/// `guard` is required for `receive-pack` callers that accept user pushes: it
+/// installs the server-owned `pre-receive` hook (`core.hooksPath`) and hands the
+/// hook its environment. Upload-pack never receives a guard.
+///
 /// The caller must read [`RpcProcess::stdout`] to the end (or drop it) and
 /// await [`RpcExit::wait`].
 pub async fn service_rpc<R>(
@@ -172,12 +229,23 @@ pub async fn service_rpc<R>(
     body: R,
     gzip: bool,
     git_protocol: Option<String>,
+    guard: Option<&PushGuardSpec>,
 ) -> Result<RpcProcess, HfError>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
+    if let Some(guard) = guard {
+        guard.verify()?;
+        if service != Service::ReceivePack {
+            return Err(internal(
+                "push guard",
+                "a push guard may only be attached to receive-pack",
+            ));
+        }
+    }
+
     let mut cmd = Command::new("git");
-    apply_server_config(&mut cmd);
+    apply_server_config(&mut cmd, guard);
     cmd.arg(service.cli_name())
         .arg("--stateless-rpc")
         .arg("--")
@@ -186,7 +254,7 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    apply_env(&mut cmd, git_protocol.as_deref())?;
+    apply_env(&mut cmd, git_protocol.as_deref(), guard)?;
 
     let mut child = cmd
         .spawn()
@@ -259,7 +327,10 @@ pub const STDERR_LIMIT: usize = 16 * 1024;
 /// fetch served by this process can never read or write credentials in a global
 /// store. Together with the cleared environment and the nulled global/system
 /// config in [`apply_env`], no user credential is ever consulted.
-fn apply_server_config(cmd: &mut Command) {
+///
+/// A push guard adds `core.hooksPath` as a command-line setting: it beats the
+/// repository's own config, so only the server's hook directory is consulted.
+fn apply_server_config(cmd: &mut Command, guard: Option<&PushGuardSpec>) {
     cmd.arg("-c")
         .arg("uploadpack.allowFilter=true")
         .arg("-c")
@@ -273,14 +344,26 @@ fn apply_server_config(cmd: &mut Command) {
         .arg("transfer.hideRefs=refs/mirror-import")
         .arg("-c")
         .arg("credential.helper=");
+    if let Some(guard) = guard {
+        cmd.arg("-c").arg(format!(
+            "core.hooksPath={}",
+            guard.hooks_path.to_string_lossy()
+        ));
+    }
 }
 
 /// Clear the environment except what `git` needs to run, and validate the
 /// forwarded protocol version.
 ///
 /// No user or system configuration is read: a shared, predictable `HOME` would
-/// let another local user plant a config that runs commands.
-fn apply_env(cmd: &mut Command, git_protocol: Option<&str>) -> Result<(), HfError> {
+/// let another local user plant a config that runs commands. A push guard's
+/// variables are added after the clear, so the spawned `receive-pack` (and the
+/// hook it runs) sees exactly those and nothing else.
+fn apply_env(
+    cmd: &mut Command,
+    git_protocol: Option<&str>,
+    guard: Option<&PushGuardSpec>,
+) -> Result<(), HfError> {
     cmd.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("PATH", path);
@@ -290,6 +373,11 @@ fn apply_env(cmd: &mut Command, git_protocol: Option<&str>) -> Result<(), HfErro
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(guard) = guard {
+        for (name, value) in &guard.env {
+            cmd.env(name, value);
+        }
+    }
 
     if let Some(protocol) = git_protocol {
         if !valid_git_protocol(protocol) {
@@ -314,7 +402,7 @@ mod tests {
     #[test]
     fn server_policy_never_reads_stored_credentials() {
         let mut command = Command::new("git");
-        apply_server_config(&mut command);
+        apply_server_config(&mut command, None);
         let rendered = format!("{command:?}");
         assert!(
             rendered.contains("credential.helper="),
@@ -324,6 +412,52 @@ mod tests {
         assert!(
             rendered.contains("uploadpack.allowFilter=true"),
             "{rendered}"
+        );
+        assert!(
+            !rendered.contains("hooksPath"),
+            "read services must not mount the push guard: {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_missing_or_unexecutable_push_guard_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = PushGuardSpec {
+            hooks_path: dir.path().to_path_buf(),
+            env: Vec::new(),
+        };
+        assert!(spec.verify().is_err(), "missing hook must not pass");
+
+        let hook = dir.path().join(PRE_RECEIVE_HOOK);
+        std::fs::write(&hook, b"#!/bin/sh\nexit 0\n").expect("write hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+            assert!(
+                spec.verify().is_err(),
+                "a non-executable hook must not pass"
+            );
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        spec.verify().expect("an installed hook passes");
+    }
+
+    #[test]
+    fn a_push_guard_mounts_its_own_hook_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut command = Command::new("git");
+        apply_server_config(
+            &mut command,
+            Some(&PushGuardSpec {
+                hooks_path: dir.path().to_path_buf(),
+                env: Vec::new(),
+            }),
+        );
+        let rendered = format!("{command:?}");
+        assert!(
+            rendered.contains(&format!("core.hooksPath={}", dir.path().display())),
+            "the guard hook directory must win over repository config: {rendered}"
         );
     }
 }

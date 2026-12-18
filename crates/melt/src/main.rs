@@ -20,6 +20,7 @@ use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 mod admin;
+mod hook;
 
 /// Exit code used by subcommands that are not implemented yet.
 const NOT_IMPLEMENTED: u8 = 2;
@@ -45,10 +46,25 @@ enum Command {
     Admin(admin::AdminArgs),
     /// Manage upstream mirrors.
     Mirror(mirror_cmd::MirrorArgs),
+    /// Git hook entry points invoked by `git receive-pack` (not for operators).
+    #[command(hide = true)]
+    Hook(HookArgs),
     /// Sweep unreferenced blobs.
     Gc,
     /// Verify blob hashes and pointers.
     Fsck,
+}
+
+#[derive(Debug, Args)]
+struct HookArgs {
+    #[command(subcommand)]
+    command: HookCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum HookCommand {
+    /// Validate a push before `receive-pack` updates any reference.
+    PreReceive,
 }
 
 #[derive(Debug, Args)]
@@ -104,6 +120,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Import(args) => import(args).await,
         Command::Admin(args) => admin::run(args).await,
         Command::Mirror(args) => mirror_cmd::run(args).await,
+        Command::Hook(args) => match args.command {
+            HookCommand::PreReceive => hook::pre_receive().await,
+        },
         Command::Gc => not_implemented("gc"),
         Command::Fsck => not_implemented("fsck"),
     }

@@ -2,11 +2,12 @@
 //!
 //! A `post-receive` hook would be a second process without database access, so
 //! the API snapshots the refs *before* `receive-pack` runs and this module diffs
-//! them afterwards. For every updated tip it records the LFS pointers the push
-//! added (missing blobs are logged, not rejected: `git lfs push` uploads before
-//! the git push, and plan §4.4 mirrors Gitea's accept-and-flag behaviour), then
-//! re-indexes the model card when the default branch's `README.md` changed and
-//! bumps `updated_at`.
+//! them afterwards. Pushes never reach this point unless the pre-receive guard in
+//! [`crate::push_check`] accepted every LFS pointer they introduce, so missing
+//! or foreign LFS objects are rejected by git before any reference moves. Here
+//! the guard's accepted pointers are recorded in `repo_lfs_refs`, the model card
+//! is re-indexed when the default branch's `README.md` changed, and `updated_at`
+//! is bumped.
 //!
 //! Pushes to one repository are serialized by [`Hub::lock_push`]; the API holds
 //! the guard until `receive-pack` exits so two concurrent pushes cannot

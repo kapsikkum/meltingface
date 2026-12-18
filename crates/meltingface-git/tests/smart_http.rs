@@ -61,7 +61,7 @@ async fn serve_one(stream: TcpStream, repo: PathBuf) {
     }
     let name = target.rsplit('/').next().expect("service path").to_owned();
     let body = reader.take(length.expect("content-length"));
-    let process = service_rpc(&repo, service(&name), body, gzip, protocol)
+    let process = service_rpc(&repo, service(&name), body, gzip, protocol, None)
         .await
         .expect("spawn");
     let meltingface_git::RpcProcess { mut stdout, exit } = process;
@@ -244,6 +244,7 @@ async fn rpc_error_paths_do_not_hang() {
             &b""[..],
             false,
             Some(bad.to_owned()),
+            None,
         )
         .await;
         assert!(matches!(result, Err(HfError::BadRequest(_))), "{bad}");
@@ -252,7 +253,7 @@ async fn rpc_error_paths_do_not_hang() {
     // Garbage that git rejects immediately, with far more data than a pipe
     // holds: must finish, with git's complaint in the error.
     let garbage = tokio::io::repeat(b'z').take(64 << 20);
-    let process = service_rpc(&path, Service::UploadPack, garbage, false, None)
+    let process = service_rpc(&path, Service::UploadPack, garbage, false, None, None)
         .await
         .expect("spawn");
     let meltingface_git::RpcProcess { mut stdout, exit } = process;
@@ -272,6 +273,7 @@ async fn rpc_error_paths_do_not_hang() {
         Service::UploadPack,
         &b"this is not gzip at all"[..],
         true,
+        None,
         None,
     )
     .await
@@ -298,6 +300,7 @@ async fn rpc_error_paths_do_not_hang() {
         std::io::Cursor::new(compressed),
         true,
         Some("version=2".to_owned()),
+        None,
     )
     .await
     .expect("spawn");

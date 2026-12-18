@@ -92,6 +92,33 @@ impl Db {
         Ok(Self { write, read })
     }
 
+    /// Open an **existing** database read-only, without creating it or running
+    /// migrations.
+    ///
+    /// This is what the server-side push guard uses: it runs while
+    /// `git receive-pack` waits for the pre-receive hook, so it must never take
+    /// the migration lock, create a file, or write anything. The connection is
+    /// opened with SQLite's read-only flag, so a bug in the caller cannot turn a
+    /// push check into a mutation.
+    pub async fn connect_read_only(url: &str) -> Result<Self> {
+        let options = SqliteConnectOptions::from_str(url)?
+            .create_if_missing(false)
+            .read_only(true)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+
+        let read = SqlitePoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_with(options.clone())
+            .await?;
+        // Both halves share the same read-only pool: no write is ever attempted.
+        Ok(Self {
+            write: read.clone(),
+            read,
+        })
+    }
+
     /// The single-connection write pool.
     pub fn write_pool(&self) -> &SqlitePool {
         &self.write
