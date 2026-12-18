@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::http::{header, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -174,6 +174,7 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/mock+hub", listener.local_addr().unwrap());
     let visibility = Arc::new(AtomicU8::new(0));
+    let published_repo = Arc::new(OnceLock::<(Arc<Hub>, String)>::new());
     let mock = meltingface_api::router(Arc::new(AppState::new(
         upstream,
         &endpoint,
@@ -184,9 +185,11 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
         // without changing the environment of a multithreaded test process.
         let expected_auth = format!("Bearer {}", std::env::var("HOME").unwrap().trim());
         let visibility = Arc::clone(&visibility);
+        let published_repo = Arc::clone(&published_repo);
         move |mut req: axum::extract::Request, next: Next| {
             let expected_auth = expected_auth.clone();
             let visibility = Arc::clone(&visibility);
+            let published_repo = Arc::clone(&published_repo);
             async move {
                 let path = req.uri().path();
                 if path == "/api/datasets" {
@@ -205,11 +208,18 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
                             // Simulate gating enabled after the worker's first
                             // visibility read, but before it publishes.
                             3 => visibility.store(4, Ordering::Relaxed),
-                            4 => return axum::Json(serde_json::json!({
-                                "sha": path.rsplit('/').next().unwrap(),
-                                "private": false,
-                                "gated": "manual",
-                            })).into_response(),
+                            4 => {
+                                let sha = path.rsplit('/').next().unwrap();
+                                let (hub, id) = published_repo.get().expect("live mirror fixture");
+                                let repo = hub.db.repo_by_id(id).await.unwrap().unwrap();
+                                let git = hub.open_git(&repo).unwrap();
+                                assert!(matches!(git.resolve_rev(sha).await, Err(meltingface_core::HfError::RevisionNotFound)));
+                                return axum::Json(serde_json::json!({
+                                    "sha": sha,
+                                    "private": false,
+                                    "gated": "manual",
+                                })).into_response();
+                            }
                             _ => {}
                         }
                     }
@@ -645,6 +655,9 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
         .unwrap()
         .unwrap();
     assert!(!scheduled.payload.contains("approved"));
+    assert!(published_repo
+        .set((Arc::clone(&hub), repo.id.clone()))
+        .is_ok());
     visibility.store(3, Ordering::Relaxed);
     let scheduled = jobs::run_claimed_job(&hub, &scheduled, &options, &scheduled_owner)
         .await

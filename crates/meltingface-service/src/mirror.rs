@@ -766,12 +766,6 @@ async fn sync_mirror(
         ));
     }
 
-    // Objects already in the store still belong to this repo.
-    for oid in &plan.already_have {
-        let size = hub.blob_size(oid).await?;
-        record_object(hub, &repo.id, oid, size).await?;
-    }
-
     let mut objects_downloaded = 0usize;
     let mut bytes_downloaded = 0u64;
 
@@ -856,7 +850,6 @@ async fn sync_mirror(
                 Ok(()) => {
                     objects_downloaded += 1;
                     bytes_downloaded = bytes_downloaded.saturating_add(size);
-                    record_object(hub, &repo.id, &oid, size).await?;
                     if let Some(progress) = progress {
                         progress.file_done(oid.as_str(), size);
                     }
@@ -865,8 +858,8 @@ async fn sync_mirror(
             }
         }
         if !failures.is_empty() {
-            // Partial progress stays: every completed blob is already indexed
-            // and the job retry resumes from the blob store. No ref changed.
+            // Verified blobs stay in the store for retries. No repository LFS
+            // grants or refs have been published for this attempt yet.
             failures.sort();
             return Err(HfError::Internal(anyhow::anyhow!(
                 "{} LFS object(s) could not be downloaded: {}",
@@ -894,10 +887,25 @@ async fn sync_mirror(
         )));
     }
 
+    if configured {
+        // Downloads may take hours. Recheck before granting access to objects
+        // or importing Git commits (which the API can address by SHA).
+        let sha = upstream_head_sha.as_deref().ok_or_else(planner::drift)?;
+        let info = planner::pinned_repo_info(&client, kind, &upstream_id, sha).await?;
+        repo = protect_visibility(hub, repo, &info, approved).await?;
+    }
+
     // (h) Import the selected histories into the served repo without writing
     // any public ref, then publish in one transaction.
     if let Some(progress) = progress {
         progress.check_lease(hub).await?;
+    }
+    for oid in &plan.already_have {
+        let size = hub.blob_size(oid).await?;
+        record_object(hub, &repo.id, oid, size).await?;
+    }
+    for object in &plan.wanted {
+        record_object(hub, &repo.id, &object.oid, object.size).await?;
     }
     let imports: Vec<(String, String)> = selected
         .iter()
@@ -926,12 +934,6 @@ async fn sync_mirror(
             mirror.id
         ))
     })?;
-    if configured {
-        // Downloads may take hours. Recheck publication visibility at the same
-        // commit rather than trusting the flags read before transfer.
-        let info = planner::pinned_repo_info(&client, kind, &upstream_id, &default_commit).await?;
-        repo = protect_visibility(hub, repo, &info, approved).await?;
-    }
     if let Some(progress) = progress {
         progress.check_lease(hub).await?;
     }
