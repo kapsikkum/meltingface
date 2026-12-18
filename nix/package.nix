@@ -38,10 +38,9 @@ rustPlatform.buildRustPackage {
     makeWrapper
   ];
 
-  # sqlx' `sqlite` feature enables libsqlite3-sys/bundled, so the server binary
-  # compiles SQLite in. The `sqlx-macros` proc-macro still asks the linker for
-  # `-lsqlite3` without the bundled search path, so the system library must be
-  # visible at build time (otherwise: "cannot find -lsqlite3").
+  # Keep SQLite available to the linker even though SQLx enables its bundled
+  # feature. Without this input `sqlx-macros` fails with "cannot find -lsqlite3";
+  # the packaged binary also links to this library.
   buildInputs = [ sqlite ];
 
   # The unit and integration tests want git, network, and a writable TMPDIR;

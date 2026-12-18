@@ -43,6 +43,7 @@
               self.nixosModules.default
               {
                 system.stateVersion = "25.11";
+                services.nginx.recommendedProxySettings = true;
                 services.meltingface = {
                   enable = true;
                   publicUrl = "https://hf.example.com";
@@ -56,25 +57,30 @@
               }
             ];
           };
-          sys = evaluated.config.systemd.services.meltingface;
-          vhost = evaluated.config.services.nginx.virtualHosts."hf.example.com";
+          cfg = evaluated.config;
+          sys = cfg.systemd.services.meltingface;
+          unit = cfg.systemd.units."meltingface.service";
+          configToml = cfg.environment.etc."meltingface/config.toml".source;
+          vhost = cfg.services.nginx.virtualHosts."hf.example.com";
+          xet = vhost.locations."/xet/";
         in
         {
-          module-eval = pkgs.writeText "meltingface-module-eval.json" (lib.generators.toJSON { } {
+          module-eval =
+            assert cfg.services.meltingface.package.outPath == self.packages.${system}.melt.outPath;
+            assert lib.hasInfix "/etc/meltingface/config.toml" sys.serviceConfig.ExecStart;
+            assert builtins.elem configToml sys.restartTriggers;
+            assert sys.serviceConfig.KillSignal == "SIGINT";
+            assert !xet.recommendedProxySettings;
+            assert lib.hasInfix "proxy_read_timeout 3600s;" xet.extraConfig;
             # Drop the store context: the check is evaluation-only, and keeping
             # it would make `nix flake check` build (and compile) the package.
-            execStart = builtins.unsafeDiscardStringContext sys.serviceConfig.ExecStart;
-            user = sys.serviceConfig.User;
-            stateDirectory = sys.serviceConfig.StateDirectory;
-            hardening = lib.filterAttrs (_: v: v == true) sys.serviceConfig;
-            nginx = {
-              serverName = "hf.example.com";
-              locations = builtins.attrNames vhost.locations;
-              bodySize = vhost.locations."/".extraConfig;
-            };
-            configToml = toString
-              evaluated.config.environment.etc."meltingface/config.toml".source;
-          });
+            pkgs.writeText "meltingface-module-eval.json" (builtins.unsafeDiscardStringContext (
+              builtins.toJSON {
+                unit = unit.text;
+                nginx = lib.mapAttrs (_: location: location.extraConfig) vhost.locations;
+                configToml = toString configToml;
+              }
+            ));
         });
 
       devShells = forAllPkgs (pkgs: {

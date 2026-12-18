@@ -4,7 +4,7 @@
 # Defaults follow docs/deploy.md: a dedicated (non-DynamicUser) account because
 # the data directory is large and must survive the service, all state under
 # /var/lib/meltingface, and the HTTP listener bound to localhost behind nginx.
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, utils, ... }:
 let
   inherit (lib) mkEnableOption mkOption mkIf mkDefault optional optionalAttrs types;
   cfg = config.services.meltingface;
@@ -34,22 +34,24 @@ let
 
   # Hugging Face clients stream multi-gigabyte uploads and downloads; anything
   # that buffers or times out early breaks them (docs/deploy.md, plan §8).
-  proxyLocation = ''
-    client_max_body_size 0;
-    proxy_request_buffering off;
-    proxy_buffering off;
-    proxy_http_version 1.1;
-    proxy_read_timeout 3600s;
-    proxy_send_timeout 3600s;
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-  '';
+  proxyLocation = {
+    proxyPass = "http://${cfg.listen}";
+    # Supply these headers only once, even if recommended settings are on globally.
+    recommendedProxySettings = false;
+    extraConfig = ''
+      client_max_body_size 0;
+      proxy_request_buffering off;
+      proxy_buffering off;
+      proxy_http_version 1.1;
+      proxy_read_timeout 3600s;
+      proxy_send_timeout 3600s;
+      proxy_set_header Host $host;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    '';
+  };
 
   listenPort = lib.toInt (lib.last (lib.splitString ":" cfg.listen));
-
-  # systemd accepts double quotes around arguments, so paths with spaces survive.
-  quoted = value: "\"" + toString value + "\"";
 in
 {
   options.services.meltingface = {
@@ -237,12 +239,24 @@ in
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
+      restartTriggers = [ configFile ];
 
       serviceConfig = {
         Type = "simple";
         User = cfg.user;
         Group = cfg.group;
-        ExecStart = "${lib.getExe cfg.package} serve --config /etc/meltingface/config.toml --data-dir ${quoted cfg.dataDir} --listen ${cfg.listen} --public-url ${quoted cfg.publicUrl}";
+        ExecStart = utils.escapeSystemdExecArgs [
+          (lib.getExe cfg.package)
+          "serve"
+          "--config"
+          "/etc/meltingface/config.toml"
+          "--data-dir"
+          (toString cfg.dataDir)
+          "--listen"
+          cfg.listen
+          "--public-url"
+          cfg.publicUrl
+        ];
         EnvironmentFile = mkIf (cfg.environmentFile != null) (toString cfg.environmentFile);
 
         StateDirectory = mkIf underVarLib stateDirName;
@@ -251,6 +265,8 @@ in
 
         Restart = "on-failure";
         RestartSec = 5;
+        # `melt serve` listens for SIGINT to drain in-flight requests.
+        KillSignal = "SIGINT";
         TimeoutStopSec = 90;
         LimitNOFILE = 65536;
 
@@ -293,14 +309,10 @@ in
     services.nginx.virtualHosts = mkIf cfg.nginx.enable {
       "${toString vhostName}" = {
         inherit (cfg.nginx) enableACME forceSSL;
-        locations."/" = {
-          proxyPass = "http://${cfg.listen}";
-          extraConfig = proxyLocation;
-        };
-        # Xet transfers are long-lived; give them at least 600s (same as /).
-        locations."/xet/" = {
-          proxyPass = "http://${cfg.listen}";
-          extraConfig = proxyLocation;
+        locations = {
+          "/" = proxyLocation;
+          # Xet transfers are long-lived; give them at least 600s (same as /).
+          "/xet/" = proxyLocation;
         };
       };
     };
