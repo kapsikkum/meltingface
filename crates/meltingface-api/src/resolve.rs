@@ -312,24 +312,23 @@ async fn resolve(
             linked: Some((oid.as_str().to_owned(), size)),
         };
         let mut response_headers = resolve_headers(&meta, &plan, &commit, path);
+        crate::xet_read::advertise(
+            state,
+            &repo,
+            actor,
+            method,
+            headers,
+            crate::xet_read::ResolvedFile {
+                commit: &commit,
+                path,
+                oid,
+                size,
+            },
+            &mut response_headers,
+        )
+        .await;
 
         let body = if method == Method::HEAD {
-            if range.is_none() {
-                crate::xet_read::advertise(
-                    state,
-                    &repo,
-                    actor,
-                    headers,
-                    crate::xet_read::ResolvedFile {
-                        commit: &commit,
-                        path,
-                        oid,
-                        size,
-                    },
-                    &mut response_headers,
-                )
-                .await;
-            }
             Body::empty()
         } else {
             let reader = state

@@ -102,13 +102,20 @@ def test_verified_reads(start, tmp_path, monkeypatch):
     assert len(file_hash) == 64 and file_hash != hashlib.sha256(data).hexdigest()
     other_hash = head(hf_hub_url(repo, other_path, endpoint=env.endpoint), reader).headers["X-Xet-Hash"]
     assert other_hash != file_hash
-    assert "X-Xet-Hash" not in requests.head(url, headers=bearer(reader), timeout=10).headers
+    ordinary = requests.head(url, headers=bearer(reader), timeout=10)
+    assert "X-Xet-Hash" not in ordinary.headers
+    assert ordinary.headers["Vary"] == metadata.headers["Vary"] == "Accept, Authorization"
+    assert metadata.headers["Cache-Control"] == "private, no-store"
+    for range_ in ("bytes=0-19", "\xff"):
+        ranged = requests.head(url, headers={**NOTE, **bearer(reader), "Range": range_}, timeout=10)
+        assert "X-Xet-Hash" not in ranged.headers
     for rejected, status in ((None, 401), (stranger, 404)):
         denied = head(url, rejected)
         assert denied.status_code == status and "X-Xet-Hash" not in denied.headers
         resp = requests.get(metadata.headers["X-Xet-Refresh-Route"],
                             headers=bearer(rejected) if rejected else {}, timeout=10)
         assert resp.status_code == status and "X-Xet-Access-Token" not in resp.headers
+        assert resp.headers["Cache-Control"] == "private, no-store"
 
     assert download_native(env, repo, path, reader, tmp_path / "native", monkeypatch).read_bytes() == data
     info = info_for(metadata, reader)
@@ -128,8 +135,13 @@ def test_verified_reads(start, tmp_path, monkeypatch):
     assert len(result.content) == int(result.headers["Content-Length"])
     assert get_range(fetch, "bytes=0-").status_code == 416
     assert get_range(fetch.split("?", 1)[0], exact).status_code == 401
-    assert get_range(fetch.replace(info["casUrl"], f"{env.endpoint}/xet/not-this-repo"), exact).status_code == 401
-    assert layout({**info, "casUrl": f"{env.endpoint}/xet/not-this-repo"}, file_hash).status_code == 401
+    foreign = requests.get(f"{env.endpoint}/api/models/{legacy_repo}/xet-write-token/main",
+                           headers=bearer(owner), timeout=10)
+    foreign.raise_for_status()
+    foreign_cas = foreign.json()["casUrl"]
+    assert foreign_cas != info["casUrl"]
+    assert get_range(fetch.replace(info["casUrl"], foreign_cas), exact).status_code == 401
+    assert layout({**info, "casUrl": foreign_cas}, file_hash).status_code == 401
 
     # Resume actual hf_xet streams by reopening from the persisted offset. The
     # pinned 1.8.2 wheel doesn't expose automatic on-disk resume in its Python API.
@@ -182,8 +194,25 @@ def test_verified_reads(start, tmp_path, monkeypatch):
         patch.setattr(constants, "HF_HUB_DISABLE_XET", True)
         assert Path(harness.download(env, repo, path, token=owner,
                                      cache_dir=tmp_path / "disabled")).read_bytes() == data
-    response = requests.get(url, headers={**bearer(owner), "Range": f"bytes={cut}-"}, timeout=10)
+    response = requests.get(url, headers={**NOTE, **bearer(owner), "Range": f"bytes={cut}-"}, timeout=10)
     assert response.status_code == 206 and response.content == data[cut:]
+    assert "X-Xet-Hash" not in response.headers
+    assert response.headers["Vary"] == metadata.headers["Vary"]
+    assert response.headers["Cache-Control"] == "private, no-store"
+
+    # Resolve metadata pins the original commit, not whatever HEAD points to
+    # when a client next refreshes a grant. Already-signed grants survive restart.
+    pinned = head(url, owner)
+    pinned_info = info_for(pinned, owner)
+    pinned_fetch, pinned_range = get_grant(layout(pinned_info, file_hash, "bytes=0-19").json())
+    api.upload_file(repo_id=repo, path_in_repo=path, path_or_fileobj=data[::-1])
+    assert head(url, owner).headers["X-Xet-Hash"] == other_hash
+    harness.stop_env(env)
+    env = start()
+    assert layout(pinned_info, file_hash, "bytes=0-19").status_code == 200
+    assert get_range(pinned_fetch, pinned_range).status_code == 206
+    assert layout(info_for(pinned, owner), file_hash, "bytes=0-19").status_code == 200
+    url = hf_hub_url(repo, path, revision=pinned.headers["X-Repo-Commit"], endpoint=env.endpoint)
 
     repo_store = env.data_dir / "xet" / "repos" / info["casUrl"].rsplit("/", 1)[1]
     xorb_hash = next(iter(reconstruction["fetch_info"]))
@@ -191,13 +220,14 @@ def test_verified_reads(start, tmp_path, monkeypatch):
     missing = xorb.rename(xorb.with_suffix(".missing"))
     try:
         assert "X-Xet-Hash" not in head(url, owner).headers
+        assert requests.get(url, headers=bearer(owner), timeout=10).content == data
     finally:
         missing.rename(xorb)
     assert head(url, owner).headers["X-Xet-Hash"] == file_hash
     manifest, = repo_store.glob(f"read-v1/*/*/{hashlib.sha256(data).hexdigest()}")
     manifest.unlink()  # emulate a pre-P1 native ingest: xorbs + shard, no receipt
     assert "X-Xet-Hash" not in head(url, owner).headers
-    assert Path(harness.download(env, repo, path, token=owner,
+    assert Path(harness.download(env, repo, path, token=owner, revision=pinned.headers["X-Repo-Commit"],
                                  cache_dir=tmp_path / "old")).read_bytes() == data
 
     git_path = "model.safetensors"

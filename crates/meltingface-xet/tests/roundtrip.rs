@@ -277,6 +277,73 @@ async fn verified_manifest_projects_ranges_without_exposing_other_chunks() {
 }
 
 #[tokio::test]
+async fn reconstruction_keeps_file_order_but_does_not_join_across_chunk_gaps() {
+    let fixture = fixture().await;
+    let chunks = make_chunks(&[100, 113, 200, 80]);
+    let (xorb, body) = footerless_xorb(&chunks);
+    fixture.xorbs.put_footerless(&xorb, &body).await.unwrap();
+
+    // Three segments from the same xorb, in file order rather than xorb order.
+    let order = [2, 0, 3];
+    let selected = order.map(|index| chunks[index].clone());
+    let bytes = file_bytes(&selected);
+    let mut shard = MDBInMemoryShard::default();
+    shard
+        .add_file_reconstruction_info(MDBFileInfo {
+            metadata: FileDataSequenceHeader::new(
+                compute_file_hash(&chunk_hash_sizes(&selected)),
+                3u32,
+                false,
+                true,
+            ),
+            segments: order
+                .map(|index| FileDataSequenceEntry {
+                    xorb_hash: xorb,
+                    xorb_flags: 0,
+                    unpacked_segment_bytes: chunks[index].data.len() as u32,
+                    chunk_index_start: index as u32,
+                    chunk_index_end: index as u32 + 1,
+                })
+                .into(),
+            verification: Vec::new(),
+            metadata_ext: Some(FileMetadataExt::new(MerkleHash::from_be_bytes(sha256(
+                &bytes,
+            )))),
+        })
+        .unwrap();
+    let files = ingest_shard(
+        &shard.to_bytes().unwrap(),
+        &fixture.xorbs,
+        &fixture.blobs,
+        &fixture.tmp,
+    )
+    .await
+    .unwrap();
+    let layout = files[0]
+        .read_manifest
+        .as_ref()
+        .unwrap()
+        .reconstruct(&fixture.xorbs, 199..301)
+        .await
+        .unwrap();
+    assert_eq!(layout.offset_into_first_range, 199);
+    assert_eq!(
+        layout
+            .terms
+            .iter()
+            .map(|term| term.chunks.clone())
+            .collect::<Vec<_>>(),
+        [2..3, 0..1, 3..4],
+    );
+    let ranges = &layout.fetch[&xorb];
+    assert_eq!(ranges.len(), 2);
+    assert_eq!(ranges[0].chunks, 0..1);
+    assert_eq!(ranges[0].bytes, 0..108);
+    assert_eq!(ranges[1].chunks, 2..4);
+    assert_eq!(ranges[1].bytes, 229..525);
+}
+
+#[tokio::test]
 async fn tampered_xorb_hash_is_rejected() {
     let fixture = fixture().await;
     let chunks = make_chunks(&[256, 512]);

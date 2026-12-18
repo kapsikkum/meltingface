@@ -33,7 +33,7 @@ def start(tmp_path, monkeypatch):
     }.items():
         monkeypatch.setenv(name, value)
 
-    from huggingface_hub.utils import is_xet_available
+    from huggingface_hub.utils._runtime import is_xet_available
 
     assert harness.hub_major() == 2 and is_xet_available(), "need native huggingface_hub 2.x + hf_xet"
     assert harness.binary_available(), harness.missing_binary_reason()

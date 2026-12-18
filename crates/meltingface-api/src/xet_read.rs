@@ -8,7 +8,7 @@ use axum::Json;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use http::header::{self, HeaderValue};
-use http::{HeaderMap, StatusCode};
+use http::{HeaderMap, Method, StatusCode};
 use meltingface_auth::{hash_token, Action, Actor, Scope};
 use meltingface_core::{HfError, RepoId, RepoType, Revision};
 use meltingface_db::{now, Repo};
@@ -46,6 +46,7 @@ pub(crate) async fn advertise(
     state: &AppState,
     repo: &Repo,
     actor: &Actor,
+    method: &Method,
     request: &HeaderMap,
     file: ResolvedFile<'_>,
     headers: &mut HeaderMap,
@@ -56,9 +57,12 @@ pub(crate) async fn advertise(
         .as_ref()
         .and_then(XetService::read_tokens)
         .is_none()
+        || repo.mirror_id.is_some()
     {
         return;
     }
+    // A cache can answer a HEAD from a stored GET. Both responses must vary
+    // consistently, including when this request cannot advertise Xet.
     headers.append(
         header::VARY,
         HeaderValue::from_static("Accept, Authorization"),
@@ -70,9 +74,18 @@ pub(crate) async fn advertise(
                 .any(|mime| mime.trim().eq_ignore_ascii_case(FILEINFO))
         })
     });
+    if !wants_xet {
+        return;
+    }
+    // A cached negotiated GET (or a HEAD made with a browser session) must
+    // not suppress the Xet headers on a later negotiated HEAD.
+    no_store(headers);
     // The refresh route accepts just anonymous and Hub bearer auth, not the
     // browser session (or Basic) that may have authorized the original resolve.
-    if !wants_xet || repo.mirror_id.is_some() || !usable_credential(actor, request) {
+    if *method != Method::HEAD
+        || request.contains_key(header::RANGE)
+        || !usable_credential(actor, request)
+    {
         return;
     }
     let encoded = URL_SAFE_NO_PAD.encode(file.path);
@@ -95,7 +108,6 @@ pub(crate) async fn advertise(
     ) {
         headers.insert("x-xet-hash", hash);
         headers.insert("x-xet-refresh-route", refresh);
-        no_store(headers);
     }
 }
 
@@ -116,14 +128,13 @@ pub(crate) async fn read_token(
     revision: &Revision,
     query: Option<&str>,
 ) -> Response {
-    match issue_read_token(state, actor, headers, repo_type, id, revision, query).await {
-        Ok(body) => {
-            let mut response = token_response(&body);
-            no_store(response.headers_mut());
-            response
-        }
-        Err(err) => err.into_response(),
-    }
+    let mut response =
+        match issue_read_token(state, actor, headers, repo_type, id, revision, query).await {
+            Ok(body) => token_response(&body),
+            Err(err) => err.into_response(),
+        };
+    no_store(response.headers_mut());
+    response
 }
 
 async fn issue_read_token(
