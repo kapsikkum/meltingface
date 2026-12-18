@@ -82,6 +82,59 @@ pub fn truthy(value: &str) -> bool {
     )
 }
 
+/// Decode standard or URL-safe base64, ignoring whitespace and tolerating a
+/// missing pad.
+///
+/// `huggingface_hub` sends file contents base64-encoded (`encoding: "base64"`)
+/// and preupload samples as the base64 of the first 512 bytes. `None` means the
+/// input is not valid base64; the caller turns that into a `400`.
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4 + 3);
+    let mut accumulator: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut padding = 0usize;
+    let mut data = 0usize;
+
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => {
+                padding += 1;
+                continue;
+            }
+            b' ' | b'\t' | b'\n' | b'\r' => continue,
+            _ => return None,
+        };
+        // Data after padding is malformed.
+        if padding > 0 {
+            return None;
+        }
+        data += 1;
+        accumulator = (accumulator << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((accumulator >> bits) as u8);
+            accumulator &= if bits == 0 { 0 } else { (1 << bits) - 1 };
+        }
+    }
+
+    // A padded stream is a whole number of 4-character groups; at most two
+    // padding characters are legal. A single trailing character (6 bits) cannot
+    // encode a byte, and the leftover bits of a valid stream are always zero.
+    if padding > 2 || (padding > 0 && (data + padding) % 4 != 0) {
+        return None;
+    }
+    if bits >= 6 || accumulator != 0 {
+        return None;
+    }
+    Some(out)
+}
+
 /// Format unix seconds as the `2026-01-01T00:00:00.000Z` shape HF returns.
 pub fn iso8601(seconds: i64) -> String {
     let days = seconds.div_euclid(86_400);
@@ -141,6 +194,28 @@ mod tests {
         assert!(truthy("True"));
         assert!(truthy("1"));
         assert!(!truthy("false"));
+    }
+
+    #[test]
+    fn decodes_base64() {
+        assert_eq!(base64_decode("").expect("empty"), Vec::<u8>::new());
+        assert_eq!(base64_decode("aGVsbG8=").expect("hello"), b"hello");
+        // Missing padding, as huggingface_hub sometimes emits.
+        assert_eq!(base64_decode("aGVsbG8").expect("hello"), b"hello");
+        assert_eq!(base64_decode("aGVs bG8=\n").expect("whitespace"), b"hello");
+        assert_eq!(base64_decode("AAEC").expect("binary"), vec![0, 1, 2]);
+        // URL-safe alphabet.
+        assert_eq!(
+            base64_decode("--__").expect("url safe"),
+            vec![0xfb, 0xef, 0xff]
+        );
+    }
+
+    #[test]
+    fn rejects_bad_base64() {
+        for bad in ["!", "a", "aGVsbG8==", "a=b", "aGVsbG8*"] {
+            assert!(base64_decode(bad).is_none(), "{bad:?}");
+        }
     }
 
     #[test]

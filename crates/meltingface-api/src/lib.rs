@@ -10,14 +10,18 @@
 
 pub mod app;
 pub mod auth;
+pub mod branches;
+pub mod commit;
 pub mod commits;
 pub mod error;
 pub mod git_http;
 pub mod lfs;
 pub mod list;
 pub mod paths_info;
+pub mod preupload;
 pub mod refs;
 pub mod repo_info;
+pub mod repos;
 pub mod resolve;
 pub mod route;
 pub mod state;

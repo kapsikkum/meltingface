@@ -22,7 +22,7 @@ use crate::resolve;
 use crate::route::{self, Route};
 use crate::state::AppState;
 use crate::whoami;
-use crate::{commits, git_http, lfs, paths_info, refs, tree};
+use crate::{branches, commit, commits, git_http, lfs, paths_info, preupload, refs, repos, tree};
 
 /// Build the M1 router. `state` must already have been constructed by the
 /// binary; the router itself is `Clone` and cheap.
@@ -174,6 +174,110 @@ async fn dispatch(
                 lfs::object(&state, &actor, &method, &headers, repo_type, &id, &oid).await
             }
         }
+        Route::LfsUpload { oid } => {
+            if let Some(response) = guard(&method, &PUT_ONLY) {
+                response
+            } else {
+                lfs::upload(&state, &oid, query, &headers, body).await
+            }
+        }
+        Route::LfsVerify { oid } => {
+            if let Some(response) = guard(&method, &POST_ONLY) {
+                response
+            } else {
+                lfs::verify(&state, &oid, query, body).await
+            }
+        }
+        Route::ReposCreate => {
+            if let Some(response) = guard(&method, &POST_ONLY) {
+                response
+            } else {
+                repos::create(&state, &actor, body).await
+            }
+        }
+        Route::ReposDelete => {
+            if let Some(response) = guard(&method, &DELETE_ONLY) {
+                response
+            } else {
+                repos::delete(&state, &actor, body).await
+            }
+        }
+        Route::ReposMove => {
+            if let Some(response) = guard(&method, &POST_ONLY) {
+                response
+            } else {
+                repos::move_repo(&state, &actor, body).await
+            }
+        }
+        Route::Settings { repo_type, id } => {
+            if let Some(response) = guard(&method, &PUT_ONLY) {
+                response
+            } else {
+                repos::settings(&state, &actor, repo_type, &id, body).await
+            }
+        }
+        Route::Preupload {
+            repo_type,
+            id,
+            revision,
+        } => {
+            if let Some(response) = guard(&method, &POST_ONLY) {
+                response
+            } else {
+                match to_bytes(body, MAX_JSON_BODY).await {
+                    Ok(bytes) => {
+                        preupload::handle(&state, &actor, repo_type, &id, &revision, &bytes).await
+                    }
+                    Err(_) => json_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"),
+                }
+            }
+        }
+        Route::Commit {
+            repo_type,
+            id,
+            revision,
+        } => {
+            if let Some(response) = guard(&method, &POST_ONLY) {
+                response
+            } else {
+                commit::handle(
+                    &state, &actor, &headers, repo_type, &id, &revision, query, body,
+                )
+                .await
+            }
+        }
+        Route::Branch {
+            repo_type,
+            id,
+            name,
+        } => {
+            if let Some(response) = guard(&method, &POST_OR_DELETE) {
+                response
+            } else if method == Method::POST {
+                branches::create_branch(&state, &actor, repo_type, &id, &name, body).await
+            } else {
+                branches::delete_branch(&state, &actor, repo_type, &id, &name).await
+            }
+        }
+        Route::Tag {
+            repo_type,
+            id,
+            name,
+        } => {
+            if let Some(response) = guard(&method, &POST_OR_DELETE) {
+                response
+            } else if method == Method::POST {
+                // On create the path segment is the revision to tag.
+                match meltingface_core::Revision::new(name.clone()) {
+                    Ok(revision) => {
+                        branches::create_tag(&state, &actor, repo_type, &id, &revision, body).await
+                    }
+                    Err(err) => json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+                }
+            } else {
+                branches::delete_tag(&state, &actor, repo_type, &id, &name).await
+            }
+        }
         Route::UnsupportedApi { action } => match action.as_str() {
             // `whoami-v2` is the current shape; `/api/whoami` is the legacy
             // alias and answers the same body.
@@ -199,6 +303,9 @@ static GET_OR_HEAD: [Method; 2] = [Method::GET, Method::HEAD];
 static POST_ONLY: [Method; 1] = [Method::POST];
 static GET_ONLY: [Method; 1] = [Method::GET];
 static GET_OR_POST: [Method; 2] = [Method::GET, Method::POST];
+static PUT_ONLY: [Method; 1] = [Method::PUT];
+static DELETE_ONLY: [Method; 1] = [Method::DELETE];
+static POST_OR_DELETE: [Method; 2] = [Method::POST, Method::DELETE];
 
 /// Cap for buffered JSON/form bodies. Git RPC bodies are streamed, never buffered.
 const MAX_JSON_BODY: usize = 16 * 1024 * 1024;

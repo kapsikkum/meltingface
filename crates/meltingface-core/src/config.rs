@@ -26,6 +26,9 @@ pub struct Config {
     pub public_url: Option<String>,
     /// Root data directory (blobs, repos, tmp, default database).
     pub data_dir: PathBuf,
+    /// File holding the HMAC secret for signed LFS upload URLs. Defaults to
+    /// `{data_dir}/secret.key`, created on first use with mode `0600`.
+    pub secret_key_file: Option<PathBuf>,
     /// Database URL. Defaults to a SQLite file inside `data_dir`.
     pub db_url: Option<String>,
     /// Whether self-service registration is enabled.
@@ -44,6 +47,7 @@ impl Default for Config {
             listen: DEFAULT_LISTEN,
             public_url: None,
             data_dir: PathBuf::from("./data"),
+            secret_key_file: None,
             db_url: None,
             allow_registration: false,
             upstream_allowlist: DEFAULT_UPSTREAM_ALLOWLIST

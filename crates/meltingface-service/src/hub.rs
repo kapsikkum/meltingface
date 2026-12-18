@@ -1,5 +1,6 @@
 //! The [`Hub`]: database, blob store, configuration, and bare git repos.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,6 +24,8 @@ pub struct Hub {
     pub cfg: Config,
     /// Directory holding `{repo uuid}.git` bare repositories.
     pub repos_root: PathBuf,
+    /// Secret used to sign short-lived LFS upload URLs.
+    pub secret_key: Arc<[u8; 32]>,
 }
 
 impl Hub {
@@ -47,12 +50,14 @@ impl Hub {
                 .await
                 .map_err(|err| HfError::Internal(anyhow::anyhow!("opening blob store: {err}")))?,
         );
+        let secret_key = load_secret_key(cfg).await?;
 
         Ok(Self {
             db,
             store,
             cfg: cfg.clone(),
             repos_root,
+            secret_key,
         })
     }
 
@@ -233,4 +238,135 @@ impl Hub {
     pub fn data_dir(&self) -> &Path {
         &self.cfg.data_dir
     }
+}
+
+/// Load the HMAC secret for signed LFS upload URLs, creating it on first use.
+///
+/// Path: `config.secret_key_file` (also settable as `MELT_SECRET_KEY_FILE`),
+/// defaulting to `{data_dir}/secret.key`. The
+/// generated file holds 32 raw random bytes with mode `0600`; an existing file
+/// may hold more (only the first 32 bytes are used, so an operator can drop in
+/// any hex/base64 blob of at least 32 bytes). If another process wins the create
+/// race, its key is read back rather than overwriting it.
+async fn load_secret_key(cfg: &Config) -> Result<Arc<[u8; 32]>, HfError> {
+    let path = match cfg.secret_key_file.as_ref() {
+        Some(path) if !path.as_os_str().is_empty() => path.clone(),
+        _ => cfg.data_dir.join("secret.key"),
+    };
+
+    if let Some(key) = read_secret_key(&path).await? {
+        return Ok(Arc::new(key));
+    }
+
+    let key = random_key();
+    write_secret_key(&path, &key)?;
+    match read_secret_key(&path).await? {
+        Some(key) => Ok(Arc::new(key)),
+        None => Err(HfError::Internal(anyhow::anyhow!(
+            "secret key {} vanished right after it was written",
+            path.display()
+        ))),
+    }
+}
+
+/// Read an existing secret key, `None` when the file does not exist yet.
+async fn read_secret_key(path: &Path) -> Result<Option<[u8; 32]>, HfError> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(HfError::Internal(anyhow::anyhow!(
+                "reading secret key {}: {err}",
+                path.display()
+            )))
+        }
+    };
+    if bytes.len() < 32 {
+        return Err(HfError::Internal(anyhow::anyhow!(
+            "secret key {} is {} bytes, expected at least 32",
+            path.display(),
+            bytes.len()
+        )));
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes[..32]);
+    Ok(Some(key))
+}
+
+/// Create the secret file with mode `0600`. Losing the create race is fine: the
+/// winner's key is read back by the caller.
+fn write_secret_key(path: &Path, key: &[u8; 32]) -> Result<(), HfError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            HfError::Internal(anyhow::anyhow!(
+                "creating {} for the secret key: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    #[cfg(unix)]
+    let opened = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path);
+
+    match opened {
+        Ok(mut file) => {
+            file.write_all(key).map_err(|err| {
+                HfError::Internal(anyhow::anyhow!(
+                    "writing secret key {}: {err}",
+                    path.display()
+                ))
+            })?;
+            file.sync_all().map_err(|err| {
+                HfError::Internal(anyhow::anyhow!(
+                    "flushing secret key {}: {err}",
+                    path.display()
+                ))
+            })?;
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(HfError::Internal(anyhow::anyhow!(
+            "creating secret key {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+/// 32 random bytes from the kernel, mixed with the clock as a last resort.
+fn random_key() -> [u8; 32] {
+    use std::io::Read as _;
+
+    let mut key = [0u8; 32];
+    if let Ok(mut source) = std::fs::File::open("/dev/urandom") {
+        if source.read_exact(&mut key).is_ok() {
+            return key;
+        }
+    }
+
+    // No `/dev/urandom`: derive from the clock and the pid. This is a fallback
+    // for exotic hosts only; a Linux or macOS deployment always takes the branch
+    // above.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let pid = std::process::id() as u128;
+    let mut seed = Vec::with_capacity(32);
+    seed.extend_from_slice(&nanos.to_le_bytes());
+    seed.extend_from_slice(&pid.to_le_bytes());
+    seed.extend_from_slice(&nanos.rotate_left(37).to_le_bytes());
+    key.copy_from_slice(&meltingface_store::hash::sha256(&seed));
+    key
 }

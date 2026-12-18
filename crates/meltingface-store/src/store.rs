@@ -64,3 +64,29 @@ pub trait BlobStore: Send + Sync {
 
 /// Object-safe handle used by the rest of the server.
 pub type DynBlobStore = std::sync::Arc<dyn BlobStore>;
+
+/// Adapt an [`tokio::io::AsyncRead`] into a [`ByteStream`] for
+/// [`BlobStore::put_stream`].
+///
+/// Used by the LFS upload route, which receives an HTTP body rather than a
+/// stream of buffers: the body is wrapped into an `AsyncRead` and streamed here,
+/// so the store hashes and size-checks it while writing instead of buffering the
+/// whole file in memory.
+pub fn read_stream<R>(mut reader: R, buffer: usize) -> ByteStream
+where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+{
+    let buffer = buffer.max(1);
+    let stream = futures::stream::unfold(reader, move |mut reader| async move {
+        let mut chunk = vec![0u8; buffer];
+        match tokio::io::AsyncReadExt::read(&mut reader, &mut chunk).await {
+            Ok(0) => None,
+            Ok(read) => {
+                chunk.truncate(read);
+                Some((Ok(Bytes::from(chunk)), reader))
+            }
+            Err(err) => Some((Err(err), reader)),
+        }
+    });
+    Box::pin(stream)
+}
