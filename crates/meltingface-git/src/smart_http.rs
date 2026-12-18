@@ -4,6 +4,7 @@
 //! arguments, streaming the request body into the child and the child's stdout
 //! back to the HTTP layer.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -26,12 +27,11 @@ pub const PRE_RECEIVE_HOOK: &str = "pre-receive";
 ///
 /// `env` is handed to the receive-pack process (and therefore to the hook and
 /// everything the hook runs). It is never inherited from the parent process.
-#[derive(Clone, Debug)]
 pub struct PushGuardSpec {
     /// Directory holding the server's `pre-receive` executable.
     pub hooks_path: PathBuf,
     /// Extra environment: where the hook finds its data directory and database.
-    pub env: Vec<(String, String)>,
+    pub env: Vec<(&'static str, OsString)>,
 }
 
 impl PushGuardSpec {
@@ -40,8 +40,11 @@ impl PushGuardSpec {
     /// `git` happily proceeds when a configured hook file is missing, so a
     /// missing guard would silently skip validation. Fail closed instead.
     pub fn verify(&self) -> Result<(), HfError> {
+        if !self.hooks_path.is_absolute() {
+            return Err(internal("push guard", "expected an absolute hook path"));
+        }
         let hook = self.hooks_path.join(PRE_RECEIVE_HOOK);
-        let metadata = std::fs::metadata(&hook).map_err(|err| {
+        let metadata = std::fs::symlink_metadata(&hook).map_err(|err| {
             internal(
                 "push guard is not installed",
                 format!("{}: {err}", hook.display()),
@@ -56,7 +59,7 @@ impl PushGuardSpec {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            if metadata.permissions().mode() & 0o111 == 0 {
+            if metadata.permissions().mode() & 0o100 == 0 {
                 return Err(internal(
                     "push guard is not executable",
                     hook.display().to_string(),
@@ -335,6 +338,8 @@ fn apply_server_config(cmd: &mut Command, guard: Option<&PushGuardSpec>) {
         .arg("uploadpack.allowFilter=true")
         .arg("-c")
         .arg("receive.fsckObjects=true")
+        .arg("-c")
+        .arg("receive.shallowUpdate=false")
         // Mirror bookkeeping refs must never be advertised. The sync engine no
         // longer writes them into a served repository; this is the defence for
         // repositories created by older builds and for crashed imports.
@@ -343,13 +348,12 @@ fn apply_server_config(cmd: &mut Command, guard: Option<&PushGuardSpec>) {
         .arg("-c")
         .arg("transfer.hideRefs=refs/mirror-import")
         .arg("-c")
+        .arg("transfer.hideRefs=refs/replace/")
+        .arg("-c")
         .arg("credential.helper=");
-    if let Some(guard) = guard {
-        cmd.arg("-c").arg(format!(
-            "core.hooksPath={}",
-            guard.hooks_path.to_string_lossy()
-        ));
-    }
+    let mut hooks_config = OsString::from("core.hooksPath=");
+    hooks_config.push(guard.map_or(Path::new("/dev/null"), |guard| guard.hooks_path.as_path()));
+    cmd.arg("-c").arg(hooks_config);
 }
 
 /// Clear the environment except what `git` needs to run, and validate the
@@ -359,7 +363,7 @@ fn apply_server_config(cmd: &mut Command, guard: Option<&PushGuardSpec>) {
 /// let another local user plant a config that runs commands. A push guard's
 /// variables are added after the clear, so the spawned `receive-pack` (and the
 /// hook it runs) sees exactly those and nothing else.
-fn apply_env(
+pub(crate) fn apply_env(
     cmd: &mut Command,
     git_protocol: Option<&str>,
     guard: Option<&PushGuardSpec>,
@@ -373,6 +377,9 @@ fn apply_env(
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
+    cmd.env("GIT_GRAFT_FILE", "/dev/null");
     if let Some(guard) = guard {
         for (name, value) in &guard.env {
             cmd.env(name, value);
@@ -414,8 +421,8 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            !rendered.contains("hooksPath"),
-            "read services must not mount the push guard: {rendered}"
+            rendered.contains("core.hooksPath=/dev/null"),
+            "unguarded services must not run repository hooks: {rendered}"
         );
     }
 

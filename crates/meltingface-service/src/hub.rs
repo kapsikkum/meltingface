@@ -11,7 +11,6 @@ use meltingface_store::{DynBlobStore, FsBlobStore};
 
 use crate::card::{parse_card, MAX_README_BYTES};
 use crate::error::{db_error, store_error};
-use crate::push_check::{hook_executable, install_push_hooks};
 use crate::secret::SECRET_LEN;
 use crate::xet::XetService;
 
@@ -26,11 +25,6 @@ pub struct Hub {
     pub cfg: Config,
     /// Directory holding `{repo uuid}.git` bare repositories.
     pub repos_root: PathBuf,
-    /// Server-owned git hook directory mounted as `core.hooksPath` for every
-    /// `git receive-pack` (see [`crate::push_check`]).
-    pub hooks_path: PathBuf,
-    /// Executable the push hook runs (`melt`; `MELT_PUSH_HOOK_EXE` for tests).
-    pub hook_exe: PathBuf,
     /// Raw 32-byte server secret from `{data}/secret.key`.
     ///
     /// Never used directly: features derive purpose-bound keys from it with
@@ -75,18 +69,11 @@ impl Hub {
                 .await
                 .map_err(|err| HfError::Internal(anyhow::anyhow!("opening blob store: {err}")))?,
         );
-        // Pushes are only accepted through a server-owned pre-receive hook.
-        // Failing to install it fails the whole open: a hub that cannot validate
-        // pushes must not serve write access (fail closed).
-        let hooks_path = install_push_hooks(&cfg.data_dir).await?;
-        let hook_exe = hook_executable()?;
         Ok(Self {
             db,
             store,
             cfg: cfg.clone(),
             repos_root,
-            hooks_path,
-            hook_exe,
             secret,
             lfs_upload_key,
             xet,

@@ -58,6 +58,7 @@ async fn create_branch_inner(
         .map_err(|_| ApiError::new(HfError::BadRequest("request body is too large".into())))?;
     let start = parse_starting_point(&bytes)?.unwrap_or_else(|| repo.default_branch.clone());
 
+    let _guard = state.hub.lock_push(&repo.id).await;
     let git = state.hub.open_git(&repo).map_err(ApiError::from)?;
     let resolved = git.resolve_rev(&start).await.map_err(ApiError::from)?;
     git.create_branch(branch, &resolved.commit)
@@ -89,6 +90,7 @@ async fn delete_branch_inner(
 ) -> Result<Response, ApiError> {
     let repo = load(state, actor, repo_type, id, Action::Write).await?;
     validate_branch_name(branch).map_err(ApiError::from)?;
+    let _guard = state.hub.lock_push(&repo.id).await;
     let git = state.hub.open_git(&repo).map_err(ApiError::from)?;
     git.delete_branch(branch).await.map_err(ApiError::from)?;
     Ok(Json(json!({})).into_response())
@@ -125,6 +127,7 @@ async fn create_tag_inner(
     let (tag, _message) = parse_tag(&bytes)?;
     validate_tag_name(&tag).map_err(ApiError::from)?;
 
+    let _guard = state.hub.lock_push(&repo.id).await;
     let git = state.hub.open_git(&repo).map_err(ApiError::from)?;
     let resolved = git
         .resolve_rev(revision.as_str())
@@ -161,6 +164,7 @@ async fn delete_tag_inner(
 ) -> Result<Response, ApiError> {
     let repo = load(state, actor, repo_type, id, Action::Write).await?;
     validate_tag_name(tag).map_err(ApiError::from)?;
+    let _guard = state.hub.lock_push(&repo.id).await;
     let git = state.hub.open_git(&repo).map_err(ApiError::from)?;
     git.delete_tag(tag).await.map_err(ApiError::from)?;
     Ok(Json(json!({})).into_response())

@@ -102,7 +102,7 @@ pub async fn rpc(
 
     // Serialize pushes to one repository: the ref snapshot must not interleave
     // with another push's receive-pack run.
-    let guard = if push {
+    let push_lock = if push {
         Some(state.hub.lock_push(&repo.id).await)
     } else {
         None
@@ -111,10 +111,7 @@ pub async fn rpc(
     let before = if push {
         match git.snapshot_refs().await {
             Ok(refs) => refs,
-            Err(err) => {
-                tracing::warn!(repo = %repo.id, error = %err, "could not snapshot refs before push");
-                BTreeMap::new()
-            }
+            Err(err) => return git_error(err),
         }
     } else {
         BTreeMap::new()
@@ -132,7 +129,14 @@ pub async fn rpc(
     // Every receive-pack runs behind the server-owned pre-receive hook: a push
     // whose history needs LFS objects this repository cannot serve is refused
     // while the objects are still in quarantine, so no reference moves.
-    let guard = push.then(|| meltingface_service::push_check::guard_spec(&state.hub, &repo, &git));
+    let push_hook = if push { state.push_hook.clone() } else { None };
+    let guard = match &push_hook {
+        Some(hook) => Some(hook.spec(&state.hub, &repo)),
+        None if push => {
+            return git_error(HfError::Internal(anyhow::anyhow!("push hook unavailable")))
+        }
+        None => None,
+    };
 
     let process = match smart_http::service_rpc(
         git.path(),
@@ -145,10 +149,7 @@ pub async fn rpc(
     .await
     {
         Ok(process) => process,
-        Err(err) => {
-            drop(guard);
-            return git_error(err);
-        }
+        Err(err) => return git_error(err),
     };
 
     let smart_http::RpcProcess { stdout, exit } = process;
@@ -160,7 +161,8 @@ pub async fn rpc(
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let hub = Arc::clone(&state.hub);
     tokio::spawn(async move {
-        let _guard = guard;
+        let _push_lock = push_lock;
+        let _push_hook = push_hook;
         match exit.wait().await {
             Ok(()) if push => {
                 if let Err(err) = hub.index_pushed_refs(&repo, &git, &before).await {

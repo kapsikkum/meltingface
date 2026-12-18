@@ -7,7 +7,7 @@
 //!
 //! The contract under test: a push whose history needs an LFS object that is
 //! missing, the wrong size, or belonging to another repository is refused
-//! **before** any reference moves and leaves the quarantine objects behind; a
+//! **before** any reference moves and discards the quarantine objects; a
 //! push after a real LFS batch upload, including into an imported repository
 //! that already references its blobs, succeeds.
 
@@ -15,14 +15,13 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
+use std::time::Duration;
 
 use meltingface_api::AppState;
 use meltingface_auth::AuthConfig;
 use meltingface_core::{Config, RepoId, RepoType};
-use meltingface_service::{users, Hub};
+use meltingface_service::{push_check::PushHook, users, Hub};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
 
 // ---------------------------------------------------------------------------
 // Fixture: a hub, its API router and a repository
@@ -46,36 +45,45 @@ struct TestRepo {
 
 impl Server {
     async fn start() -> Self {
-        // The hook is the binary cargo builds for this package, which is exactly
-        // what production installs (`current_exe`).
-        static HOOK: std::sync::Once = std::sync::Once::new();
-        HOOK.call_once(|| {
-            std::env::set_var("MELT_PUSH_HOOK_EXE", env!("CARGO_BIN_EXE_melt"));
-        });
+        Self::start_with_import(None).await
+    }
 
+    async fn start_with_import(source: Option<&Path>) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = Config {
             data_dir: dir.path().join("data"),
             ..Config::default()
         };
         let hub = Arc::new(Hub::open(&config).await.expect("open hub"));
-        users::create_user(&hub, "alice", None, "correct horse battery", true)
+        hub.db
+            .create_user("alice", None, None, true)
             .await
             .expect("create user");
         let token = users::create_token(&hub, "alice", "push", "write")
             .await
             .expect("create token");
+        if let Some(source) = source {
+            hub.import_repo(
+                RepoType::Model,
+                &RepoId::parse("acme/imported").unwrap(),
+                source,
+            )
+            .await
+            .expect("import before enabling Git writes");
+        }
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let base = format!("http://{addr}");
-        let state = Arc::new(AppState::new(
-            Arc::clone(&hub),
-            base.clone(),
-            AuthConfig::default(),
-        ));
+        let hook = PushHook::install(PathBuf::from(env!("CARGO_BIN_EXE_melt")))
+            .await
+            .expect("install push hook");
+        let state = Arc::new(
+            AppState::new(Arc::clone(&hub), base.clone(), AuthConfig::default())
+                .with_push_hook(hook),
+        );
         let app = meltingface_api::router(state);
         tokio::spawn(async move {
             let _ = axum::serve(listener, app.into_make_service()).await;
@@ -129,6 +137,9 @@ impl Server {
 fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").expect("PATH"))
+        .env("LC_ALL", "C")
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -182,8 +193,10 @@ fn remove_files(dir: &Path, files: &[&str]) {
 
 fn push(dir: &Path, url: &str, args: &[&str]) -> Output {
     let mut full = vec!["push"];
-    full.extend_from_slice(args);
+    let (opts, specs) = args.split_at(args.iter().take_while(|arg| arg.starts_with("--")).count());
+    full.extend_from_slice(opts);
     full.push(url);
+    full.extend_from_slice(specs);
     run_git(dir, &full)
 }
 
@@ -232,80 +245,39 @@ async fn upload_lfs(server: &Server, repo: &TestRepo, bytes: &[u8]) {
         "transfers": ["basic"],
         "hash_algo": "sha256",
         "objects": [{ "oid": oid, "size": bytes.len() }],
-    })
-    .to_string();
-    let authorization = format!("Bearer {}", server.token);
-    let target = format!("/{}.git/info/lfs/objects/batch", repo.id);
-    let (status, response) = http(
-        server.addr,
-        &target,
-        "POST",
-        &[
-            ("Authorization", authorization.as_str()),
-            ("Content-Type", "application/vnd.git-lfs+json"),
-        ],
-        body.as_bytes(),
-    )
-    .await;
-    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
-    let value: serde_json::Value = serde_json::from_slice(&response).expect("batch JSON");
+    });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("HTTP client");
+    let url = format!("{}/{}.git/info/lfs/objects/batch", server.base, repo.id);
+    let value: serde_json::Value = client
+        .post(url)
+        .bearer_auth(&server.token)
+        .json(&body)
+        .header("content-type", "application/vnd.git-lfs+json")
+        .send()
+        .await
+        .expect("batch request")
+        .error_for_status()
+        .expect("batch accepted")
+        .json()
+        .await
+        .expect("batch JSON");
     let object = &value["objects"][0];
-    assert!(
-        object.get("error").is_none(),
-        "batch refused the upload: {object}"
-    );
-    let Some(href) = object["actions"]["upload"]["href"].as_str() else {
-        // No actions means the repository can already claim the object.
-        return;
-    };
-    let target = href
-        .strip_prefix(&server.base)
-        .expect("upload href stays on this server");
-    let (status, response) = http(server.addr, target, "PUT", &[], bytes).await;
-    assert_eq!(
-        status,
-        200,
-        "upload failed: {}",
-        String::from_utf8_lossy(&response)
-    );
-}
-
-/// Minimal HTTP/1.1 request over a fresh connection; `Connection: close` bounds
-/// the response. No extra client dependency for the tests.
-async fn http(
-    addr: SocketAddr,
-    target: &str,
-    method: &str,
-    headers: &[(&str, &str)],
-    body: &[u8],
-) -> (u16, Vec<u8>) {
-    let mut stream = TcpStream::connect(addr).await.expect("connect");
-    let mut request = format!(
-        "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        body.len()
-    );
-    for (name, value) in headers {
-        request.push_str(&format!("{name}: {value}\r\n"));
-    }
-    request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).await.expect("write");
-    stream.write_all(body).await.expect("write body");
-    stream.shutdown().await.expect("finish request");
-
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).await.expect("read");
-    let split = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .expect("response headers");
-    let head = String::from_utf8_lossy(&response[..split]).into_owned();
-    let status = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse().ok())
-        .expect("status line");
-    (status, response[split + 4..].to_vec())
+    let href = object["actions"]["upload"]["href"]
+        .as_str()
+        .expect("repo-scoped upload action");
+    assert!(href.starts_with(&server.base));
+    client
+        .put(href)
+        .body(bytes.to_vec())
+        .send()
+        .await
+        .expect("signed PUT")
+        .error_for_status()
+        .expect("upload accepted");
 }
 
 /// Incompressible bytes so the push cannot be compressed away.
@@ -421,12 +393,28 @@ async fn wrong_sized_pointer_is_refused() {
     upload_lfs(&server, &repo, &payload).await;
 
     // Same object id (so the blob exists and is claimable) but a lying size.
-    let (oid, size, _correct) = pointer_for(&payload);
+    let (oid, size, correct) = pointer_for(&payload);
     let lying = pointer_text(&oid, size + 1);
     commit_files(&local, &[("weights.bin", &lying)], "wrong size");
 
     let output = push(&local, &server.remote(&repo), &["HEAD:refs/heads/main"]);
-    assert_refused(&output, "pointer declares");
+    assert_refused(&output, "declared size");
+    assert_eq!(server_ref(&repo.path, "refs/heads/main"), None);
+
+    // Even a correct grant and pointer cannot hide the wrong file size on disk.
+    let object = server
+        .hub
+        .data_dir()
+        .join("blobs/sha256")
+        .join(&oid[..2])
+        .join(&oid[2..4])
+        .join(&oid);
+    std::fs::remove_file(&object).expect("remove object in test store");
+    std::fs::write(&object, b"short").expect("write wrong-sized object");
+    git_ok(&local, &["checkout", "-q", "--orphan", "correct-pointer"]);
+    commit_files(&local, &[("weights.bin", &correct)], "correct pointer");
+    let output = push(&local, &server.remote(&repo), &["HEAD:refs/heads/main"]);
+    assert_refused(&output, "declared size");
     assert_eq!(server_ref(&repo.path, "refs/heads/main"), None);
 }
 
@@ -437,18 +425,45 @@ async fn intermediate_commits_are_validated_too() {
     let local = server.scratch("local-intermediate");
     init_repo(&local);
 
-    let payload = b"only present in an old commit".to_vec();
-    let (_oid, _size, pointer) = pointer_for(&payload);
-    // The tip no longer contains the pointer, but the pushed history does, so a
-    // clone of the tip can still fetch the older commit.
+    let base = commit_files(&local, &[("README.md", b"# base\n")], "base");
+    assert_accepted(&push(
+        &local,
+        &server.remote(&repo),
+        &["HEAD:refs/heads/main"],
+    ));
+
+    let payload = b"only present in an old commit";
+    let (oid, _size, pointer) = pointer_for(payload);
+    // The pointer is reachable only through a merge's second parent.
+    git_ok(&local, &["checkout", "-q", "-b", "side"]);
     commit_files(&local, &[("weights.bin", &pointer)], "add weights");
     remove_files(&local, &["weights.bin"]);
-    let head = commit_files(&local, &[("README.md", b"# done\n")], "drop weights");
+    commit_files(&local, &[("notes.txt", b"side\n")], "drop weights");
+    git_ok(&local, &["checkout", "-q", "main"]);
+    git_ok(
+        &local,
+        &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+    );
+    let head = git_ok(&local, &["rev-parse", "HEAD"]).trim().to_owned();
 
     let output = push(&local, &server.remote(&repo), &["HEAD:refs/heads/main"]);
     assert_refused(&output, "has not been uploaded");
-    assert_eq!(server_ref(&repo.path, "refs/heads/main"), None);
+    assert_eq!(server_ref(&repo.path, "refs/heads/main"), Some(base));
     assert!(!server_has_object(&repo.path, &head));
+
+    upload_lfs(&server, &repo, payload).await;
+    assert_accepted(&push(
+        &local,
+        &server.remote(&repo),
+        &["HEAD:refs/heads/main"],
+    ));
+    assert_eq!(server_ref(&repo.path, "refs/heads/main"), Some(head));
+    assert!(server
+        .hub
+        .db
+        .repo_references_lfs_oid(&repo.uuid, &oid)
+        .await
+        .unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -475,7 +490,7 @@ async fn a_blob_uploaded_by_another_repository_cannot_be_claimed() {
     init_repo(&thief);
     commit_files(&thief, &[("weights.bin", &pointer)], "borrow the blob");
     let refused = push(&thief, &server.remote(&second), &["HEAD:refs/heads/main"]);
-    assert_refused(&refused, "did not upload it");
+    assert_refused(&refused, "has not been uploaded");
     assert_eq!(server_ref(&second.path, "refs/heads/main"), None);
 
     // Uploading the same bytes through the second repository grants its claim
@@ -580,15 +595,14 @@ async fn multi_ref_and_force_pushes_are_all_or_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn imported_repositories_can_push_existing_and_new_objects() {
-    let server = Server::start().await;
-
     // A source repository with one pointer and its LFS object in the local LFS
     // cache, exactly what `melt import` expects.
-    let source = server.scratch("import-source");
-    init_repo(&source);
+    let source = tempfile::tempdir().expect("import source");
+    init_repo(source.path());
     let payload = noise(32 * 1024, 31);
     let (oid, _size, pointer) = pointer_for(&payload);
     let lfs_path = source
+        .path()
         .join(".git")
         .join("lfs")
         .join("objects")
@@ -597,17 +611,18 @@ async fn imported_repositories_can_push_existing_and_new_objects() {
         .join(&oid);
     std::fs::create_dir_all(lfs_path.parent().expect("lfs dir")).expect("lfs dirs");
     std::fs::write(&lfs_path, &payload).expect("lfs object");
-    commit_files(&source, &[("weights.bin", &pointer)], "seed import");
+    commit_files(source.path(), &[("weights.bin", &pointer)], "seed import");
 
+    let server = Server::start_with_import(Some(source.path())).await;
     let imported = server
         .hub
-        .import_repo(
+        .find_repo(
             RepoType::Model,
             &RepoId::parse("acme/imported").expect("id"),
-            &source,
         )
         .await
-        .expect("import");
+        .expect("repo lookup")
+        .expect("imported repo");
     let repo = TestRepo {
         path: server.hub.repo_path(&imported),
         uuid: imported.id.clone(),
@@ -628,7 +643,7 @@ async fn imported_repositories_can_push_existing_and_new_objects() {
     let url = server.remote(&repo);
     git_ok(&clone, &["clone", "-q", &url, "checkout"]);
     let checkout = clone.join("checkout");
-    commit_files(
+    let accepted = commit_files(
         &checkout,
         &[("notes.txt", b"still the same weights\n")],
         "reuse the object",
@@ -644,6 +659,7 @@ async fn imported_repositories_can_push_existing_and_new_objects() {
     commit_files(&checkout, &[("extra.bin", &new_pointer)], "new object");
     let refused = push(&checkout, &server.remote(&repo), &["HEAD:refs/heads/main"]);
     assert_refused(&refused, "has not been uploaded");
+    assert_eq!(server_ref(&repo.path, "refs/heads/main"), Some(accepted));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -668,6 +684,10 @@ async fn repository_local_hooks_are_never_executed() {
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
             .expect("chmod user hook");
     }
+    git_ok(
+        &repo.path,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
 
     let local = server.scratch("local-no-user-hooks");
     init_repo(&local);
@@ -681,6 +701,13 @@ async fn repository_local_hooks_are_never_executed() {
         server_ref(&repo.path, "refs/heads/main").as_deref(),
         Some(head.as_str())
     );
+    let (_, _, pointer) = pointer_for(b"unavailable");
+    commit_files(&local, &[("weights.bin", &pointer)], "missing object");
+    assert_refused(
+        &push(&local, &server.remote(&repo), &["HEAD:refs/heads/main"]),
+        "has not been uploaded",
+    );
+    assert_eq!(server_ref(&repo.path, "refs/heads/main"), Some(head));
     assert!(
         !marker.exists(),
         "the repository's own hook directory must never be executed"

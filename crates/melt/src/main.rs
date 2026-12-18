@@ -20,7 +20,6 @@ use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 mod admin;
-mod hook;
 
 /// Exit code used by subcommands that are not implemented yet.
 const NOT_IMPLEMENTED: u8 = 2;
@@ -104,7 +103,17 @@ fn parse_repo_id(value: &str) -> Result<RepoId, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli) {
+    let result = if matches!(&cli.command, Command::Hook(_)) {
+        // A hook only runs one check; don't start a worker thread per core.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(anyhow::Error::from)
+            .and_then(|runtime| runtime.block_on(run(cli)))
+    } else {
+        serve_cli(cli)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err:#}");
@@ -114,6 +123,10 @@ fn main() -> ExitCode {
 }
 
 #[tokio::main]
+async fn serve_cli(cli: Cli) -> anyhow::Result<()> {
+    run(cli).await
+}
+
 async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Serve(args) => serve(args).await,
@@ -121,7 +134,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Admin(args) => admin::run(args).await,
         Command::Mirror(args) => mirror_cmd::run(args).await,
         Command::Hook(args) => match args.command {
-            HookCommand::PreReceive => hook::pre_receive().await,
+            HookCommand::PreReceive => meltingface_service::push_check::pre_receive().await,
         },
         Command::Gc => not_implemented("gc"),
         Command::Fsck => not_implemented("fsck"),
@@ -156,11 +169,12 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         .public_url
         .clone()
         .unwrap_or_else(|| format!("http://{}", config.listen));
-    let state = Arc::new(AppState::new(
-        hub.clone(),
-        public_url,
-        AuthConfig::default(),
-    ));
+    let push_hook = meltingface_service::push_check::PushHook::install(std::env::current_exe()?)
+        .await
+        .context("installing the pre-receive hook")?;
+    let state = Arc::new(
+        AppState::new(hub.clone(), public_url, AuthConfig::default()).with_push_hook(push_hook),
+    );
 
     // Mirror workers and the scheduler run in this process: one node, one data
     // directory (plan §3.5). They are stopped with the HTTP server below.

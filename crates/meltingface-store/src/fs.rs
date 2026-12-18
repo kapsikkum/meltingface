@@ -49,6 +49,12 @@ impl FsBlobStore {
         &self.root
     }
 
+    /// Path of an object in the store rooted at `root`, without opening it.
+    pub fn blob_path(root: &Path, oid: &Oid) -> PathBuf {
+        let (ab, cd) = oid.fanout();
+        root.join(BLOB_PREFIX).join(ab).join(cd).join(oid.as_str())
+    }
+
     fn blob_dir(&self) -> PathBuf {
         self.root.join(BLOB_PREFIX)
     }
@@ -178,8 +184,7 @@ impl BlobStore for FsBlobStore {
     }
 
     fn path(&self, oid: &Oid) -> PathBuf {
-        let (ab, cd) = oid.fanout();
-        self.blob_dir().join(ab).join(cd).join(oid.as_str())
+        Self::blob_path(&self.root, oid)
     }
 
     async fn delete(&self, oid: &Oid) -> Result<bool, StoreError> {

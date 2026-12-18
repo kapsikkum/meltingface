@@ -152,6 +152,32 @@ impl Db {
         Ok(row.is_some())
     }
 
+    /// A durable repository reference or a live upload grant for these exact bytes.
+    pub async fn push_lfs_claim(
+        &self,
+        repo_id: &str,
+        oid: &str,
+        size: i64,
+        at: i64,
+    ) -> Result<bool> {
+        let claim: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM repo_lfs_refs WHERE repo_id = ? AND oid = ?
+             UNION ALL
+             SELECT 1 FROM lfs_upload_grants
+              WHERE repo_id = ? AND oid = ? AND size = ? AND expires_at >= ?
+             LIMIT 1",
+        )
+        .bind(repo_id)
+        .bind(oid)
+        .bind(repo_id)
+        .bind(oid)
+        .bind(size)
+        .bind(at)
+        .fetch_optional(self.read_pool())
+        .await?;
+        Ok(claim.is_some())
+    }
+
     /// Delete expired upload grants; returns how many rows were removed.
     pub async fn prune_upload_grants(&self, at: i64) -> Result<u64> {
         let rows = sqlx::query("DELETE FROM lfs_upload_grants WHERE expires_at < ?")

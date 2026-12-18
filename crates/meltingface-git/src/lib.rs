@@ -32,7 +32,6 @@ mod tree_edit;
 
 pub use commit::{CommitBuilder, CommitOutcome, RefExpect, Signature};
 pub use repo::{CommitInfo, EntryKind, FileChange, GitRepo, Refs, ResolvedRev, TreeEntry};
-pub use scan::{introduced_pointers, CommitTip, PointerHit};
 pub use smart_http::{
     advertise_refs, advertise_refs_with, service_rpc, PushGuardSpec, RpcExit, RpcProcess, Service,
 };

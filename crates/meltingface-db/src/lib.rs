@@ -108,9 +108,9 @@ impl Db {
             .busy_timeout(Duration::from_secs(5));
 
         let read = SqlitePoolOptions::new()
-            .max_connections(4)
-            .acquire_timeout(Duration::from_secs(30))
-            .connect_with(options.clone())
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with(options)
             .await?;
         // Both halves share the same read-only pool: no write is ever attempted.
         Ok(Self {

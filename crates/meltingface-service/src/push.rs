@@ -1,13 +1,9 @@
 //! Post-push indexing: diff refs after `git receive-pack` succeeded.
 //!
-//! A `post-receive` hook would be a second process without database access, so
-//! the API snapshots the refs *before* `receive-pack` runs and this module diffs
-//! them afterwards. Pushes never reach this point unless the pre-receive guard in
-//! [`crate::push_check`] accepted every LFS pointer they introduce, so missing
-//! or foreign LFS objects are rejected by git before any reference moves. Here
-//! the guard's accepted pointers are recorded in `repo_lfs_refs`, the model card
-//! is re-indexed when the default branch's `README.md` changed, and `updated_at`
-//! is bumped.
+//! Pre-receive is the acceptance gate. Afterwards, index pointers from the
+//! refs Git actually moved: even after a successful hook, Git can refuse some
+//! ref updates independently. Index intermediate commits too, so their LFS
+//! objects stay accessible after the upload grant expires.
 //!
 //! Pushes to one repository are serialized by [`Hub::lock_push`]; the API holds
 //! the guard until `receive-pack` exits so two concurrent pushes cannot
@@ -18,11 +14,13 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use meltingface_core::HfError;
 use meltingface_db::Repo;
+use meltingface_git::scan::{introduced_pointers, Baseline, ObjectEnvironment};
 use meltingface_git::GitRepo;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::error::db_error;
 use crate::hub::Hub;
+use crate::push_check::{valid_pointer, SCAN_TIMEOUT};
 
 /// Path of the model card inside a repository.
 const README: &str = "README.md";
@@ -84,11 +82,16 @@ impl Hub {
             return Ok(());
         }
 
-        for change in &changed {
-            if !is_indexable_ref(&change.name) {
-                continue;
+        let tips = changed
+            .iter()
+            .map(|change| change.new.clone())
+            .collect::<Vec<_>>();
+        match tokio::time::timeout(SCAN_TIMEOUT, self.index_lfs(repo, git, before, &tips)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(repo = %repo.id, error = %err, "could not index pushed LFS objects")
             }
-            self.index_ref_lfs(repo, git, change).await;
+            Err(_) => tracing::warn!(repo = %repo.id, "indexing pushed LFS objects timed out"),
         }
 
         let head = format!("refs/heads/{}", repo.default_branch);
@@ -103,86 +106,48 @@ impl Hub {
         Ok(())
     }
 
-    /// Record every LFS object a single updated reference added.
-    async fn index_ref_lfs(&self, repo: &Repo, git: &GitRepo, change: &RefChange) {
-        let pointers = match git
-            .lfs_pointers_between(change.old.as_deref(), &change.new)
-            .await
-        {
-            Ok(pointers) => pointers,
-            Err(err) => {
-                tracing::warn!(
-                    repo = %repo.id,
-                    reference = %change.name,
-                    error = %err,
-                    "could not scan the pushed revision for LFS pointers"
-                );
-                return;
-            }
-        };
-
-        for (path, pointer) in pointers {
+    async fn index_lfs(
+        &self,
+        repo: &Repo,
+        git: &GitRepo,
+        before: &BTreeMap<String, String>,
+        tips: &[String],
+    ) -> Result<(), HfError> {
+        let pointers = introduced_pointers(
+            git.path(),
+            tips,
+            Baseline::Snapshot(before),
+            &ObjectEnvironment::default(),
+        )
+        .await?;
+        let now = meltingface_db::now();
+        for pointer in pointers {
             let oid = pointer.oid();
-            let size = pointer.size();
-            match self.blob_exists(oid).await {
-                Ok(true) => {
-                    // A pointer is only worth indexing when this repository may
-                    // claim the blob: it uploaded it (repo-scoped grant) or it
-                    // already references it. The blob store is shared, so
-                    // existence alone would let a push to repo B claim private
-                    // repo A's object by embedding its oid.
-                    match self.blob_claimable(&repo.id, oid).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            tracing::warn!(
-                                repo = %repo.id,
-                                oid = %oid,
-                                path = %path,
-                                "pushed pointer references an LFS object this repository did not upload; not indexing it"
-                            );
-                            continue;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                repo = %repo.id,
-                                oid = %oid,
-                                error = %err,
-                                "could not check whether this repository may claim the LFS object"
-                            );
-                            continue;
-                        }
-                    }
-                    let Ok(size) = i64::try_from(size) else {
-                        tracing::warn!(
-                            repo = %repo.id,
-                            oid = %oid,
-                            path = %path,
-                            "LFS object is too large to record"
-                        );
-                        continue;
-                    };
-                    if let Err(err) = self.db.upsert_lfs_object(oid.as_str(), size).await {
-                        tracing::warn!(repo = %repo.id, oid = %oid, error = %err, "could not record LFS object");
-                        continue;
-                    }
-                    if let Err(err) = self.db.mark_lfs_ref(&repo.id, oid.as_str()).await {
-                        tracing::warn!(repo = %repo.id, oid = %oid, error = %err, "could not record LFS reference");
-                    }
-                }
-                Ok(false) => tracing::warn!(
-                    repo = %repo.id,
-                    oid = %oid,
-                    path = %path,
-                    "pushed pointer references an LFS object missing from the store"
-                ),
-                Err(err) => tracing::warn!(
-                    repo = %repo.id,
-                    oid = %oid,
-                    error = %err,
-                    "could not check whether an LFS object exists"
-                ),
+            let Ok(size) = i64::try_from(pointer.size()) else {
+                continue;
+            };
+            if !valid_pointer(&self.db, self.data_dir(), &repo.id, &pointer, now).await? {
+                tracing::warn!(repo = %repo.id, %oid, "pushed LFS object no longer claimable");
+                continue;
             }
+            if self
+                .db
+                .repo_references_lfs_oid(&repo.id, oid.as_str())
+                .await
+                .map_err(db_error)?
+            {
+                continue;
+            }
+            self.db
+                .upsert_lfs_object(oid.as_str(), size)
+                .await
+                .map_err(db_error)?;
+            self.db
+                .mark_lfs_ref(&repo.id, oid.as_str())
+                .await
+                .map_err(db_error)?;
         }
+        Ok(())
     }
 
     /// Re-index the model card when the default branch's `README.md` differs.
@@ -199,11 +164,6 @@ impl Hub {
             tracing::warn!(repo = %repo.id, error = %err, "could not re-index the model card");
         }
     }
-}
-
-/// References that carry indexable content (branches and tags).
-fn is_indexable_ref(name: &str) -> bool {
-    name.starts_with("refs/heads/") || name.starts_with("refs/tags/")
 }
 
 /// Blob id of `README.md` at `rev`, `None` when it is absent on that revision.
@@ -265,14 +225,5 @@ mod tests {
         // A created reference has no previous tip, so every pointer counts.
         assert_eq!(changed[1].old, None);
         assert_eq!(changed[1].new, "e");
-    }
-
-    #[test]
-    fn ignores_non_ref_content() {
-        assert!(is_indexable_ref("refs/heads/main"));
-        assert!(is_indexable_ref("refs/tags/v1"));
-        assert!(!is_indexable_ref("HEAD"));
-        assert!(!is_indexable_ref("refs/pull/1/head"));
-        assert!(!is_indexable_ref("refs/stash"));
     }
 }
