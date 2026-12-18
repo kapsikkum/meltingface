@@ -108,6 +108,32 @@ impl Db {
         self.read.close().await;
     }
 
+    /// Open an existing database without creating it and without migrations.
+    ///
+    /// Used by read-only maintenance (`melt fsck`, `melt gc`): these commands
+    /// must not touch a live or half-restored data directory. The "write" pool
+    /// is a second read-only pool so [`Db`] stays the single handle type; any
+    /// accidental write fails at the SQLite level.
+    pub async fn connect_read_only(url: &str) -> Result<Self> {
+        let options = SqliteConnectOptions::from_str(url)?
+            .create_if_missing(false)
+            .read_only(true)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+
+        let write = SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_with(options.clone())
+            .await?;
+        let read = SqlitePoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_with(options)
+            .await?;
+        Ok(Self { write, read })
+    }
+
     /// Round-trip a trivial query; used by health checks and tests.
     pub async fn ping(&self) -> Result<()> {
         sqlx::query("SELECT 1").execute(&self.read).await?;

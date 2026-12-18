@@ -3,7 +3,7 @@
 //! Only regular file entries whose blob is at most [`MAX_POINTER_LEN`] bytes
 //! and parses as a pointer count. Symlinks and submodules never do.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use gix::bstr::BString;
 use gix::hash::ObjectId;
@@ -13,6 +13,14 @@ use meltingface_store::{LfsPointer, MAX_POINTER_LEN};
 
 use crate::error::{gix_error, internal};
 use crate::repo::{lookup_commit, MAX_WALK_DEPTH};
+
+/// Upper bound on commits walked by [`pointers_in_history`].
+///
+/// The walk is breadth first from every reference, so a truncated scan still
+/// covers every ref tip. Callers must treat `truncated` as "incomplete": the
+/// fsck report says so and GC refuses to treat missing pointers as safe to
+/// delete.
+pub const MAX_HISTORY_COMMITS: usize = 200_000;
 
 /// What the old tree held under one name.
 type OldEntries = HashMap<BString, (GitEntryKind, ObjectId)>;
@@ -125,4 +133,279 @@ pub(crate) fn pointers_between(
     let mut out = Vec::new();
     collect(repo, &new_tree, old_tree.as_ref(), "", 0, &mut out)?;
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Whole-history discovery
+// ---------------------------------------------------------------------------
+
+/// One LFS object reachable from any reference, including historical commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryPointer {
+    /// Lowercase hex sha256.
+    pub oid: String,
+    /// Declared content size, as the first pointer that mentioned it says.
+    pub size: u64,
+    /// Every repo-relative path that referenced this oid, sorted.
+    pub paths: Vec<String>,
+}
+
+/// Result of walking every commit reachable from every reference.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryScan {
+    /// Deduplicated LFS objects, sorted by oid.
+    pub pointers: Vec<HistoryPointer>,
+    /// Oids referenced by a pointer at a reference tip (branch/tag/pr head).
+    ///
+    /// Mirrors only download the objects at their published tips, so callers
+    /// can treat a missing historical-only oid as expected policy rather than
+    /// data loss.
+    pub tip_oids: Vec<String>,
+    /// Commits visited.
+    pub commits: usize,
+    /// References inspected (symbolic `HEAD` excluded).
+    pub refs: usize,
+    /// Reference names outside the public namespaces (`heads`, `tags`, `pr`).
+    /// Their commits are still walked; callers may treat their presence as a
+    /// sign that an import or mirror publish was interrupted.
+    pub uncertain_refs: Vec<String>,
+    /// Ref/tree/commit problems that did not abort the walk.
+    pub errors: Vec<String>,
+    /// `true` when [`MAX_HISTORY_COMMITS`] stopped the walk early.
+    pub truncated: bool,
+}
+
+/// Reference inventory for safety checks that must not walk history.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefInventory {
+    /// Every reference name with a usable commit target.
+    pub refs: Vec<String>,
+    /// Names outside `refs/heads/`, `refs/tags/` and `refs/pr/`.
+    pub uncertain: Vec<String>,
+    /// References whose target is missing or does not peel to a commit.
+    pub broken: Vec<String>,
+}
+
+/// Peel a reference target to a commit, following annotated tags.
+fn commit_of(repo: &gix::Repository, target: ObjectId) -> Result<Option<ObjectId>, HfError> {
+    let Some(mut object) = repo.try_find_object(target).map_err(gix_error)? else {
+        return Ok(None);
+    };
+    match object.kind {
+        gix::objs::Kind::Commit => Ok(Some(target)),
+        gix::objs::Kind::Tag => match object.peel_to_kind(gix::objs::Kind::Commit) {
+            Ok(peeled) => Ok(Some(peeled.id)),
+            Err(_) => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn public_ref(name: &str) -> bool {
+    name.starts_with("refs/heads/")
+        || name.starts_with("refs/tags/")
+        || name.starts_with("refs/pr/")
+}
+
+/// Enumerate references without reading any tree.
+pub(crate) fn ref_inventory(repo: &gix::Repository) -> Result<RefInventory, HfError> {
+    let mut inventory = RefInventory::default();
+    let platform = repo.references().map_err(gix_error)?;
+    let iter = platform.all().map_err(gix_error)?;
+    for item in iter {
+        let mut reference = item.map_err(gix_error)?;
+        let name = reference.name().to_string();
+        if name == "HEAD" {
+            continue;
+        }
+        let target = match reference.peel_to_id() {
+            Ok(id) => Some(id.detach()),
+            Err(_) => reference.target().try_id().map(|id| id.to_owned()),
+        };
+        let Some(target) = target else {
+            inventory.broken.push(name.clone());
+            inventory.uncertain.push(name);
+            continue;
+        };
+        match commit_of(repo, target)? {
+            Some(_) => {
+                if !public_ref(&name) {
+                    inventory.uncertain.push(name.clone());
+                }
+                inventory.refs.push(name);
+            }
+            None => {
+                inventory.broken.push(name.clone());
+                inventory.uncertain.push(name);
+            }
+        }
+    }
+    inventory.refs.sort();
+    inventory.uncertain.sort();
+    inventory.uncertain.dedup();
+    inventory.broken.sort();
+    inventory.broken.dedup();
+    Ok(inventory)
+}
+
+/// Collect pointers below `tree`, caching parsed blobs by object id.
+fn collect_cached(
+    repo: &gix::Repository,
+    tree: &gix::Tree<'_>,
+    prefix: &str,
+    depth: usize,
+    cache: &mut HashMap<ObjectId, Option<LfsPointer>>,
+    out: &mut Vec<(String, LfsPointer)>,
+) -> Result<(), HfError> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(internal("scan lfs history", "directory nesting too deep"));
+    }
+    for item in tree.iter() {
+        let entry = item.map_err(gix_error)?;
+        let kind = entry.mode().kind();
+        let oid = entry.oid().to_owned();
+        let name = entry.filename().to_string();
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        match kind {
+            GitEntryKind::Tree => {
+                let subtree = repo.find_tree(oid).map_err(gix_error)?;
+                collect_cached(repo, &subtree, &path, depth + 1, cache, out)?;
+            }
+            GitEntryKind::Blob | GitEntryKind::BlobExecutable => {
+                let pointer = match cache.get(&oid) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let header = repo.find_header(oid).map_err(gix_error)?;
+                        let parsed = if header.size() > MAX_POINTER_LEN as u64 {
+                            None
+                        } else {
+                            let blob = repo.find_blob(oid).map_err(gix_error)?;
+                            LfsPointer::parse(&blob.data).ok()
+                        };
+                        cache.insert(oid, parsed.clone());
+                        parsed
+                    }
+                };
+                if let Some(pointer) = pointer {
+                    out.push((path, pointer));
+                }
+            }
+            GitEntryKind::Link | GitEntryKind::Commit => {}
+        }
+    }
+    Ok(())
+}
+
+/// Every LFS pointer reachable from every reference, walking full history.
+pub(crate) fn pointers_in_history(repo: &gix::Repository) -> Result<HistoryScan, HfError> {
+    let mut scan = HistoryScan::default();
+    let mut queue: VecDeque<ObjectId> = VecDeque::new();
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    let mut tip_commits: HashSet<ObjectId> = HashSet::new();
+    let mut tip_oids: BTreeSet<String> = BTreeSet::new();
+
+    let platform = repo.references().map_err(gix_error)?;
+    let iter = platform.all().map_err(gix_error)?;
+    for item in iter {
+        let mut reference = match item {
+            Ok(reference) => reference,
+            Err(err) => {
+                scan.errors.push(format!("reading a reference: {err}"));
+                continue;
+            }
+        };
+        let name = reference.name().to_string();
+        if name == "HEAD" {
+            continue;
+        }
+        scan.refs += 1;
+        if !public_ref(&name) {
+            scan.uncertain_refs.push(name.clone());
+        }
+        let target = match reference.peel_to_id() {
+            Ok(id) => Some(id.detach()),
+            Err(_) => reference.target().try_id().map(|id| id.to_owned()),
+        };
+        let Some(target) = target else {
+            scan.errors
+                .push(format!("reference {name} has no object target"));
+            continue;
+        };
+        match commit_of(repo, target) {
+            Ok(Some(commit)) => {
+                tip_commits.insert(commit);
+                if seen.insert(commit) {
+                    queue.push_back(commit);
+                }
+            }
+            Ok(None) => scan
+                .errors
+                .push(format!("reference {name} does not peel to a commit")),
+            Err(err) => scan.errors.push(format!("reference {name}: {err}")),
+        }
+    }
+
+    let mut merged: BTreeMap<meltingface_store::Oid, (u64, BTreeSet<String>)> = BTreeMap::new();
+    let mut cache: HashMap<ObjectId, Option<LfsPointer>> = HashMap::new();
+    while let Some(oid) = queue.pop_front() {
+        if scan.commits >= MAX_HISTORY_COMMITS {
+            scan.truncated = true;
+            break;
+        }
+        scan.commits += 1;
+        let commit = match repo.find_commit(oid) {
+            Ok(commit) => commit,
+            Err(err) => {
+                scan.errors.push(format!("commit {oid}: {err}"));
+                continue;
+            }
+        };
+        let tree = match commit.tree() {
+            Ok(tree) => tree,
+            Err(err) => {
+                scan.errors.push(format!("commit {oid} tree: {err}"));
+                continue;
+            }
+        };
+        let mut found = Vec::new();
+        if let Err(err) = collect_cached(repo, &tree, "", 0, &mut cache, &mut found) {
+            scan.errors.push(format!("commit {oid} tree walk: {err}"));
+        }
+        drop(tree);
+        let is_tip = tip_commits.contains(&oid);
+        for (path, pointer) in found {
+            if is_tip {
+                tip_oids.insert(pointer.oid().as_str().to_owned());
+            }
+            let entry = merged
+                .entry(pointer.oid().clone())
+                .or_insert_with(|| (pointer.size(), BTreeSet::new()));
+            entry.1.insert(path);
+        }
+        for parent in commit.parent_ids() {
+            let parent = parent.detach();
+            if seen.insert(parent) {
+                queue.push_back(parent);
+            }
+        }
+    }
+
+    scan.uncertain_refs.sort();
+    scan.uncertain_refs.dedup();
+    scan.errors.sort();
+    scan.errors.dedup();
+    scan.tip_oids = tip_oids.into_iter().collect();
+    scan.pointers = merged
+        .into_iter()
+        .map(|(oid, (size, paths))| HistoryPointer {
+            oid: oid.as_str().to_owned(),
+            size,
+            paths: paths.into_iter().collect(),
+        })
+        .collect();
+    Ok(scan)
 }

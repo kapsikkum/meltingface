@@ -408,6 +408,22 @@ impl GitRepo {
             .await
     }
 
+    /// Every LFS pointer reachable from every reference, including history.
+    ///
+    /// Mirrors only fetch the LFS objects referenced by their published tips,
+    /// so this walks the whole commit graph reachable from the refs that are
+    /// actually present. The result deduplicates by oid and carries every path
+    /// that mentioned it; `truncated`/`errors` mean the scan is incomplete and
+    /// callers must not draw safety conclusions from it.
+    pub async fn lfs_pointers_in_history(&self) -> Result<crate::lfs::HistoryScan, HfError> {
+        self.with_repo(crate::lfs::pointers_in_history).await
+    }
+
+    /// Reference names and their health, without reading trees or history.
+    pub async fn ref_inventory(&self) -> Result<crate::lfs::RefInventory, HfError> {
+        self.with_repo(crate::lfs::ref_inventory).await
+    }
+
     /// Create a commit builder on top of `parent` (`None` for an initial
     /// commit).
     pub fn commit_builder(&self, parent: Option<&str>) -> crate::CommitBuilder {

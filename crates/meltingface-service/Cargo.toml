@@ -16,6 +16,7 @@ meltingface-xet = { path = "../meltingface-xet" }
 anyhow.workspace = true
 futures.workspace = true
 hex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
@@ -49,6 +50,7 @@ serde_norway = "0.9.42"
 
 [dev-dependencies]
 axum.workspace = true
+bytes.workspace = true
 hex.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

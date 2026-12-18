@@ -200,6 +200,18 @@ impl Db {
         Ok(job)
     }
 
+    /// Every queued or running job, oldest first. Read-only inventory for GC.
+    pub async fn active_jobs(&self) -> Result<Vec<Job>> {
+        let sql = format!(
+            "SELECT {JOB_COLUMNS} FROM jobs
+             WHERE state IN ('queued', 'running') ORDER BY id"
+        );
+        let jobs = sqlx::query_as::<_, Job>(&sql)
+            .fetch_all(self.read_pool())
+            .await?;
+        Ok(jobs)
+    }
+
     /// Extend the lease of a running job; `false` when it is no longer running.
     pub async fn renew_job_lease(&self, id: i64, lease_secs: i64) -> Result<bool> {
         let rows =

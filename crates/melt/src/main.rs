@@ -1,6 +1,7 @@
 //! `melt` — meltingface command line and server entry point.
 
 mod mirror_cmd;
+mod storage_cmd;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,9 +21,6 @@ use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 mod admin;
-
-/// Exit code used by subcommands that are not implemented yet.
-const NOT_IMPLEMENTED: u8 = 2;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -45,10 +43,14 @@ enum Command {
     Admin(admin::AdminArgs),
     /// Manage upstream mirrors.
     Mirror(mirror_cmd::MirrorArgs),
-    /// Sweep unreferenced blobs.
-    Gc,
-    /// Verify blob hashes and pointers.
-    Fsck,
+    /// Report unreferenced blobs and Xet staging that are safe to delete (dry run).
+    Gc(storage_cmd::GcArgs),
+    /// Verify blob hashes, sizes, and reachable LFS pointers.
+    Fsck(storage_cmd::FsckArgs),
+    /// Snapshot the data directory while the server is stopped.
+    Backup(storage_cmd::BackupArgs),
+    /// Restore a snapshot into a fresh data directory.
+    Restore(storage_cmd::RestoreArgs),
 }
 
 #[derive(Debug, Args)]
@@ -104,8 +106,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Import(args) => import(args).await,
         Command::Admin(args) => admin::run(args).await,
         Command::Mirror(args) => mirror_cmd::run(args).await,
-        Command::Gc => not_implemented("gc"),
-        Command::Fsck => not_implemented("fsck"),
+        Command::Gc(args) => storage_cmd::gc(args).await,
+        Command::Fsck(args) => storage_cmd::fsck(args).await,
+        Command::Backup(args) => storage_cmd::backup(args).await,
+        Command::Restore(args) => storage_cmd::restore(args).await,
     }
 }
 
@@ -210,11 +214,6 @@ async fn import(args: ImportArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn not_implemented(name: &str) -> anyhow::Result<()> {
-    eprintln!("not implemented: melt {name}");
-    std::process::exit(i32::from(NOT_IMPLEMENTED));
-}
-
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
@@ -298,9 +297,9 @@ mod tests {
     }
 
     #[test]
-    fn stubs_parse() {
+    fn storage_commands_parse() {
         for name in ["gc", "fsck"] {
-            Cli::try_parse_from(["melt", name]).expect("parse stub");
+            Cli::try_parse_from(["melt", name, "--data-dir", "/srv/melt"]).expect("parse storage");
         }
     }
 

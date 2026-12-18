@@ -241,43 +241,31 @@ Behaviour worth knowing before pointing this at a large repo:
 
 ## Backups and restore
 
+The full procedure, verification steps, and the `melt backup`/`melt restore`
+commands are in [`docs/storage.md`](storage.md). Keep `secret.key` with the
+snapshot: losing it invalidates signed LFS upload URLs and Xet tokens.
+
 State lives in `dataDir`:
 
 - `meltingface.db` (SQLite, WAL) — users, repos, LFS pointers, refs.
+- `secret.key` — HMAC secret for signed LFS URLs and Xet tokens.
 - `repos/` — bare git repositories.
 - `blobs/` — content-addressed LFS blobs, immutable.
 - `xet/` — Xet CAS (M3), regenerable except for in-flight uploads.
 
-Pause writes during the backup so the database snapshot and repository refs
-agree. The example assumes the default SQLite path, a mounted backup destination,
-and `sqlite3` and `rsync` on the host:
+Stop `meltingface` first so the database snapshot and the refs agree. Then:
 
 ```sh
-stamp=$(date +%Y%m%d-%H%M%S)
-sudo install -d -m 0750 -o meltingface -g meltingface /var/lib/meltingface/backup
-sudo -u meltingface sqlite3 /var/lib/meltingface/meltingface.db \
-  "VACUUM INTO '/var/lib/meltingface/backup/$stamp.db'"
-sudo install -d -m 0700 "/backup/meltingface/snapshots/$stamp"
-sudo install -m 0600 "/var/lib/meltingface/backup/$stamp.db" \
-  "/backup/meltingface/snapshots/$stamp/meltingface.db"
-sudo rsync -a /var/lib/meltingface/repos/ "/backup/meltingface/snapshots/$stamp/repos/"
-sudo rsync -a /var/lib/meltingface/blobs/ /backup/meltingface/blobs/
+sudo -u meltingface melt backup --data-dir /var/lib/meltingface \
+  --to "/backup/meltingface/$(date +%Y%m%d-%H%M%S)"
 ```
 
-Protect the backup destination like the live data directory. Blobs are immutable
-and named by hash, so subsequent copies are incremental. Do not copy a live
-`*.db`/`*.db-wal` pair by hand; `VACUUM INTO` yields a consistent single file.
-
-Restore:
-
-1. `systemctl stop meltingface`
-2. Restore into a clean `dataDir`: copy `repos/` and `meltingface.db` from the
-   same completed snapshot, and copy the shared `blobs/` tree. Do not carry over
-   stale WAL or SHM files.
-3. `chown -R meltingface:meltingface <dataDir>`
-4. `systemctl start meltingface`; it re-runs migrations on open.
-5. Spot-check with an authenticated request to `/api/whoami-v2` and a client
-   download.
+`melt backup` uses `VACUUM INTO`, copies `repos/`, `blobs/`, `xet/` and
+`secret.key`, and writes a manifest with the database and secret hashes. Restore
+into a fresh directory with `melt restore --from <snapshot> --data-dir <new>`,
+verify with `melt fsck --verify all`, then `chown -R meltingface:meltingface`
+and start the service. [`docs/storage.md`](storage.md) has the full procedure,
+the verification rules and the edge cases.
 
 ## Hardening and caveats
 
