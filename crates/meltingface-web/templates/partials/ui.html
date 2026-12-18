@@ -2,7 +2,7 @@
 <article class="repo-card">
   <div class="repo-card-title">
     <a class="repo-card-name" href="{{ row.url }}">{% if let Some(owner) = row.owner %}<span class="owner">{{ owner }}/</span>{% endif %}{{ row.name }}</a>
-    <span class="pill">{{ row.kind }}</span>
+    <span class="repo-kind">{{ row.kind }}</span>
     {% if row.private %}<span class="pill pill-muted">private</span>{% endif %}
     {% if row.gated %}<span class="pill pill-muted">gated</span>{% endif %}
     {% if row.disabled %}<span class="pill pill-warn">disabled</span>{% endif %}
@@ -10,7 +10,7 @@
   {% if let Some(description) = row.description %}<p class="repo-card-desc">{{ description }}</p>{% endif %}
   <div class="repo-card-meta">
     {% for badge in row.badges %}<a class="tag" href="/search?tag={{ badge|urlencode }}">{{ badge }}</a>{% endfor %}
-    <span class="muted">updated {{ row.updated }}</span>
+    <span class="repo-updated">Updated {{ row.updated }}</span>
   </div>
 </article>
 {% endmacro %}
@@ -30,7 +30,7 @@
   <div class="repo-title">
     <h1>{% if let Some(owner) = repo.owner %}<a href="/users/{{ owner }}">{{ owner }}</a><span class="slash">/</span>{% endif %}{{ repo.name }}</h1>
     <div class="repo-flags">
-      <span class="pill">{{ repo.kind }}</span>
+      <span class="repo-kind">{{ repo.kind }}</span>
       {% if repo.private %}<span class="pill pill-muted">private</span>{% endif %}
       {% if repo.gated %}<span class="pill pill-muted">gated</span>{% endif %}
       {% if repo.disabled %}<span class="pill pill-warn">disabled</span>{% endif %}

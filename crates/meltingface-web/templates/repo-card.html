@@ -16,8 +16,8 @@
         {% if let Some(license) = license %}<dt>License</dt><dd>{{ license }}</dd>{% endif %}
         {% if let Some(pipeline) = pipeline %}<dt>Pipeline</dt><dd><a href="/search?tag={{ pipeline|urlencode }}">{{ pipeline }}</a></dd>{% endif %}
         {% if let Some(library) = library %}<dt>Library</dt><dd><a href="/search?tag={{ library|urlencode }}">{{ library }}</a></dd>{% endif %}
-        <dt>Downloads</dt><dd>{{ downloads }}</dd>
-        <dt>Updated</dt><dd>{{ updated }}</dd>
+        <dt>Downloads</dt><dd class="repo-value">{{ downloads }}</dd>
+        <dt>Updated</dt><dd class="repo-value">{{ updated }}</dd>
       </dl>
       {% if !tags.is_empty() %}
       <h3>Tags</h3>
@@ -27,19 +27,29 @@
       {% endif %}
     </section>
 
-    <section class="panel">
+    <section class="panel repo-usage">
       <h2>Use this repository</h2>
-      <h3>hf CLI</h3>
-      <pre class="code">{{ cli }}</pre>
-      <h3>hf CLI without Xet</h3>
-      <p class="muted small">For clients that have not been validated against this hub's Xet ingest.</p>
-      <pre class="code">{{ xet }}</pre>
-      <h3>huggingface-cli</h3>
-      <pre class="code">{{ legacy }}</pre>
-      <h3>Python</h3>
-      <pre class="code">{{ python }}</pre>
-      <h3>git</h3>
-      <pre class="code">{{ clone }}</pre>
+      <div class="repo-usage-cmd repo-usage-primary">
+        <h3>hf CLI</h3>
+        <pre class="code" tabindex="0">{{ cli }}</pre>
+      </div>
+      <div class="repo-usage-cmd">
+        <h3>hf CLI without Xet</h3>
+        <p class="muted small">For clients that have not been validated against this hub's Xet ingest.</p>
+        <pre class="code" tabindex="0">{{ xet }}</pre>
+      </div>
+      <div class="repo-usage-cmd">
+        <h3>huggingface-cli</h3>
+        <pre class="code" tabindex="0">{{ legacy }}</pre>
+      </div>
+      <div class="repo-usage-cmd">
+        <h3>Python</h3>
+        <pre class="code" tabindex="0">{{ python }}</pre>
+      </div>
+      <div class="repo-usage-cmd">
+        <h3>git</h3>
+        <pre class="code" tabindex="0">{{ clone }}</pre>
+      </div>
     </section>
   </aside>
 </div>

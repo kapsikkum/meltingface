@@ -16,13 +16,12 @@
 
 <section class="panel">
   <div class="panel-head">
-    <h2>Trending</h2>
-    <span class="muted">most downloads, newest first</span>
+    <h2>Latest updates</h2>
   </div>
   {% if trending.is_empty() %}
-  <p class="empty">Nothing has been downloaded yet.</p>
+  <p class="empty">No repositories yet</p>
   {% else %}
-  <div class="repo-list">
+  <div class="repo-list repo-list-ruled">
     {% for row in trending %}{% call ui::repo_card(row) %}{% endfor %}
   </div>
   {% endif %}
@@ -37,7 +36,7 @@
     {% if models.is_empty() %}
     <p class="empty">No models yet.{% if !ctx.actor.is_anonymous() %} <a href="/new">Create one</a> or push with git.{% endif %}</p>
     {% else %}
-    <div class="repo-list">
+    <div class="repo-list repo-list-ruled">
       {% for row in models %}{% call ui::repo_card(row) %}{% endfor %}
     </div>
     {% endif %}
@@ -51,7 +50,7 @@
     {% if datasets.is_empty() %}
     <p class="empty">No datasets yet.</p>
     {% else %}
-    <div class="repo-list">
+    <div class="repo-list repo-list-ruled">
       {% for row in datasets %}{% call ui::repo_card(row) %}{% endfor %}
     </div>
     {% endif %}
