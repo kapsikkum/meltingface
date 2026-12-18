@@ -45,6 +45,10 @@ pub struct Config {
     pub storage_reserve_bytes: u64,
     /// Advertise native Xet downloads for verified, locally ingested files.
     pub xet_reads_enabled: bool,
+    /// Serve the read-only MCP endpoint.
+    pub mcp_enabled: bool,
+    /// Exact HTTP(S) origins accepted if an MCP request includes `Origin`.
+    pub mcp_allowed_origins: Vec<String>,
 }
 
 impl Default for Config {
@@ -64,6 +68,8 @@ impl Default for Config {
             mirror_concurrency: 4,
             storage_reserve_bytes: 0,
             xet_reads_enabled: false,
+            mcp_enabled: false,
+            mcp_allowed_origins: Vec::new(),
         }
     }
 }
@@ -118,6 +124,8 @@ mod tests {
         assert_eq!(cfg.mirror_concurrency, 4);
         assert_eq!(cfg.storage_reserve_bytes, 0);
         assert!(!cfg.xet_reads_enabled);
+        assert!(!cfg.mcp_enabled);
+        assert!(cfg.mcp_allowed_origins.is_empty());
         assert_eq!(cfg.public_url, None);
         assert_eq!(
             cfg.database_url(),
@@ -147,6 +155,8 @@ allow_registration = true
 mirror_concurrency = 16
 storage_reserve_bytes = 1073741824
 xet_reads_enabled = true
+mcp_enabled = true
+mcp_allowed_origins = ["https://hf.example.com"]
 upstream_allowlist = ["https://huggingface.co", "https://hf.example.net"]
 
 [upstream_token_env]
@@ -164,6 +174,8 @@ upstream_allowlist = ["https://huggingface.co", "https://hf.example.net"]
         assert_eq!(cfg.mirror_concurrency, 16);
         assert_eq!(cfg.storage_reserve_bytes, 1_073_741_824);
         assert!(cfg.xet_reads_enabled);
+        assert!(cfg.mcp_enabled);
+        assert_eq!(cfg.mcp_allowed_origins, ["https://hf.example.com"]);
         assert_eq!(cfg.upstream_allowlist.len(), 2);
         assert_eq!(cfg.upstream_token_env["https://huggingface.co"], "HF_TOKEN");
         assert_eq!(

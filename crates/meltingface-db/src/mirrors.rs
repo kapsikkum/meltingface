@@ -114,6 +114,18 @@ impl NewMirror {
 }
 
 impl Db {
+    /// Minimal status for an already authorized local repo. No upstream or job data.
+    pub async fn mirror_status_by_repo(
+        &self,
+        repo_id: &str,
+    ) -> Result<Option<(String, Option<i64>)>> {
+        let status = sqlx::query_as("SELECT state, last_sync_at FROM mirrors WHERE repo_id = ?")
+            .bind(repo_id)
+            .fetch_optional(self.read_pool())
+            .await?;
+        Ok(status)
+    }
+
     /// Create a mirror row. [`DbError::Conflict`] when the repo already has one.
     pub async fn create_mirror(&self, new: &NewMirror) -> Result<Mirror> {
         let mut conn = self.write_pool().acquire().await?;

@@ -17,6 +17,7 @@ pub mod error;
 pub mod git_http;
 pub mod lfs;
 pub mod list;
+mod mcp;
 pub mod paths_info;
 pub mod preupload;
 pub mod refs;
@@ -33,4 +34,5 @@ mod xet_read;
 
 pub use app::router;
 pub use error::ApiError;
+pub use mcp::MCP_PATH;
 pub use state::AppState;

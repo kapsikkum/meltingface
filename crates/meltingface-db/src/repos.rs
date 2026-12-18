@@ -339,8 +339,45 @@ impl Db {
     /// their owner, org members, collaborators, and admins. Admins also see
     /// disabled repos.
     pub async fn list_repos(&self, viewer: RepoViewer, filter: &RepoFilter) -> Result<Vec<Repo>> {
+        self.list_repos_inner(viewer, filter, false).await
+    }
+
+    /// Search readable repo IDs only. Unlike the Hub listing, this neither
+    /// includes inaccessible gated repos nor matches or loads card metadata.
+    pub async fn search_readable_repo_ids(
+        &self,
+        viewer: RepoViewer,
+        repo_type: Option<RepoType>,
+        search: &str,
+        limit: i64,
+    ) -> Result<Vec<Repo>> {
+        if escape_fts_query(search).is_none() {
+            return Ok(Vec::new());
+        }
+        let filter = RepoFilter {
+            repo_type,
+            search: Some(search.to_owned()),
+            sort: RepoSort::LastModified,
+            limit,
+            ..RepoFilter::default()
+        };
+        self.list_repos_inner(viewer, &filter, true).await
+    }
+
+    async fn list_repos_inner(
+        &self,
+        viewer: RepoViewer,
+        filter: &RepoFilter,
+        readable_ids_only: bool,
+    ) -> Result<Vec<Repo>> {
         let mut qb = QueryBuilder::<Sqlite>::new("SELECT ");
-        qb.push(REPO_COLUMNS_QUALIFIED);
+        qb.push(if readable_ids_only {
+            r#"r.id, r."type", r.namespace, r.name, r.private, r.gated, r.disabled,
+               r.created_at, r.updated_at, r.default_branch, r.mirror_id, NULL AS card_data,
+               '[]' AS tags, NULL AS pipeline_tag, NULL AS library_name, r.downloads, r.likes"#
+        } else {
+            REPO_COLUMNS_QUALIFIED
+        });
         qb.push(" FROM repos r");
 
         let match_query = filter.search.as_deref().and_then(escape_fts_query);
@@ -352,6 +389,11 @@ impl Db {
         qb.push(" WHERE 1 = 1");
 
         if let Some(query) = match_query {
+            let query = if readable_ids_only {
+                format!("full_id : ({query})")
+            } else {
+                query
+            };
             qb.push(" AND repos_fts MATCH ").push_bind(query);
         }
 
@@ -359,10 +401,13 @@ impl Db {
             qb.push(" AND r.disabled = 0");
         }
 
-        // Visibility: `private = 0`, or an explicit relation to the repo.
-        // Site admins see everything.
+        // HF lists public gated metadata. Readable-ID search requires the
+        // explicit grant used by the shared read authorization gate, before LIMIT.
         if !viewer.is_admin {
             qb.push(" AND (r.private = 0");
+            if readable_ids_only {
+                qb.push(" AND r.gated = 0");
+            }
             if let Some(user_id) = viewer.user_id {
                 qb.push(
                     r#" OR EXISTS (SELECT 1 FROM namespaces vns

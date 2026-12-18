@@ -198,6 +198,9 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .layer(TraceLayer::new_for_http().make_span_with(
             |request: &axum::http::Request<axum::body::Body>| {
+                if request.uri().path() == meltingface_api::MCP_PATH {
+                    return tracing::debug_span!("mcp_http_request");
+                }
                 // Signed storage URLs (including Xet fetch grants) have bearer
                 // credentials in the query string. Never put them in logs.
                 tracing::debug_span!("request", method = %request.method(),

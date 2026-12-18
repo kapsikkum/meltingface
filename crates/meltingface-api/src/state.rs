@@ -6,6 +6,8 @@ use meltingface_auth::AuthConfig;
 use meltingface_service::push_check::PushHook;
 use meltingface_service::Hub;
 
+use crate::mcp::Limits;
+
 /// Everything a handler needs that is not derived from the request.
 #[derive(Clone)]
 pub struct AppState {
@@ -17,6 +19,8 @@ pub struct AppState {
     pub auth: AuthConfig,
     /// Server-owned pre-receive hook. Without one, Git writes are disabled.
     pub push_hook: Option<Arc<PushHook>>,
+    /// Shared budget for MCP requests, including slow or unauthenticated clients.
+    pub(crate) mcp_limits: Arc<Limits>,
 }
 
 impl AppState {
@@ -31,6 +35,7 @@ impl AppState {
             public_url,
             auth,
             push_hook: None,
+            mcp_limits: Arc::new(Limits::default()),
         }
     }
 
