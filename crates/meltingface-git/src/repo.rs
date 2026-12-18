@@ -184,6 +184,36 @@ impl GitRepo {
             .await
     }
 
+    /// Read regular file paths and blob IDs directly from an exact commit's trees.
+    /// Does not resolve refs or open blobs. Returns an error, not a partial
+    /// inventory, when paths are not UTF-8 or the tree exceeds the budget.
+    pub async fn file_oids_at_commit(
+        &self,
+        sha: &str,
+        max_entries: usize,
+        max_path_bytes: usize,
+    ) -> Result<BTreeMap<String, String>, HfError> {
+        if !is_sha1_hex(sha) {
+            return Err(HfError::RevisionNotFound);
+        }
+        let oid = ObjectId::from_hex(sha.as_bytes()).map_err(|_| HfError::RevisionNotFound)?;
+        self.with_repo(move |repo| {
+            let tree = repo
+                .find_commit(oid)
+                .map_err(gix_error)?
+                .tree()
+                .map_err(gix_error)?;
+            let mut files = FileOids {
+                entries_left: max_entries,
+                path_bytes_left: max_path_bytes,
+                paths: BTreeMap::new(),
+            };
+            files.walk(repo, &tree, "", 0)?;
+            Ok(files.paths)
+        })
+        .await
+    }
+
     /// Look up a single path in `rev`.
     pub async fn get_entry(&self, rev: &str, path: &str) -> Result<TreeEntry, HfError> {
         let rev = rev.to_owned();
@@ -666,6 +696,54 @@ fn make_tree_entry(
 /// Trees nested deeper than this are not walked, to bound recursion on
 /// hostile repositories.
 pub(crate) const MAX_WALK_DEPTH: usize = 512;
+
+struct FileOids {
+    entries_left: usize,
+    path_bytes_left: usize,
+    paths: BTreeMap<String, String>,
+}
+
+impl FileOids {
+    fn walk(
+        &mut self,
+        repo: &gix::Repository,
+        tree: &gix::Tree<'_>,
+        prefix: &str,
+        depth: usize,
+    ) -> Result<(), HfError> {
+        let too_large = || HfError::BadRequest("published tree exceeds inventory limits".into());
+        if depth > MAX_WALK_DEPTH {
+            return Err(too_large());
+        }
+        for entry in tree.iter() {
+            self.entries_left = self.entries_left.checked_sub(1).ok_or_else(too_large)?;
+            let entry = entry.map_err(gix_error)?;
+            let kind = kind_from_git(entry.mode().kind());
+            if !matches!(kind, EntryKind::Directory | EntryKind::File) {
+                continue;
+            }
+            let name = std::str::from_utf8(entry.filename().as_ref())
+                .map_err(|_| HfError::BadRequest("published tree path is not UTF-8".into()))?;
+            let path_len = prefix.len() + usize::from(!prefix.is_empty()) + name.len();
+            self.path_bytes_left = self
+                .path_bytes_left
+                .checked_sub(path_len)
+                .ok_or_else(too_large)?;
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if kind == EntryKind::Directory {
+                let subtree = repo.find_tree(entry.oid()).map_err(gix_error)?;
+                self.walk(repo, &subtree, &path, depth + 1)?;
+            } else if self.paths.insert(path, entry.oid().to_string()).is_some() {
+                return Err(HfError::BadRequest("duplicate published tree path".into()));
+            }
+        }
+        Ok(())
+    }
+}
 
 fn walk_tree(
     repo: &gix::Repository,

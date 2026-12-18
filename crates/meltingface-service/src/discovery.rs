@@ -6,6 +6,8 @@ use url::Url;
 
 use crate::{mirror, Hub};
 
+pub use meltingface_mirror::SEARCH_LIMIT;
+
 /// Safe status for display. Never includes response bodies, URLs or credentials.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unavailable {

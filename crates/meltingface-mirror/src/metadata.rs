@@ -4,15 +4,17 @@
 use std::time::Duration;
 
 use meltingface_core::{RepoId, RepoType, Revision};
+use reqwest::header::{HeaderMap, CONTENT_RANGE, LINK};
 use reqwest::{StatusCode, Url};
 use secrecy::ExposeSecret;
 use serde::{de::DeserializeOwned, Deserialize};
 
 use crate::client::retry_after;
-use crate::{Gated, MirrorError, MirrorResult, RepoSibling, UpstreamClient};
+use crate::{MirrorError, MirrorResult, RepoSibling, UpstreamClient};
 
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(5);
-const SEARCH_LIMIT: usize = 20;
+/// Maximum number of results shown per repository type from the first page.
+pub const SEARCH_LIMIT: usize = 20;
 const SEARCH_BYTES: usize = 256 * 1024;
 const FILE_METADATA_BYTES: usize = 4 * 1024 * 1024;
 
@@ -22,7 +24,7 @@ struct SearchHit {
     #[serde(rename = "modelId")]
     model_id: Option<String>,
     private: Option<bool>,
-    gated: Option<Gated>,
+    gated: Option<serde_json::Value>,
     disabled: Option<bool>,
 }
 
@@ -39,6 +41,7 @@ impl UpstreamClient {
         {
             let mut query = url.query_pairs_mut();
             query.append_pair("limit", &SEARCH_LIMIT.to_string());
+            query.append_pair("gated", "false");
             if !search.is_empty() {
                 query.append_pair("search", search);
             }
@@ -49,13 +52,13 @@ impl UpstreamClient {
                 query.append_pair("expand", field);
             }
         }
-        let hits: Vec<SearchHit> = self.get_metadata(url, false, SEARCH_BYTES).await?;
+        let hits: Vec<SearchHit> = self.get_metadata(url, false, SEARCH_BYTES, false).await?;
         let mut seen = std::collections::HashSet::new();
         Ok(hits
             .into_iter()
             .filter(|hit| {
                 hit.private == Some(false)
-                    && hit.gated == Some(Gated::No)
+                    && hit.gated == Some(serde_json::Value::Bool(false))
                     && hit.disabled == Some(false)
             })
             .filter_map(|hit| RepoId::parse(&hit.id.or(hit.model_id)?).ok())
@@ -72,11 +75,15 @@ impl UpstreamClient {
         }
         let mut url = self.api_url(kind, repo, &[])?;
         url.query_pairs_mut().append_pair("expand", "sha");
-        let tip: Tip = self.get_metadata(url, true, SEARCH_BYTES).await?;
-        if !valid_git_oid(&tip.sha) || self.contains_token(&tip.sha) {
+        let tip: Tip = self.get_metadata(url, true, SEARCH_BYTES, true).await?;
+        if !valid_git_oid(&tip.sha) {
             return Err(invalid_metadata());
         }
-        Ok(tip.sha.to_ascii_lowercase())
+        let sha = tip.sha.to_ascii_lowercase();
+        if self.contains_token(&sha) {
+            return Err(invalid_metadata());
+        }
+        Ok(sha)
     }
 
     /// File metadata for a pinned SHA. Missing metadata must not look like
@@ -98,7 +105,9 @@ impl UpstreamClient {
         let revision = Revision::new(commit).map_err(|_| invalid_metadata())?;
         let mut url = self.api_url(kind, repo, &["revision", revision.as_str()])?;
         url.query_pairs_mut().append_pair("blobs", "true");
-        let files: Files = self.get_metadata(url, true, FILE_METADATA_BYTES).await?;
+        let files: Files = self
+            .get_metadata(url, true, FILE_METADATA_BYTES, true)
+            .await?;
         if !files.sha.eq_ignore_ascii_case(commit)
             || files.siblings.iter().any(|file| {
                 !file.blob_id.as_deref().is_some_and(valid_git_oid)
@@ -124,6 +133,7 @@ impl UpstreamClient {
         url: Url,
         authorized: bool,
         limit: usize,
+        complete: bool,
     ) -> MirrorResult<T> {
         let cfg = self.config();
         if !cfg.is_base_origin(&url)
@@ -154,7 +164,8 @@ impl UpstreamClient {
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
                     MirrorError::RateLimited {
                         url,
-                        retry_after: retry_after(response.headers()),
+                        retry_after: retry_after(response.headers())
+                            .or_else(|| hub_rate_limit_reset(response.headers())),
                     }
                 }
                 _ => MirrorError::Status {
@@ -163,6 +174,14 @@ impl UpstreamClient {
                     body: String::new(),
                 },
             });
+        }
+        // Repo info is not a paginated API. Never interpret a partial response
+        // as a complete file list; discovery, in contrast, uses only page one.
+        if status != StatusCode::OK
+            || response.headers().contains_key(CONTENT_RANGE)
+            || (complete && response.headers().contains_key(LINK))
+        {
+            return Err(invalid_metadata());
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|err| err.without_url())? {
@@ -173,6 +192,28 @@ impl UpstreamClient {
         }
         serde_json::from_slice(&bytes).map_err(|_| invalid_metadata())
     }
+}
+
+// The Hub sends `RateLimit: "api";r=0;t=<seconds>` on 429. This is only a
+// display hint; interactive metadata requests do not retry or sleep.
+fn hub_rate_limit_reset(headers: &HeaderMap) -> Option<Duration> {
+    let mut parts = headers.get("ratelimit")?.to_str().ok()?.split(';');
+    if parts.next()?.trim() != "\"api\"" {
+        return None;
+    }
+    let mut remaining = None;
+    let mut seconds = None;
+    for part in parts {
+        let (key, value) = part.split_once('=')?;
+        match key.trim() {
+            "r" => remaining = value.trim().parse::<u64>().ok(),
+            "t" => seconds = value.trim().parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    (remaining == Some(0))
+        .then_some(seconds?)
+        .map(|secs| Duration::from_secs(secs.min(3600)))
 }
 
 fn valid_git_oid(oid: &str) -> bool {

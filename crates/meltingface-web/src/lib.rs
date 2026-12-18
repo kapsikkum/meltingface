@@ -20,6 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use meltingface_api::{app::ResolveSessionActor, route::Route, AppState};
 use rust_embed::RustEmbed;
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use tower_sessions::{
     cookie::SameSite, session::Expiry, ExpiredDeletion, Session, SessionManagerLayer,
@@ -32,11 +33,13 @@ use crate::views::{Context, WebError};
 
 const COOKIE: &str = "melt_session";
 const FORM_LIMIT: usize = 8 * 1024;
+const METADATA_CONCURRENCY: usize = 4;
 
 #[derive(Clone)]
 pub(crate) struct WebState {
     pub app: Arc<AppState>,
     pub login: Arc<LoginLimits>,
+    pub metadata_checks: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -76,6 +79,7 @@ pub async fn router(app: Arc<AppState>) -> anyhow::Result<Router> {
     let state = WebState {
         app: Arc::clone(&app),
         login: Arc::new(LoginLimits::default()),
+        metadata_checks: Arc::new(Semaphore::new(METADATA_CONCURRENCY)),
     };
     let api = meltingface_api::router(app);
     let ui = Router::new()

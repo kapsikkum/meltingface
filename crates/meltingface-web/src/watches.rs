@@ -1,6 +1,6 @@
 use askama::Template;
 use axum::extract::Request;
-use axum::http::Method;
+use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use meltingface_db::Mirror;
 use meltingface_service::{db_error, watches};
@@ -118,6 +118,12 @@ pub(crate) async fn page(
             .await
             .map_err(db_error)?
             .ok_or_else(WebError::not_found)?;
+        let _permit = state.metadata_checks.try_acquire().map_err(|_| {
+            WebError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Upstream checks are busy. Try again in a moment.".into(),
+            )
+        })?;
         let watch = watches::compare(hub, &mirror).await?;
         Some(CheckView::new(mirror, watch))
     } else {

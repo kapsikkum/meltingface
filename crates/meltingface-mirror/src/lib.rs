@@ -33,6 +33,8 @@ pub mod net;
 pub mod plan;
 pub mod upstream;
 
+pub use metadata::SEARCH_LIMIT;
+
 #[cfg(test)]
 mod testutil;
 

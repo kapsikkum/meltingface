@@ -24,6 +24,13 @@ pub(crate) async fn search(
     text: &str,
     tag: &str,
 ) -> Result<Vec<RemoteGroup>, WebError> {
+    let Ok(_permit) = state.metadata_checks.try_acquire() else {
+        return Ok(vec![RemoteGroup {
+            kind: "Upstream search",
+            rows: Vec::new(),
+            warning: Some("Upstream checks are busy. Try again in a moment.".into()),
+        }]);
+    };
     Ok(
         discovery::search_public(&state.app.hub, endpoint, kind, text, tag)
             .await?

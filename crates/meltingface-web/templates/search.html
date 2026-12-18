@@ -51,7 +51,7 @@
 {% if !remote.is_empty() %}
 <section class="panel">
   <div class="panel-head"><h2>Remote results</h2></div>
-  <p class="muted watch-path">From {{ filters.upstream }}. These are upstream listings, not local copies.</p>
+  <p class="muted watch-path">From {{ filters.upstream }}. Showing up to {{ remote_limit }} public matches per type from the first upstream page. These are not local copies.</p>
   {% for group in remote %}
   <h3>{{ group.kind }}</h3>
   {% if let Some(warning) = group.warning %}

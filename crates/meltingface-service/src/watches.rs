@@ -3,11 +3,12 @@
 
 use std::collections::BTreeMap;
 
+use crate::{db_error, discovery, Hub};
 use meltingface_core::{HfError, RepoId};
 use meltingface_db::Mirror;
-use meltingface_git::EntryKind;
 
-use crate::{db_error, discovery, Hub};
+const MAX_LOCAL_ENTRIES: usize = 100_000;
+const MAX_LOCAL_PATH_BYTES: usize = 8 * 1024 * 1024;
 
 /// End state of a check. A matching SHA does not need a file metadata request.
 pub enum Comparison {
@@ -88,14 +89,12 @@ async fn compare_tip(
     let Ok(git) = hub.open_git(&repo) else {
         return Ok(Comparison::PublishedTreeUnavailable);
     };
-    let Ok(entries) = git.list_tree(published, "", true).await else {
+    let Ok(local) = git
+        .file_oids_at_commit(published, MAX_LOCAL_ENTRIES, MAX_LOCAL_PATH_BYTES)
+        .await
+    else {
         return Ok(Comparison::PublishedTreeUnavailable);
     };
-    let local = entries
-        .into_iter()
-        .filter(|entry| entry.kind == EntryKind::File)
-        .map(|entry| (entry.path, entry.blob_oid))
-        .collect();
 
     let files = client
         .files_at_commit(kind, &upstream_id, sha)

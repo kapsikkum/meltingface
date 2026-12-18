@@ -1,6 +1,6 @@
 use askama::Template;
 use axum::extract::Request;
-use axum::http::Method;
+use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use meltingface_core::RepoType;
 use meltingface_db::{Repo, RepoFilter, RepoSort, RepoViewer};
@@ -153,6 +153,7 @@ struct Search<'a> {
     pager: Pager,
     endpoints: Vec<Endpoint<'a>>,
     remote: Vec<RemoteGroup>,
+    remote_limit: usize,
 }
 
 struct Endpoint<'a> {
@@ -172,6 +173,18 @@ pub(crate) async fn search(
     filters.kind = kind.map(|k| k.as_str()).unwrap_or_default().to_owned();
     if !filters.upstream.is_empty() {
         ctx.require_admin()?;
+        // SameSite=Lax still sends the session cookie on cross-site top-level
+        // GETs. Do not let another site trigger an opt-in upstream request.
+        if request
+            .headers()
+            .get("sec-fetch-site")
+            .is_some_and(|site| matches!(site.as_bytes(), b"cross-site" | b"same-site"))
+        {
+            return Err(WebError(
+                StatusCode::FORBIDDEN,
+                "Open search from this hub to contact an upstream.".into(),
+            ));
+        }
     }
     let endpoints = if ctx.actor.is_admin() {
         meltingface_service::discovery::configured_endpoints(&state.app.hub)
@@ -184,6 +197,12 @@ pub(crate) async fn search(
     } else {
         Vec::new()
     };
+    if !filters.upstream.is_empty() && !endpoints.iter().any(|endpoint| endpoint.selected) {
+        return Err(meltingface_core::HfError::BadRequest(
+            "Select a configured upstream endpoint.".into(),
+        )
+        .into());
+    }
     let page = filters.page.clamp(1, 10_000);
     let mut repos = listings(
         state,
@@ -202,16 +221,17 @@ pub(crate) async fn search(
         },
     )
     .await?;
-    let pager = Pager::new(
-        &format!(
-            "/search?q={}&kind={}&tag={}",
-            segment(&filters.q),
-            segment(&filters.kind),
-            segment(&filters.tag)
-        ),
-        page,
-        repos.len() > PER_PAGE,
+    let mut page_url = format!(
+        "/search?q={}&kind={}&tag={}",
+        segment(&filters.q),
+        segment(&filters.kind),
+        segment(&filters.tag)
     );
+    if !filters.upstream.is_empty() {
+        page_url.push_str("&upstream=");
+        page_url.push_str(&segment(&filters.upstream));
+    }
+    let pager = Pager::new(&page_url, page, repos.len() > PER_PAGE && page < 10_000);
     repos.truncate(PER_PAGE);
     let remote = if filters.upstream.is_empty() || request.method() == Method::HEAD {
         Vec::new()
@@ -225,6 +245,7 @@ pub(crate) async fn search(
         pager,
         endpoints,
         remote,
+        remote_limit: meltingface_service::discovery::SEARCH_LIMIT,
     })
 }
 
