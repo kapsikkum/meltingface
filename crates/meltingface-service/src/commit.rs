@@ -153,7 +153,7 @@ impl Hub {
 
         let branch = branch_name(rev)?;
         let base = self.base_commit(repo, &git, &branch).await?;
-        let lfs_objects = self.check_lfs_objects(plan).await?;
+        let lfs_objects = self.check_lfs_objects(repo, plan).await?;
 
         let author_name = actor.name().ok_or(HfError::Unauthorized)?.to_owned();
         let author = Signature::now(
@@ -239,8 +239,18 @@ impl Hub {
         }
     }
 
-    /// Verify every `lfsFile` oid exists in the store and fix its size.
-    async fn check_lfs_objects(&self, plan: &CommitPlan) -> Result<Vec<ResolvedLfs>, HfError> {
+    /// Verify every `lfsFile` oid is claimable by this repository and fix its
+    /// size.
+    ///
+    /// "Claimable" means the repository uploaded the object under a repo-scoped
+    /// grant or already references it; existence in the shared blob store is
+    /// deliberately *not* enough (a write to repo B must not be able to claim
+    /// private repo A's blob by naming its oid).
+    async fn check_lfs_objects(
+        &self,
+        repo: &Repo,
+        plan: &CommitPlan,
+    ) -> Result<Vec<ResolvedLfs>, HfError> {
         let mut out = Vec::new();
         for op in &plan.ops {
             let CommitOp::LfsFile { path, oid, size } = op else {
@@ -254,6 +264,11 @@ impl Hub {
             if !self.blob_exists(&parsed).await? {
                 return Err(HfError::BadRequest(format!(
                     "lfsFile {path:?} references oid {oid}, which is not in the blob store"
+                )));
+            }
+            if !self.blob_claimable(&repo.id, &parsed).await? {
+                return Err(HfError::BadRequest(format!(
+                    "lfsFile {path:?} references oid {oid}, which this repository did not upload and does not already reference"
                 )));
             }
             let stored = self.blob_size(&parsed).await?;

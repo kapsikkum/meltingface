@@ -27,6 +27,13 @@ impl FromRequestParts<Arc<AppState>> for AuthActor {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
+        // The CAS surface authenticates with its own `mfx1.` bearer token,
+        // verified by the handler; parsing it here would turn every CAS request
+        // into a 401. The router serves `/xet` on a dedicated route, so this is
+        // a second line of defence rather than the primary path.
+        if crate::xet::is_cas_path(parts.uri.path()) {
+            return Ok(AuthActor(Actor::anonymous()));
+        }
         let header = match parts.headers.get(header::AUTHORIZATION) {
             None => None,
             Some(value) => Some(

@@ -89,50 +89,20 @@ pub fn truthy(value: &str) -> bool {
 /// and preupload samples as the base64 of the first 512 bytes. `None` means the
 /// input is not valid base64; the caller turns that into a `400`.
 pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4 + 3);
-    let mut accumulator: u32 = 0;
-    let mut bits: u32 = 0;
-    let mut padding = 0usize;
-    let mut data = 0usize;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine as _;
 
-    for byte in input.bytes() {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => {
-                padding += 1;
-                continue;
-            }
-            b' ' | b'\t' | b'\n' | b'\r' => continue,
-            _ => return None,
-        };
-        // Data after padding is malformed.
-        if padding > 0 {
-            return None;
-        }
-        data += 1;
-        accumulator = (accumulator << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((accumulator >> bits) as u8);
-            accumulator &= if bits == 0 { 0 } else { (1 << bits) - 1 };
+    // Clients wrap long base64 at line boundaries; whitespace is never data.
+    let cleaned: String = input
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect();
+    for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
+        if let Ok(bytes) = engine.decode(&cleaned) {
+            return Some(bytes);
         }
     }
-
-    // A padded stream is a whole number of 4-character groups; at most two
-    // padding characters are legal. A single trailing character (6 bits) cannot
-    // encode a byte, and the leftover bits of a valid stream are always zero.
-    if padding > 2 || (padding > 0 && (data + padding) % 4 != 0) {
-        return None;
-    }
-    if bits >= 6 || accumulator != 0 {
-        return None;
-    }
-    Some(out)
+    None
 }
 
 /// Format unix seconds as the `2026-01-01T00:00:00.000Z` shape HF returns.

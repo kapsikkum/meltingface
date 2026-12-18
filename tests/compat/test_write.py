@@ -120,7 +120,9 @@ def test_create_commit_parent_conflict(write_api):
             commit_message="stale parent",
             parent_commit=first.oid,  # no longer the branch tip
         )
-    assert excinfo.value.response.status_code == 412
+    # The Hub answers 409 for a stale `parentCommit` (api-compat §8.9); both 409
+    # and 412 surface as HfHubHTTPError client-side, so this pins the wire code.
+    assert excinfo.value.response.status_code == 409
 
 
 def test_create_branch_and_tag(write_api):

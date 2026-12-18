@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::body::{to_bytes, Body};
 use axum::extract::State;
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{any, get};
 use axum::Router;
 use http::{HeaderMap, Method, StatusCode, Uri};
 use uuid::Uuid;
@@ -22,15 +22,46 @@ use crate::resolve;
 use crate::route::{self, Route};
 use crate::state::AppState;
 use crate::whoami;
-use crate::{branches, commit, commits, git_http, lfs, paths_info, preupload, refs, repos, tree};
+use crate::{
+    branches, commit, commits, git_http, lfs, paths_info, preupload, refs, repos, tree, xet,
+};
 
-/// Build the M1 router. `state` must already have been constructed by the
-/// binary; the router itself is `Clone` and cheap.
+/// Build the router. `state` must already have been constructed by the binary;
+/// the router itself is `Clone` and cheap.
+///
+/// The CAS surface (`/xet/...`) is mounted as its own route so it never goes
+/// through [`dispatch`] and therefore never through the Hub
+/// [`AuthActor`](crate::auth::AuthActor) extractor: CAS requests carry an
+/// `mfx1.…` bearer that is *not* a Hub token and is verified by
+/// [`xet::verify_write_token`] inside the handler.
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/xet", any(cas_entry))
+        .route("/xet/{*rest}", any(cas_entry))
         .fallback(dispatch)
         .with_state(state)
+}
+
+/// Entry point for the Xet CAS surface, outside the Hub auth extractor.
+async fn cas_entry(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let request_id = headers
+        .get(X_REQUEST_ID)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let response = match route::parse(uri.path()) {
+        Route::Xet { tail } => xet::cas(&state, &method, &headers, &tail, body).await,
+        _ => json_error(StatusCode::NOT_FOUND, "Not Found"),
+    };
+    finish(response, &request_id)
 }
 
 async fn healthz() -> &'static str {
@@ -278,6 +309,21 @@ async fn dispatch(
                 branches::delete_tag(&state, &actor, repo_type, &id, &name).await
             }
         }
+        Route::XetToken {
+            repo_type,
+            id,
+            revision,
+            write,
+        } => {
+            if let Some(response) = guard(&method, &GET_ONLY) {
+                response
+            } else if write {
+                xet::write_token(&state, &actor, repo_type, &id, &revision, query).await
+            } else {
+                xet::read_token()
+            }
+        }
+        Route::Xet { tail } => xet::cas(&state, &method, &headers, &tail, body).await,
         Route::UnsupportedApi { action } => match action.as_str() {
             // `whoami-v2` is the current shape; `/api/whoami` is the legacy
             // alias and answers the same body.

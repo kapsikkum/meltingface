@@ -10,12 +10,20 @@ meltingface-core.workspace = true
 meltingface-db.workspace = true
 meltingface-git.workspace = true
 meltingface-store.workspace = true
+meltingface-xet = { path = "../meltingface-xet" }
 
 anyhow.workspace = true
+hex.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+
+# Server secret + Xet key derivation: HMAC-SHA256 over the on-disk secret, and
+# the OS RNG that creates it on first boot.
+hmac = "0.13.0"
+rand_core = { version = "0.6.4", features = ["getrandom"] }
 
 # Model card frontmatter. `serde_yaml` is unmaintained; `serde_norway` is the
 # maintained fork with the same API.

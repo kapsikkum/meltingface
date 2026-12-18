@@ -12,7 +12,9 @@ pub mod hub;
 mod import;
 mod push;
 pub mod repo_admin;
+pub mod secret;
 pub mod users;
+pub mod xet;
 
 pub use card::parse_card;
 pub use commit::{AppliedCommit, CommitHeader, CommitOp, CommitPlan};
@@ -22,3 +24,5 @@ pub use repo_admin::{
     ensure_writable, validate_branch_name, validate_tag_name, CreateRepoOutcome, CreateRepoRequest,
     RepoSettings, DEFAULT_BRANCH,
 };
+pub use secret::{load_or_create_secret, load_or_create_secret_for};
+pub use xet::XetService;

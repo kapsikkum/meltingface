@@ -125,6 +125,32 @@ impl Hub {
             let size = pointer.size();
             match self.blob_exists(oid).await {
                 Ok(true) => {
+                    // A pointer is only worth indexing when this repository may
+                    // claim the blob: it uploaded it (repo-scoped grant) or it
+                    // already references it. The blob store is shared, so
+                    // existence alone would let a push to repo B claim private
+                    // repo A's object by embedding its oid.
+                    match self.blob_claimable(&repo.id, oid).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::warn!(
+                                repo = %repo.id,
+                                oid = %oid,
+                                path = %path,
+                                "pushed pointer references an LFS object this repository did not upload; not indexing it"
+                            );
+                            continue;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                repo = %repo.id,
+                                oid = %oid,
+                                error = %err,
+                                "could not check whether this repository may claim the LFS object"
+                            );
+                            continue;
+                        }
+                    }
                     let Ok(size) = i64::try_from(size) else {
                         tracing::warn!(
                             repo = %repo.id,

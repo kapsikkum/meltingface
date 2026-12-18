@@ -17,9 +17,12 @@
 //!   upload `PUT` is sent **without an `Authorization` header**
 //!   (api-compat §14 item 12).
 //!
-//! The signature covers `repo_uuid|oid|size|expires` (HMAC-SHA256 under the
-//! hub's secret key), so a leaked URL cannot be repointed at another repository
-//! or another object, and it stops working after [`UPLOAD_URL_LIFETIME_SECS`].
+//! The signature covers `repo_uuid|oid|size|expires` (HMAC-SHA256 under a key
+//! derived from the server secret with the `lfs-upload-v1` label), so a leaked
+//! URL cannot be repointed at another repository or another object, and it
+//! stops working after [`UPLOAD_URL_LIFETIME_SECS`]. A successful upload writes
+//! a *repo-scoped grant*; only that grant (or an existing `repo_lfs_refs` row)
+//! lets the following commit or push claim the blob.
 //! `PUT /lfs/upload/{oid}` streams the body into the blob store, which hashes
 //! and size-checks it before the blob becomes visible; nothing is marked as
 //! referenced until the commit that adds the pointer succeeds.
@@ -36,8 +39,10 @@ use http::{HeaderMap, Method, StatusCode};
 use meltingface_auth::{Action, Actor};
 use meltingface_core::{HfError, RepoId, RepoType};
 use meltingface_db::Repo;
+use meltingface_service::secret::{
+    sign_lfs_upload, verify_lfs_upload, LfsGrantError, LfsUploadGrant,
+};
 use meltingface_service::{db_error, ensure_writable};
-use meltingface_store::hash::{constant_time_eq, hex_lower, hmac_sha256};
 use meltingface_store::{Oid, StoreError};
 use serde_json::{json, Value};
 use tokio_util::io::ReaderStream;
@@ -66,6 +71,13 @@ pub const UPLOAD_URL_LIFETIME_SECS: u64 = 3600;
 
 /// Read buffer for bodies streamed into the blob store.
 const UPLOAD_BUFFER: usize = 64 * 1024;
+
+/// Largest single object accepted through LFS.
+///
+/// `huggingface_hub` refuses plain-HTTP files above 50 GB anyway
+/// (api-compat §1.4), so this is a server-side guard against a client that
+/// declares an absurd size, not a functional limit.
+pub const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 /// Largest `POST /lfs/verify` body accepted (the client sends `{oid, size}`).
 const VERIFY_BODY_LIMIT: usize = 64 * 1024;
@@ -385,6 +397,14 @@ async fn upload_entries(state: &AppState, repo: &Repo, objects: &[BatchObject]) 
             entries.push(failure(object, 422, "upload objects need a `size`"));
             continue;
         };
+        if declared > MAX_UPLOAD_BYTES {
+            entries.push(failure(
+                object,
+                413,
+                &format!("object is {declared} bytes, above the {MAX_UPLOAD_BYTES} byte limit"),
+            ));
+            continue;
+        }
         match state.hub.store.exists(&oid).await {
             Ok(true) => {
                 let size = state.hub.store.size(&oid).await.unwrap_or(declared);
@@ -417,7 +437,13 @@ async fn upload_entries(state: &AppState, repo: &Repo, objects: &[BatchObject]) 
 /// Build `(upload, verify)` signed URLs for one object.
 fn upload_urls(state: &AppState, repo: &Repo, oid: &Oid, size: u64) -> (String, String) {
     let expires = unix_now().saturating_add(UPLOAD_URL_LIFETIME_SECS);
-    let token = sign_upload(&state.hub.secret_key, &repo.id, oid.as_str(), size, expires);
+    let token = sign_lfs_upload(
+        &state.hub.lfs_upload_key,
+        &repo.id,
+        oid.as_str(),
+        size,
+        expires,
+    );
     let base = state.public_url.trim_end_matches('/');
     let upload = format!(
         "{base}/lfs/upload/{}?repo={}&size={size}&expires={expires}&token={token}",
@@ -461,9 +487,24 @@ pub async fn upload(
         Ok(grant) => grant,
         Err(message) => return lfs_error(StatusCode::FORBIDDEN, message),
     };
-    if let Err(response) = grant.authorize(&state.hub.secret_key, &oid) {
+    if let Err(response) = grant.authorize(&state.hub.lfs_upload_key, &oid) {
         return response;
     }
+    if grant.size > MAX_UPLOAD_BYTES {
+        return lfs_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!(
+                "object is {} bytes, above the {} byte limit",
+                grant.size, MAX_UPLOAD_BYTES
+            ),
+        );
+    }
+    // The URL was signed for one repository; the grant it produces must point at
+    // a repository that still exists and is writable.
+    let repo = match upload_repo(state, &grant.repo_id).await {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
 
     // A declared length that disagrees with the signature is rejected before
     // any bytes are written.
@@ -512,8 +553,36 @@ pub async fn upload(
             tracing::warn!(oid = %oid, error = %err, "could not mark the LFS object verified");
         }
     }
+    // Repo-scoped proof of upload: the only thing that lets this repository's
+    // commit or push claim the blob (the store itself is shared).
+    if let Err(err) = state
+        .hub
+        .record_upload_grant(&repo.id, &oid, grant.size)
+        .await
+    {
+        tracing::error!(repo = %repo.id, oid = %oid, error = %err, "could not record the upload grant");
+        return lfs_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Upload stored but could not be recorded",
+        );
+    }
 
     StatusCode::OK.into_response()
+}
+
+/// Load the repository a signed upload URL was minted for.
+///
+/// Mirrors are read-only by construction, so they can never accumulate blobs.
+async fn upload_repo(state: &AppState, repo_id: &str) -> Result<Repo, Response> {
+    match state.hub.db.repo_by_id(repo_id).await {
+        Ok(Some(repo)) if repo.mirror_id.is_none() => Ok(repo),
+        Ok(Some(_)) => Err(lfs_error(
+            StatusCode::FORBIDDEN,
+            "this repository is a mirror; uploads are refused",
+        )),
+        Ok(None) => Err(lfs_error(StatusCode::NOT_FOUND, "Repository not found.")),
+        Err(err) => Err(lfs_hf_error(db_error(err))),
+    }
 }
 
 /// `POST /lfs/verify/{oid}?repo=&size=&expires=&token=`.
@@ -546,7 +615,10 @@ pub async fn verify(state: &AppState, oid: &str, query: Option<&str>, body: Body
         Ok(grant) => grant,
         Err(message) => return lfs_error(StatusCode::FORBIDDEN, message),
     };
-    if let Err(response) = grant.authorize(&state.hub.secret_key, &oid) {
+    if let Err(response) = grant.authorize(&state.hub.lfs_upload_key, &oid) {
+        return response;
+    }
+    if let Err(response) = upload_repo(state, &grant.repo_id).await {
         return response;
     }
     if let Some((body_oid, body_size)) = body_fields {
@@ -604,22 +676,21 @@ impl UploadGrant {
     }
 
     /// Check expiry and signature against `oid`.
-    pub fn authorize(&self, secret: &[u8; 32], oid: &Oid) -> Result<(), Response> {
-        if self.expires < unix_now() {
-            return Err(lfs_error(StatusCode::FORBIDDEN, "upload URL has expired"));
-        }
-        let expected = sign_upload(secret, &self.repo_id, oid.as_str(), self.size, self.expires);
-        if !constant_time_eq(expected.as_bytes(), self.token.as_bytes()) {
-            return Err(lfs_error(StatusCode::FORBIDDEN, "invalid upload token"));
-        }
-        Ok(())
+    ///
+    /// The MAC binds the repository, so a URL minted for one repository can
+    /// never be used to store a blob for another.
+    pub fn authorize(&self, key: &[u8; 32], oid: &Oid) -> Result<(), Response> {
+        let grant = LfsUploadGrant {
+            repo_id: self.repo_id.clone(),
+            oid: oid.as_str().to_owned(),
+            size: self.size,
+            expires: self.expires,
+        };
+        verify_lfs_upload(key, &grant, &self.token, unix_now()).map_err(|err| match err {
+            LfsGrantError::Expired => lfs_error(StatusCode::FORBIDDEN, "upload URL has expired"),
+            LfsGrantError::Invalid => lfs_error(StatusCode::FORBIDDEN, "invalid upload token"),
+        })
     }
-}
-
-/// HMAC over `repo_uuid|oid|size|expires`, hex encoded.
-pub fn sign_upload(secret: &[u8; 32], repo_id: &str, oid: &str, size: u64, expires: u64) -> String {
-    let message = format!("{repo_id}|{oid}|{size}|{expires}");
-    hex_lower(&hmac_sha256(secret, message.as_bytes()))
 }
 
 /// Seconds since the UNIX epoch.
@@ -1011,7 +1082,7 @@ mod tests {
         let secret = [7u8; 32];
         let oid = Oid::from_hex("a".repeat(64)).expect("oid");
         let expires = 4_000_000_000;
-        let token = sign_upload(&secret, "repo-uuid", oid.as_str(), 42, expires);
+        let token = sign_lfs_upload(&secret, "repo-uuid", oid.as_str(), 42, expires);
         assert_eq!(token.len(), 64, "hex encoded HMAC-SHA256");
 
         let grant = UploadGrant {

@@ -2,7 +2,6 @@
 
 pub mod error;
 pub mod fs;
-pub mod hash;
 pub mod oid;
 pub mod pointer;
 pub mod store;

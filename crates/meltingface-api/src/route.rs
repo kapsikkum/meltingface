@@ -25,6 +25,7 @@ pub const RESERVED_FIRST_SEGMENTS: &[&str] = &[
     "spaces",
     "kernels",
     "healthz",
+    "xet",
     "static",
     "login",
     "logout",
@@ -169,6 +170,26 @@ pub enum Route {
         /// Raw (percent-decoded) sha256 oid, validated by the handler.
         oid: String,
     },
+    /// `GET /api/{t}/{repo}/xet-write-token/{rev}` and `.../xet-read-token/{rev}`.
+    /// `write` selects between them; the CAS token itself is minted by
+    /// `crate::xet`.
+    XetToken {
+        /// Model or dataset.
+        repo_type: RepoType,
+        /// Validated repo id.
+        id: RepoId,
+        /// Revision segment; the literal `None` when the client asked for a PR.
+        revision: Revision,
+        /// `true` for `xet-write-token`, `false` for `xet-read-token`.
+        write: bool,
+    },
+    /// `/xet/...` — the Xet CAS surface (`docs/xet-ingest.md` §6). Only the
+    /// prefix is reserved here; the segments after it are parsed by
+    /// `crate::xet::parse_cas`.
+    Xet {
+        /// Path segments after the leading `xet`.
+        tail: Vec<String>,
+    },
     /// `POST /api/repos/create`.
     ReposCreate,
     /// `DELETE /api/repos/delete`.
@@ -219,8 +240,7 @@ pub enum Route {
         /// Percent-decoded revision or tag name.
         name: String,
     },
-    /// An API endpoint without a repo id whose handler lands in a later wave
-    /// (`whoami-v2`, `repos/create`, `repos/delete`, `repos/move`).
+    /// An API endpoint without a repo id whose handler lands in a later wave.
     UnsupportedApi {
         /// Endpoint name for the TODO message.
         action: String,
@@ -255,6 +275,16 @@ pub fn parse(path: &str) -> Route {
     }
     if segments[0] == "lfs" {
         return parse_lfs(&segments);
+    }
+
+    // The CAS surface lives at `{public_url}/xet`, outside the repo namespace.
+    if segments[0] == "xet" {
+        return Route::Xet {
+            tail: segments[1..]
+                .iter()
+                .map(|segment| (*segment).to_owned())
+                .collect(),
+        };
     }
 
     let (repo_type, body) = if segments[0] == "datasets" && segments.len() > 1 {
@@ -470,13 +500,22 @@ fn parse_api(segments: &[&str]) -> Route {
             },
             _ => Route::Unknown,
         },
-        action @ ("xet-write-token" | "xet-read-token" | "safetensors-metadata" | "lfs") => {
-            Route::Unsupported {
-                repo_type,
-                id,
-                action: action.to_owned(),
+        action @ ("xet-write-token" | "xet-read-token") => {
+            match rest.get(1).and_then(|segment| revision(segment)) {
+                Some(revision) if rest.len() == 2 => Route::XetToken {
+                    repo_type,
+                    id,
+                    revision,
+                    write: action == "xet-write-token",
+                },
+                _ => Route::Unknown,
             }
         }
+        action @ ("safetensors-metadata" | "lfs") => Route::Unsupported {
+            repo_type,
+            id,
+            action: action.to_owned(),
+        },
         _ => Route::Unknown,
     }
 }
@@ -944,10 +983,29 @@ mod tests {
             ),
             (
                 "/api/models/acme/tiny-model/xet-write-token/main",
-                Route::Unsupported {
+                Route::XetToken {
                     repo_type: RepoType::Model,
                     id: model("acme/tiny-model"),
-                    action: "xet-write-token".to_owned(),
+                    revision: revision("main"),
+                    write: true,
+                },
+            ),
+            (
+                "/api/datasets/acme/tiny-data/xet-write-token/None",
+                Route::XetToken {
+                    repo_type: RepoType::Dataset,
+                    id: model("acme/tiny-data"),
+                    revision: revision("None"),
+                    write: true,
+                },
+            ),
+            (
+                "/api/models/acme/tiny-model/xet-read-token/main",
+                Route::XetToken {
+                    repo_type: RepoType::Model,
+                    id: model("acme/tiny-model"),
+                    revision: revision("main"),
+                    write: false,
                 },
             ),
             (
@@ -975,6 +1033,43 @@ mod tests {
         for (path, expected) in cases {
             assert_eq!(parse(path), expected, "{path}");
         }
+    }
+
+    #[test]
+    fn xet_shapes() {
+        // `/xet` is reserved: it is the CAS surface, never a repo called "xet".
+        assert_eq!(
+            parse("/xet/v1/xorbs/default/abc"),
+            Route::Xet {
+                tail: vec![
+                    "v1".to_owned(),
+                    "xorbs".to_owned(),
+                    "default".to_owned(),
+                    "abc".to_owned(),
+                ],
+            }
+        );
+        assert_eq!(
+            parse("/xet/v1/shards"),
+            Route::Xet {
+                tail: vec!["v1".to_owned(), "shards".to_owned()],
+            }
+        );
+        assert_eq!(parse("/xet"), Route::Xet { tail: Vec::new() });
+        assert!(matches!(parse("/xet/resolve/main/x"), Route::Xet { .. }));
+        // Malformed token routes stay unparsed rather than reaching a handler.
+        assert_eq!(
+            parse("/api/models/acme/tiny-model/xet-write-token"),
+            Route::Unknown
+        );
+        assert_eq!(
+            parse("/api/models/acme/tiny-model/xet-write-token/main/extra"),
+            Route::Unknown
+        );
+        assert_eq!(
+            parse("/api/models/acme/tiny-model/xet-read-token/"),
+            Route::Unknown
+        );
     }
 
     #[test]

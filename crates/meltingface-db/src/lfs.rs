@@ -109,6 +109,59 @@ impl Db {
         Ok(())
     }
 
+    /// Record that `repo_id` uploaded `oid` itself, so a later commit or push
+    /// for that repository may reference it.
+    ///
+    /// The grant is the *only* thing that makes a freshly uploaded blob
+    /// claimable: blobs are shared between repositories, so existing bytes are
+    /// not proof of ownership (`repo_lfs_refs` covers the durable case).
+    pub async fn record_upload_grant(
+        &self,
+        repo_id: &str,
+        oid: &str,
+        size: i64,
+        expires_at: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"INSERT INTO lfs_upload_grants (repo_id, oid, size, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT (repo_id, oid)
+               DO UPDATE SET size = excluded.size, expires_at = excluded.expires_at"#,
+        )
+        .bind(repo_id)
+        .bind(oid)
+        .bind(size)
+        .bind(now())
+        .bind(expires_at)
+        .execute(self.write_pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Whether `repo_id` holds an unexpired upload grant for `oid`.
+    pub async fn upload_granted(&self, repo_id: &str, oid: &str, at: i64) -> Result<bool> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT size FROM lfs_upload_grants
+             WHERE repo_id = ? AND oid = ? AND expires_at >= ?",
+        )
+        .bind(repo_id)
+        .bind(oid)
+        .bind(at)
+        .fetch_optional(self.read_pool())
+        .await?;
+        Ok(row.is_some())
+    }
+
+    /// Delete expired upload grants; returns how many rows were removed.
+    pub async fn prune_upload_grants(&self, at: i64) -> Result<u64> {
+        let rows = sqlx::query("DELETE FROM lfs_upload_grants WHERE expires_at < ?")
+            .bind(at)
+            .execute(self.write_pool())
+            .await?
+            .rows_affected();
+        Ok(rows)
+    }
+
     /// Objects referenced by a repo (`list refs for repo`), ordered by oid.
     pub async fn list_repo_lfs_objects(&self, repo_id: &str) -> Result<Vec<LfsObject>> {
         let objects = sqlx::query_as::<_, LfsObject>(

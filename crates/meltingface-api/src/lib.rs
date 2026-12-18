@@ -28,6 +28,7 @@ pub mod state;
 pub mod tree;
 pub mod util;
 pub mod whoami;
+pub mod xet;
 
 pub use app::router;
 pub use error::ApiError;

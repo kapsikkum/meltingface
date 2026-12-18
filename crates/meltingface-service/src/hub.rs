@@ -1,6 +1,5 @@
 //! The [`Hub`]: database, blob store, configuration, and bare git repos.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,6 +11,8 @@ use meltingface_store::{DynBlobStore, FsBlobStore};
 
 use crate::card::{parse_card, MAX_README_BYTES};
 use crate::error::{db_error, store_error};
+use crate::secret::SECRET_LEN;
+use crate::xet::XetService;
 
 /// Everything the API needs to answer a request, minus HTTP state.
 #[derive(Clone)]
@@ -24,13 +25,21 @@ pub struct Hub {
     pub cfg: Config,
     /// Directory holding `{repo uuid}.git` bare repositories.
     pub repos_root: PathBuf,
-    /// Secret used to sign short-lived LFS upload URLs.
-    pub secret_key: Arc<[u8; 32]>,
+    /// Raw 32-byte server secret from `{data}/secret.key`.
+    ///
+    /// Never used directly: features derive purpose-bound keys from it with
+    /// `meltingface_service::secret::derive_key`.
+    pub secret: [u8; SECRET_LEN],
+    /// Key that signs LFS upload/verify URLs (`derive_key(secret, "lfs-upload-v1")`).
+    pub lfs_upload_key: [u8; SECRET_LEN],
+    /// Xet CAS ingest, when `MELT_XET_ENABLED` allows it.
+    pub xet: Option<XetService>,
 }
 
 impl Hub {
-    /// Build a hub for `cfg`: create the data directories, open the database
-    /// (applying migrations) and the blob store.
+    /// Build a hub for `cfg`: create the data directories, load (or create) the
+    /// server secret, open the database (applying migrations) and the blob
+    /// store, and prepare the Xet ingest service when it is enabled.
     pub async fn open(cfg: &Config) -> Result<Self, HfError> {
         tokio::fs::create_dir_all(&cfg.data_dir)
             .await
@@ -39,6 +48,16 @@ impl Hub {
         tokio::fs::create_dir_all(&repos_root)
             .await
             .map_err(|err| HfError::Internal(anyhow::anyhow!(err)))?;
+
+        let secret = crate::secret::load_or_create_secret_for(cfg).map_err(|err| {
+            HfError::Internal(anyhow::anyhow!(
+                "loading server secret from {}: {err}",
+                crate::secret::secret_path_for(cfg).display()
+            ))
+        })?;
+        let lfs_upload_key =
+            crate::secret::derive_key(&secret, crate::secret::LFS_UPLOAD_KEY_LABEL);
+        let xet = XetService::open_if_enabled(cfg, &secret).await?;
 
         let db = Db::connect(&cfg.database_url())
             .await
@@ -50,14 +69,14 @@ impl Hub {
                 .await
                 .map_err(|err| HfError::Internal(anyhow::anyhow!("opening blob store: {err}")))?,
         );
-        let secret_key = load_secret_key(cfg).await?;
-
         Ok(Self {
             db,
             store,
             cfg: cfg.clone(),
             repos_root,
-            secret_key,
+            secret,
+            lfs_upload_key,
+            xet,
         })
     }
 
@@ -234,139 +253,60 @@ impl Hub {
         self.store.size(oid).await.map_err(store_error)
     }
 
+    /// How long an upload grant stays valid after the bytes were stored.
+    ///
+    /// The commit (or git push) that references the object follows within
+    /// seconds; a day leaves room for a slow client without keeping a claim
+    /// alive forever.
+    pub const UPLOAD_GRANT_TTL_SECS: i64 = 24 * 60 * 60;
+
+    /// Record that `repo_id` uploaded `oid` itself.
+    pub async fn record_upload_grant(
+        &self,
+        repo_id: &str,
+        oid: &meltingface_store::Oid,
+        size: u64,
+    ) -> Result<(), HfError> {
+        let size = i64::try_from(size).map_err(|_| {
+            HfError::BadRequest("the object is too large to record an upload grant for".into())
+        })?;
+        let expires = meltingface_db::now().saturating_add(Self::UPLOAD_GRANT_TTL_SECS);
+        self.db
+            .record_upload_grant(repo_id, oid.as_str(), size, expires)
+            .await
+            .map_err(db_error)
+    }
+
+    /// Whether `repo_id` may claim `oid`.
+    ///
+    /// The blob store is shared by every repository, so *existing bytes* prove
+    /// nothing. Only two things make an object claimable: this repository
+    /// uploaded it (a repo-scoped grant written after a signed URL was redeemed
+    /// and the bytes were verified) or this repository already references it
+    /// (`repo_lfs_refs`, written by a commit or a push that passed this check).
+    /// Without this rule a write to repo B could claim a private repo A's blob
+    /// just by naming its sha256.
+    pub async fn blob_claimable(
+        &self,
+        repo_id: &str,
+        oid: &meltingface_store::Oid,
+    ) -> Result<bool, HfError> {
+        if self
+            .db
+            .repo_references_lfs_oid(repo_id, oid.as_str())
+            .await
+            .map_err(db_error)?
+        {
+            return Ok(true);
+        }
+        self.db
+            .upload_granted(repo_id, oid.as_str(), meltingface_db::now())
+            .await
+            .map_err(db_error)
+    }
+
     /// Path of the blob store root (diagnostics and the CLI).
     pub fn data_dir(&self) -> &Path {
         &self.cfg.data_dir
     }
-}
-
-/// Load the HMAC secret for signed LFS upload URLs, creating it on first use.
-///
-/// Path: `config.secret_key_file` (also settable as `MELT_SECRET_KEY_FILE`),
-/// defaulting to `{data_dir}/secret.key`. The
-/// generated file holds 32 raw random bytes with mode `0600`; an existing file
-/// may hold more (only the first 32 bytes are used, so an operator can drop in
-/// any hex/base64 blob of at least 32 bytes). If another process wins the create
-/// race, its key is read back rather than overwriting it.
-async fn load_secret_key(cfg: &Config) -> Result<Arc<[u8; 32]>, HfError> {
-    let path = match cfg.secret_key_file.as_ref() {
-        Some(path) if !path.as_os_str().is_empty() => path.clone(),
-        _ => cfg.data_dir.join("secret.key"),
-    };
-
-    if let Some(key) = read_secret_key(&path).await? {
-        return Ok(Arc::new(key));
-    }
-
-    let key = random_key();
-    write_secret_key(&path, &key)?;
-    match read_secret_key(&path).await? {
-        Some(key) => Ok(Arc::new(key)),
-        None => Err(HfError::Internal(anyhow::anyhow!(
-            "secret key {} vanished right after it was written",
-            path.display()
-        ))),
-    }
-}
-
-/// Read an existing secret key, `None` when the file does not exist yet.
-async fn read_secret_key(path: &Path) -> Result<Option<[u8; 32]>, HfError> {
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(HfError::Internal(anyhow::anyhow!(
-                "reading secret key {}: {err}",
-                path.display()
-            )))
-        }
-    };
-    if bytes.len() < 32 {
-        return Err(HfError::Internal(anyhow::anyhow!(
-            "secret key {} is {} bytes, expected at least 32",
-            path.display(),
-            bytes.len()
-        )));
-    }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&bytes[..32]);
-    Ok(Some(key))
-}
-
-/// Create the secret file with mode `0600`. Losing the create race is fine: the
-/// winner's key is read back by the caller.
-fn write_secret_key(path: &Path, key: &[u8; 32]) -> Result<(), HfError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            HfError::Internal(anyhow::anyhow!(
-                "creating {} for the secret key: {err}",
-                parent.display()
-            ))
-        })?;
-    }
-
-    #[cfg(unix)]
-    let opened = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-    };
-    #[cfg(not(unix))]
-    let opened = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path);
-
-    match opened {
-        Ok(mut file) => {
-            file.write_all(key).map_err(|err| {
-                HfError::Internal(anyhow::anyhow!(
-                    "writing secret key {}: {err}",
-                    path.display()
-                ))
-            })?;
-            file.sync_all().map_err(|err| {
-                HfError::Internal(anyhow::anyhow!(
-                    "flushing secret key {}: {err}",
-                    path.display()
-                ))
-            })?;
-            Ok(())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(HfError::Internal(anyhow::anyhow!(
-            "creating secret key {}: {err}",
-            path.display()
-        ))),
-    }
-}
-
-/// 32 random bytes from the kernel, mixed with the clock as a last resort.
-fn random_key() -> [u8; 32] {
-    use std::io::Read as _;
-
-    let mut key = [0u8; 32];
-    if let Ok(mut source) = std::fs::File::open("/dev/urandom") {
-        if source.read_exact(&mut key).is_ok() {
-            return key;
-        }
-    }
-
-    // No `/dev/urandom`: derive from the clock and the pid. This is a fallback
-    // for exotic hosts only; a Linux or macOS deployment always takes the branch
-    // above.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let pid = std::process::id() as u128;
-    let mut seed = Vec::with_capacity(32);
-    seed.extend_from_slice(&nanos.to_le_bytes());
-    seed.extend_from_slice(&pid.to_le_bytes());
-    seed.extend_from_slice(&nanos.rotate_left(37).to_le_bytes());
-    key.copy_from_slice(&meltingface_store::hash::sha256(&seed));
-    key
 }
