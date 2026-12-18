@@ -53,6 +53,36 @@ fn pointer() -> LfsPointer {
     LfsPointer::new(oid, 4096)
 }
 
+#[tokio::test]
+async fn history_walk_reads_merge_parents_and_packed_annotated_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    git(path, &["init", "-q", "-b", "main"]);
+    git(path, &["commit", "--allow-empty", "-qm", "base"]);
+    git(path, &["switch", "-qc", "side"]);
+    std::fs::write(path.join("weights.bin"), pointer().to_bytes()).unwrap();
+    git(path, &["add", "weights.bin"]);
+    git(path, &["commit", "-qm", "pointer only on side"]);
+    git(path, &["switch", "-q", "main"]);
+    git(
+        path,
+        &["merge", "--no-ff", "-s", "ours", "-qm", "merge", "side"],
+    );
+    git(path, &["branch", "-D", "side"]);
+    git(path, &["tag", "-a", "release", "-m", "annotated tip"]);
+    git(path, &["pack-refs", "--all"]);
+    git(path, &["gc", "--quiet"]);
+
+    let repo = GitRepo::open(path).unwrap();
+    let scan = repo.lfs_pointers_in_history().await.unwrap();
+    assert!(scan.errors.is_empty(), "{scan:?}");
+    assert_eq!(scan.refs, 2);
+    assert_eq!(scan.commits, 3);
+    assert!(scan.tip_paths.is_empty());
+    assert_eq!(scan.pointers[0].oid, pointer().oid().as_str());
+    assert_eq!(scan.pointers[0].paths, ["weights.bin"]);
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     path: PathBuf,

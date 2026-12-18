@@ -419,9 +419,11 @@ impl GitRepo {
         self.with_repo(crate::lfs::pointers_in_history).await
     }
 
-    /// Reference names and their health, without reading trees or history.
-    pub async fn ref_inventory(&self) -> Result<crate::lfs::RefInventory, HfError> {
-        self.with_repo(crate::lfs::ref_inventory).await
+    /// LFS oids in any locally stored Git blob, including unreachable objects.
+    pub async fn stored_pointer_oids(
+        &self,
+    ) -> Result<std::collections::HashSet<meltingface_store::Oid>, HfError> {
+        self.with_repo(crate::lfs::stored_pointer_oids).await
     }
 
     /// Create a commit builder on top of `parent` (`None` for an initial

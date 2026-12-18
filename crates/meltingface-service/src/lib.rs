@@ -17,6 +17,7 @@ pub mod mirror;
 mod push;
 pub mod repo_admin;
 pub mod secret;
+mod storage_path;
 pub mod users;
 pub mod xet;
 

@@ -36,6 +36,12 @@ pub struct FsckArgs {
 /// `melt gc`
 #[derive(Debug, Args)]
 pub struct GcArgs {
+    /// Confirm all servers, workers, import and admin processes are stopped.
+    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+    offline: bool,
+    /// Explicitly select dry-run mode (the only available mode).
+    #[arg(long)]
+    dry_run: bool,
     /// Data directory of the target server.
     #[arg(long)]
     data_dir: PathBuf,
@@ -43,7 +49,7 @@ pub struct GcArgs {
     #[arg(long)]
     db_url: Option<String>,
     /// Retention window for unreferenced blobs and Xet staging, in hours.
-    #[arg(long, default_value_t = 24)]
+    #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(i64).range(24..))]
     grace_hours: i64,
     /// Print the report as JSON.
     #[arg(long)]
@@ -53,10 +59,13 @@ pub struct GcArgs {
 /// `melt backup`
 #[derive(Debug, Args)]
 pub struct BackupArgs {
+    /// Server TOML, to detect custom database/secret paths.
+    #[arg(long, env = "MELT_CONFIG")]
+    config: Option<PathBuf>,
     /// Data directory to snapshot. The server must be stopped.
     #[arg(long)]
     data_dir: PathBuf,
-    /// Empty or non-existent destination directory.
+    /// Non-existent destination directory with an existing parent.
     #[arg(long = "to")]
     to: PathBuf,
     /// Print the manifest as JSON.
@@ -70,10 +79,10 @@ pub struct RestoreArgs {
     /// Snapshot directory made by `melt backup`.
     #[arg(long = "from")]
     from: PathBuf,
-    /// Empty or non-existent target data directory.
+    /// Non-existent target data directory with an existing parent.
     #[arg(long)]
     data_dir: PathBuf,
-    /// Skip re-hashing every blob (structure and database are still verified).
+    /// Skip comparing blob hashes to their filenames; still verify all bytes.
     #[arg(long)]
     quick: bool,
     /// Print the report as JSON.
@@ -176,6 +185,7 @@ pub async fn fsck(args: FsckArgs) -> anyhow::Result<()> {
 
 /// Run a `melt gc` dry-run report. It never deletes.
 pub async fn gc(args: GcArgs) -> anyhow::Result<()> {
+    anyhow::ensure!(args.offline, "all storage writers must be stopped");
     let cfg = config(args.data_dir, args.db_url)?;
     let options = GcOptions {
         grace_secs: args.grace_hours.saturating_mul(60 * 60).max(0),
@@ -269,6 +279,19 @@ pub async fn gc(args: GcArgs) -> anyhow::Result<()> {
 
 /// Run `melt backup` against a stopped server.
 pub async fn backup(args: BackupArgs) -> anyhow::Result<()> {
+    if let Some(path) = &args.config {
+        anyhow::ensure!(
+            path.is_file(),
+            "configuration file {} does not exist",
+            path.display()
+        );
+    }
+    let config = Config::load(args.config.as_deref())
+        .map_err(|err| anyhow::anyhow!("loading configuration: {err}"))?;
+    anyhow::ensure!(
+        config.db_url.is_none() && config.secret_key_file.is_none(),
+        "backup requires the default database and secret paths; see docs/storage.md"
+    );
     let manifest = backup::backup_data_dir(&args.data_dir, &args.to)
         .await
         .context("backing up the data directory")?;
@@ -285,10 +308,7 @@ pub async fn backup(args: BackupArgs) -> anyhow::Result<()> {
         "  database: {} bytes, sha256 {}",
         manifest.db_bytes, manifest.db_sha256
     );
-    println!(
-        "  secret:   {}",
-        manifest.secret_sha256.as_deref().unwrap_or("not present")
-    );
+    println!("  secret: included");
     for (area, stats) in &manifest.areas {
         println!(
             "  {area}: {} file(s), {} bytes, digest {}",
@@ -374,6 +394,8 @@ mod tests {
             "/srv/melt",
             "--grace-hours",
             "48",
+            "--offline",
+            "--dry-run",
         ])
         .expect("parse gc");
         let Command::Gc(args) = cli.command else {

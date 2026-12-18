@@ -151,7 +151,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     // directory (plan §3.5). They are stopped with the HTTP server below.
     let mirror_options = MirrorSyncOptions::from_hub(&hub);
     let background = BackgroundTasks::spawn(
-        hub,
+        hub.clone(),
         meltingface_service::jobs::DEFAULT_WORKERS,
         mirror_options,
     )
@@ -173,18 +173,19 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         data_dir = %config.data_dir.display(),
         "meltingface listening"
     );
-    axum::serve(
+    let result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await
-    .context("serving HTTP")?;
+    .context("serving HTTP");
 
     // Cancels the workers and the scheduler and waits for in-flight jobs to
     // notice, so leases are released instead of expiring.
     background.shutdown().await;
-    Ok(())
+    hub.db.close().await;
+    result
 }
 
 async fn import(args: ImportArgs) -> anyhow::Result<()> {
@@ -203,7 +204,9 @@ async fn import(args: ImportArgs) -> anyhow::Result<()> {
     let repo = hub
         .import_repo(repo_type, &args.as_repo, &args.path)
         .await
-        .with_context(|| format!("importing {} as {}", args.path.display(), args.as_repo))?;
+        .with_context(|| format!("importing {} as {}", args.path.display(), args.as_repo));
+    hub.db.close().await;
+    let repo = repo?;
 
     println!(
         "imported {} as {} ({})",
@@ -298,9 +301,8 @@ mod tests {
 
     #[test]
     fn storage_commands_parse() {
-        for name in ["gc", "fsck"] {
-            Cli::try_parse_from(["melt", name, "--data-dir", "/srv/melt"]).expect("parse storage");
-        }
+        assert!(Cli::try_parse_from(["melt", "gc", "--data-dir", "/srv/melt"]).is_err());
+        Cli::try_parse_from(["melt", "fsck", "--data-dir", "/srv/melt"]).expect("parse fsck");
     }
 
     #[test]

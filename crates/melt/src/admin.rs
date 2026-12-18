@@ -178,21 +178,39 @@ struct OrgAddMemberArgs {
 
 /// Run an `admin` subcommand.
 pub async fn run(args: AdminArgs) -> anyhow::Result<()> {
-    match args.command {
+    let data_dir = match &args.command {
         AdminCommand::User(UserArgs { command }) => match command {
-            UserCommand::Add(args) => add_user(args).await,
-            UserCommand::List(args) => list_users(args).await,
+            UserCommand::Add(args) => &args.data_dir,
+            UserCommand::List(args) => &args.data_dir,
         },
         AdminCommand::Token(TokenArgs { command }) => match command {
-            TokenCommand::Create(args) => create_token(args).await,
-            TokenCommand::List(args) => list_tokens(args).await,
-            TokenCommand::Revoke(args) => revoke_token(args).await,
+            TokenCommand::Create(args) => &args.data_dir,
+            TokenCommand::List(args) => &args.data_dir,
+            TokenCommand::Revoke(args) => &args.data_dir,
         },
         AdminCommand::Org(OrgArgs { command }) => match command {
-            OrgCommand::Create(args) => create_org(args).await,
-            OrgCommand::AddMember(args) => add_org_member(args).await,
+            OrgCommand::Create(args) => &args.data_dir,
+            OrgCommand::AddMember(args) => &args.data_dir,
         },
-    }
+    };
+    let hub = open(data_dir).await?;
+    let result = match args.command {
+        AdminCommand::User(UserArgs { command }) => match command {
+            UserCommand::Add(args) => add_user(&hub, args).await,
+            UserCommand::List(_) => list_users(&hub).await,
+        },
+        AdminCommand::Token(TokenArgs { command }) => match command {
+            TokenCommand::Create(args) => create_token(&hub, args).await,
+            TokenCommand::List(args) => list_tokens(&hub, args).await,
+            TokenCommand::Revoke(args) => revoke_token(&hub, args).await,
+        },
+        AdminCommand::Org(OrgArgs { command }) => match command {
+            OrgCommand::Create(args) => create_org(&hub, args).await,
+            OrgCommand::AddMember(args) => add_org_member(&hub, args).await,
+        },
+    };
+    hub.db.close().await;
+    result
 }
 
 /// Open the hub for `data_dir`, creating the layout and running migrations.
@@ -210,10 +228,9 @@ fn hf(err: HfError) -> anyhow::Error {
     anyhow::anyhow!(err.message())
 }
 
-async fn add_user(args: UserAddArgs) -> anyhow::Result<()> {
-    let hub = open(&args.data_dir).await?;
+async fn add_user(hub: &Hub, args: UserAddArgs) -> anyhow::Result<()> {
     match users::create_user(
-        &hub,
+        hub,
         &args.username,
         args.email.as_deref(),
         &args.password,
@@ -236,9 +253,8 @@ async fn add_user(args: UserAddArgs) -> anyhow::Result<()> {
     }
 }
 
-async fn list_users(args: UserListArgs) -> anyhow::Result<()> {
-    let hub = open(&args.data_dir).await?;
-    for user in users::list_users(&hub).await.map_err(hf)? {
+async fn list_users(hub: &Hub) -> anyhow::Result<()> {
+    for user in users::list_users(hub).await.map_err(hf)? {
         let flags = if user.disabled {
             " [disabled]"
         } else if user.is_admin {
@@ -257,9 +273,8 @@ async fn list_users(args: UserListArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn create_token(args: TokenCreateArgs) -> anyhow::Result<()> {
-    let hub = open(&args.data_dir).await?;
-    let token = users::create_token(&hub, &args.username, &args.name, &args.scope)
+async fn create_token(hub: &Hub, args: TokenCreateArgs) -> anyhow::Result<()> {
+    let token = users::create_token(hub, &args.username, &args.name, &args.scope)
         .await
         .map_err(hf)?;
     // Exactly one line, nothing else: the harness parses this as the token.
@@ -267,9 +282,8 @@ async fn create_token(args: TokenCreateArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn list_tokens(args: TokenListArgs) -> anyhow::Result<()> {
-    let hub = open(&args.data_dir).await?;
-    for token in users::list_tokens(&hub, &args.username).await.map_err(hf)? {
+async fn list_tokens(hub: &Hub, args: TokenListArgs) -> anyhow::Result<()> {
+    for token in users::list_tokens(hub, &args.username).await.map_err(hf)? {
         println!(
             "{}\t{}\tcreated={}\tlast_used={}",
             token.name,
@@ -284,9 +298,8 @@ async fn list_tokens(args: TokenListArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn revoke_token(args: TokenRevokeArgs) -> anyhow::Result<()> {
-    let hub = open(&args.data_dir).await?;
-    let revoked = users::revoke_token(&hub, &args.username, &args.name)
+async fn revoke_token(hub: &Hub, args: TokenRevokeArgs) -> anyhow::Result<()> {
+    let revoked = users::revoke_token(hub, &args.username, &args.name)
         .await
         .map_err(hf)?;
     if !revoked {
@@ -301,9 +314,8 @@ async fn revoke_token(args: TokenRevokeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn create_org(args: OrgCreateArgs) -> anyhow::Result<()> {
-    let hub = open(&args.data_dir).await?;
-    match users::create_org(&hub, &args.name).await {
+async fn create_org(hub: &Hub, args: OrgCreateArgs) -> anyhow::Result<()> {
+    match users::create_org(hub, &args.name).await {
         Ok(name) => {
             println!("created organization {name}");
             Ok(())
@@ -315,9 +327,8 @@ async fn create_org(args: OrgCreateArgs) -> anyhow::Result<()> {
     }
 }
 
-async fn add_org_member(args: OrgAddMemberArgs) -> anyhow::Result<()> {
-    let hub = open(&args.data_dir).await?;
-    users::add_org_member(&hub, &args.org, &args.username, &args.role)
+async fn add_org_member(hub: &Hub, args: OrgAddMemberArgs) -> anyhow::Result<()> {
+    users::add_org_member(hub, &args.org, &args.username, &args.role)
         .await
         .map_err(hf)?;
     println!("{} is {} in {}", args.username, args.role, args.org);

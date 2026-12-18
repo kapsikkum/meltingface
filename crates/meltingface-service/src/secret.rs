@@ -78,7 +78,7 @@ pub fn derive_key(secret: &[u8; SECRET_LEN], label: &str) -> [u8; SECRET_LEN] {
     key
 }
 
-fn parse_secret(path: &Path, bytes: &[u8]) -> io::Result<[u8; SECRET_LEN]> {
+pub(crate) fn parse_secret(path: &Path, bytes: &[u8]) -> io::Result<[u8; SECRET_LEN]> {
     if let Ok(raw) = bytes.try_into() {
         return Ok(raw);
     }

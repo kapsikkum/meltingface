@@ -1,40 +1,24 @@
 //! Read-only storage maintenance: `melt fsck` and `melt gc`.
 //!
-//! Both entry points open the database **read-only** ([`Db::connect_read_only`])
-//! and wrap the blob tree with [`FsBlobStore::existing`], so running them
-//! against a live or half-restored data directory cannot create, migrate,
-//! rewrite, or delete anything. They produce reports; the CLI prints them and
-//! `gc` is dry-run by design (there is no delete path here at all).
-//!
-//! `fsck` answers "is the stored data internally consistent?":
-//!
-//! * every referenced LFS object is present, with the declared size and hash;
-//! * every LFS pointer reachable from **all history** of every ref either has
-//!   its bytes, is excluded by that mirror's include/exclude filter, or belongs
-//!   to a mirror that has not finished its first sync;
-//! * database rows and on-disk blobs agree in both directions.
-//!
-//! `gc` answers "which orphan bytes are unambiguously safe to delete?" without
-//! deleting them. A candidate must be unreachable from every database
-//! reference **and** every git history, have no unexpired upload grant, be
-//! older than the retention window, and the whole data directory must be
-//! unambiguous: no queued/running job, no untracked git repository, no broken
-//! or non-public reference, and no truncated history scan. When any of those
-//! conditions fails, candidates are reported as `deferred`, never as safe.
+//! Inspect a stopped data directory. SQLite is opened immutable after checking
+//! for sidecars. GC reports candidates only; it never updates persistent state.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::str::FromStr;
+use std::time::UNIX_EPOCH;
 
 use meltingface_core::{Config, HfError};
-use meltingface_db::{Db, Job, LfsObject, Mirror, Repo};
+use meltingface_db::{Db, LfsObject, Mirror, Repo};
 use meltingface_git::GitRepo;
 use meltingface_mirror::MirrorFilter;
 use meltingface_store::{BlobStore, FsBlobStore, Oid};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
+
+use crate::storage_path as paths;
 
 /// Default retention for an unreferenced LFS blob (24 h).
 pub const DEFAULT_GRACE_SECS: i64 = 24 * 60 * 60;
@@ -152,8 +136,7 @@ pub struct PointerStats {
     pub missing: usize,
     /// Missing because the mirror filter excludes every path.
     pub filtered: usize,
-    /// Missing but expected: historical object in a mirror, or an unfinished
-    /// mirror sync.
+    /// Historical-only oid missing under the mirror tip-download policy.
     pub not_mirrored: usize,
     /// Present blobs with no `repo_lfs_refs` row (authorization gap).
     pub unrecorded: usize,
@@ -249,7 +232,7 @@ pub struct LfsCandidate {
     pub size: u64,
     /// `disk-without-database-row` or `database-row-without-references`.
     pub reason: String,
-    /// Age in seconds; the smaller of row age and file mtime age.
+    /// Age in seconds since the newest recorded verification, creation or file mtime.
     pub age_secs: i64,
 }
 
@@ -332,14 +315,40 @@ struct Inventory {
 
 impl Inventory {
     async fn open(cfg: &Config) -> Result<Self, HfError> {
-        let db = Db::connect_read_only(&cfg.database_url())
+        if !paths::directory(&cfg.data_dir).map_err(io_error)? {
+            return Err(io_error(paths::invalid(
+                "the data directory does not exist",
+            )));
+        }
+        let db_path = match &cfg.db_url {
+            Some(url) => sqlx::sqlite::SqliteConnectOptions::from_str(url)
+                .map_err(|err| HfError::Internal(anyhow::anyhow!("invalid SQLite URL: {err}")))?
+                .get_filename()
+                .to_path_buf(),
+            None => cfg.data_dir.join(crate::backup::DB_FILE),
+        };
+        paths::offline_database(&db_path).map_err(io_error)?;
+        let db = Db::connect_read_only(&db_path).await.map_err(|err| {
+            HfError::Internal(anyhow::anyhow!(
+                "opening {} read-only: {err}",
+                db_path.display()
+            ))
+        })?;
+        let integrity: String = sqlx::query_scalar("PRAGMA quick_check")
+            .fetch_one(db.read_pool())
             .await
-            .map_err(|err| {
-                HfError::Internal(anyhow::anyhow!(
-                    "opening {} read-only: {err}",
-                    cfg.database_url()
-                ))
-            })?;
+            .map_err(anyhow::Error::from)?;
+        if integrity != "ok"
+            || sqlx::query("PRAGMA foreign_key_check")
+                .fetch_optional(db.read_pool())
+                .await
+                .map_err(anyhow::Error::from)?
+                .is_some()
+        {
+            return Err(HfError::Internal(anyhow::anyhow!(
+                "SQLite integrity or foreign key check failed: {integrity}"
+            )));
+        }
         let repos = db
             .list_all_repos()
             .await
@@ -383,8 +392,72 @@ impl Inventory {
         })
     }
 
-    fn repo_path(&self, repo: &Repo) -> PathBuf {
-        self.data_dir.join("repos").join(format!("{}.git", repo.id))
+    fn open_git(&self, repo: &Repo) -> Result<Option<GitRepo>, HfError> {
+        if !crate::xet::valid_repo_id(&repo.id) {
+            return Err(io_error(paths::invalid(format!(
+                "invalid repo directory id {:?}",
+                repo.id
+            ))));
+        }
+        let path = self.data_dir.join("repos").join(format!("{}.git", repo.id));
+        if !paths::directory(&path).map_err(io_error)? {
+            return Ok(None);
+        }
+        paths::check_git_layout(&path).map_err(io_error)?;
+        GitRepo::open(path).map(Some)
+    }
+
+    fn disk_repo_ids(&self) -> io::Result<BTreeSet<String>> {
+        let root = self.data_dir.join("repos");
+        if !paths::directory(&root)? {
+            return Err(paths::invalid("the repos directory is missing"));
+        }
+        std::fs::read_dir(&root)?
+            .map(|entry| {
+                let entry = entry?;
+                let name = entry.file_name();
+                match name.to_str().and_then(|name| name.strip_suffix(".git")) {
+                    Some(id) if crate::xet::valid_repo_id(id) && entry.file_type()?.is_dir() => {
+                        Ok(id.to_owned())
+                    }
+                    _ => Err(paths::invalid(format!(
+                        "unexpected entry in repos: {}",
+                        entry.path().display()
+                    ))),
+                }
+            })
+            .collect()
+    }
+
+    fn disk_blobs(&self) -> io::Result<BTreeMap<Oid, std::fs::Metadata>> {
+        let root = self.data_dir.join("blobs/sha256");
+        let mut blobs = BTreeMap::new();
+        if !paths::directory(&root)? {
+            return Ok(blobs);
+        }
+        for ab in std::fs::read_dir(&root)? {
+            let ab = ab?;
+            check_fanout(&ab)?;
+            for cd in std::fs::read_dir(ab.path())? {
+                let cd = cd?;
+                check_fanout(&cd)?;
+                for file in std::fs::read_dir(cd.path())? {
+                    let file = file?;
+                    let name = file.file_name();
+                    let oid = Oid::from_hex(name.to_str().unwrap_or("")).map_err(|_| {
+                        paths::invalid(format!("invalid blob path {}", file.path().display()))
+                    })?;
+                    if !file.file_type()?.is_file() || self.store.path(&oid) != file.path() {
+                        return Err(paths::invalid(format!(
+                            "nonregular or misfiled blob {}",
+                            file.path().display()
+                        )));
+                    }
+                    blobs.insert(oid, file.metadata()?);
+                }
+            }
+        }
+        Ok(blobs)
     }
 }
 
@@ -428,44 +501,36 @@ pub async fn fsck(cfg: &Config, options: &FsckOptions) -> Result<FsckReport, HfE
         .iter()
         .map(|repo| repo.id.as_str())
         .collect();
-    let mut disk_repo_ids: HashSet<String> = HashSet::new();
-    match tokio::fs::read_dir(inventory.data_dir.join("repos")).await {
-        Ok(mut entries) => {
-            while let Some(entry) = entries.next_entry().await.map_err(io_error)? {
-                if !entry.file_type().await.map_err(io_error)?.is_dir() {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                if let Some(id) = name.strip_suffix(".git") {
-                    disk_repo_ids.insert(id.to_owned());
-                }
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(io_error(err)),
-    }
-
-    let mut pointer_sizes: BTreeMap<String, (u64, String, String)> = BTreeMap::new();
+    let disk_repo_ids = inventory.disk_repo_ids().map_err(io_error)?;
+    let disk_blobs = inventory.disk_blobs().map_err(io_error)?;
+    let grants = inventory
+        .db
+        .unexpired_upload_grant_oids(report.generated_at)
+        .await
+        .map_err(|err| HfError::Internal(anyhow::anyhow!("listing upload grants: {err}")))?
+        .into_iter()
+        .collect::<HashSet<_>>();
     let mut seen_pointer_oids: BTreeSet<String> = BTreeSet::new();
 
     for repo in &inventory.repos {
         let full_id = repo.full_id();
-        let path = inventory.repo_path(repo);
-        if !path.is_dir() {
-            report.repositories.missing_git_directories += 1;
-            issue(
-                Severity::Error,
-                "missing-git-directory",
-                Some(full_id.as_str()),
-                None,
-                None,
-                format!("{} does not exist", path.display()),
-            );
-            continue;
-        }
-        report.repositories.git_directories += 1;
-        let git = match GitRepo::open(&path) {
-            Ok(git) => git,
+        let git = match inventory.open_git(repo) {
+            Ok(Some(git)) => {
+                report.repositories.git_directories += 1;
+                git
+            }
+            Ok(None) => {
+                report.repositories.missing_git_directories += 1;
+                issue(
+                    Severity::Error,
+                    "missing-git-directory",
+                    Some(full_id.as_str()),
+                    None,
+                    None,
+                    format!("repos/{}.git does not exist", repo.id),
+                );
+                continue;
+            }
             Err(err) => {
                 issue(
                     Severity::Error,
@@ -522,7 +587,7 @@ pub async fn fsck(cfg: &Config, options: &FsckOptions) -> Result<FsckReport, HfE
         for error in &scan.errors {
             report.refs.unreadable += 1;
             issue(
-                Severity::Warning,
+                Severity::Error,
                 "unreadable-ref-or-object",
                 Some(full_id.as_str()),
                 None,
@@ -531,30 +596,34 @@ pub async fn fsck(cfg: &Config, options: &FsckOptions) -> Result<FsckReport, HfE
             );
         }
 
-        let filter = inventory.mirrors.get(&repo.id).and_then(|mirror| {
-            match MirrorFilter::new(&mirror.include(), &mirror.exclude()) {
-                Ok(filter) => Some(filter),
-                Err(err) => {
-                    issue(
-                        Severity::Error,
-                        "invalid-mirror-filter",
-                        Some(full_id.as_str()),
-                        None,
-                        None,
-                        err.to_string(),
-                    );
-                    None
-                }
+        let mirror = inventory.mirrors.get(&repo.id);
+        let filter = mirror.and_then(|mirror| match strict_filter(mirror) {
+            Ok(filter) => Some(filter),
+            Err(err) => {
+                issue(
+                    Severity::Error,
+                    "invalid-mirror-filter",
+                    Some(full_id.as_str()),
+                    None,
+                    None,
+                    err.to_string(),
+                );
+                None
             }
         });
-        let mirror_ready = inventory
-            .mirrors
-            .get(&repo.id)
-            .is_none_or(|mirror| mirror.state == "ready");
-        let is_mirror = inventory.mirrors.contains_key(&repo.id);
-        let tip_oids: BTreeSet<&str> = scan.tip_oids.iter().map(String::as_str).collect();
+        if mirror.map(|mirror| mirror.id) != repo.mirror_id {
+            issue(
+                Severity::Error,
+                "inconsistent-mirror-link",
+                Some(full_id.as_str()),
+                None,
+                None,
+                "repository and mirror disagree".into(),
+            );
+        }
         let repo_refs = inventory.refs_by_repo.get(&repo.id);
         let mut history_oids: BTreeSet<&str> = BTreeSet::new();
+        let mut declared_sizes = BTreeMap::new();
 
         for pointer in &scan.pointers {
             let oid = pointer.oid.as_str();
@@ -562,100 +631,93 @@ pub async fn fsck(cfg: &Config, options: &FsckOptions) -> Result<FsckReport, HfE
             if seen_pointer_oids.insert(oid.to_owned()) {
                 report.pointers.unique += 1;
             }
-            pointer_sizes
-                .entry(oid.to_owned())
-                .or_insert_with(|| (pointer.size, full_id.clone(), pointer.paths[0].clone()));
-
+            let parsed = Oid::from_hex(oid).map_err(anyhow::Error::from)?;
             let referenced = repo_refs.is_some_and(|oids| oids.contains(oid));
-            let filter_accepts_anything = filter
+            let tip_paths = scan.tip_paths.get(&parsed);
+            let filtered = filter
                 .as_ref()
-                .is_none_or(|filter| pointer.paths.iter().any(|path| filter.accepts(path)));
-            match Oid::from_hex(oid) {
-                Ok(parsed) => match inventory.store.exists(&parsed).await {
-                    Ok(true) => {
-                        report.pointers.present += 1;
-                        if !referenced && filter_accepts_anything {
-                            report.pointers.unrecorded += 1;
-                            issue(
-                                Severity::Warning,
-                                "pointer-without-database-ref",
-                                Some(full_id.as_str()),
-                                pointer.paths.first().map(String::as_str),
-                                Some(oid),
-                                "git references this object but repo_lfs_refs does not; LFS download authorization may 404"
-                                    .to_owned(),
-                            );
-                        }
-                    }
-                    Ok(false) if referenced => {
-                        report.pointers.missing += 1;
-                        issue(
-                            Severity::Error,
-                            "missing-lfs-object",
-                            Some(full_id.as_str()),
-                            pointer.paths.first().map(String::as_str),
-                            Some(oid),
-                            "repo_lfs_refs says this repository has the object, but the blob is absent"
-                                .to_owned(),
-                        );
-                    }
-                    Ok(false) if !filter_accepts_anything => {
-                        report.pointers.filtered += 1;
-                    }
-                    Ok(false) if is_mirror && !tip_oids.contains(oid) => {
-                        // Mirrors download only the objects at their published
-                        // tips; older history keeps the pointers but not the
-                        // bytes (see docs/deploy.md, mirror policy).
-                        report.pointers.not_mirrored += 1;
-                    }
-                    Ok(false) if !mirror_ready => {
-                        report.pointers.not_mirrored += 1;
-                        issue(
-                            Severity::Warning,
-                            "not-mirrored",
-                            Some(full_id.as_str()),
-                            pointer.paths.first().map(String::as_str),
-                            Some(oid),
-                            "mirror has not reached ready state, so the object may not have been fetched yet"
-                                .to_owned(),
-                        );
-                    }
-                    Ok(false) => {
-                        report.pointers.missing += 1;
-                        issue(
-                            Severity::Error,
-                            "missing-lfs-object",
-                            Some(full_id.as_str()),
-                            pointer.paths.first().map(String::as_str),
-                            Some(oid),
-                            "LFS pointer is reachable from git history but its blob is absent"
-                                .to_owned(),
-                        );
-                    }
-                    Err(err) => {
-                        report.pointers.missing += 1;
-                        issue(
-                            Severity::Error,
-                            "blob-store-error",
-                            Some(full_id.as_str()),
-                            None,
-                            Some(oid),
-                            err.to_string(),
-                        );
-                    }
-                },
-                Err(err) => issue(
+                .zip(tip_paths)
+                .is_some_and(|(filter, paths)| paths.iter().all(|path| !filter.accepts(path)));
+            let historical_mirror = mirror.is_some()
+                && tip_paths.is_none()
+                && scan.errors.is_empty()
+                && !scan.truncated;
+            let first_path = pointer.paths.first().map(String::as_str);
+            if declared_sizes
+                .insert(oid, pointer.size)
+                .is_some_and(|size| size != pointer.size)
+            {
+                issue(
                     Severity::Error,
-                    "invalid-pointer-oid",
+                    "conflicting-pointer-size",
                     Some(full_id.as_str()),
-                    pointer.paths.first().map(String::as_str),
+                    first_path,
                     Some(oid),
-                    err.to_string(),
-                ),
+                    "reachable pointers disagree on size".into(),
+                );
+            }
+            if let Some(meta) = disk_blobs.get(&parsed) {
+                report.pointers.present += 1;
+                if !referenced && !filtered && !historical_mirror {
+                    report.pointers.unrecorded += 1;
+                    issue(
+                        Severity::Warning,
+                        "pointer-without-database-ref",
+                        Some(full_id.as_str()),
+                        first_path,
+                        Some(oid),
+                        "repo_lfs_refs does not authorize this LFS download".into(),
+                    );
+                }
+                if pointer.size != meta.len() {
+                    report.blobs.size_mismatches += 1;
+                    issue(
+                        Severity::Error,
+                        "pointer-size-mismatch",
+                        Some(full_id.as_str()),
+                        first_path,
+                        Some(oid),
+                        format!(
+                            "pointer declares {} bytes, stored blob is {} bytes",
+                            pointer.size,
+                            meta.len()
+                        ),
+                    );
+                }
+            } else if referenced || (!filtered && !historical_mirror) {
+                report.pointers.missing += 1;
+                issue(
+                    Severity::Error,
+                    "missing-lfs-object",
+                    Some(full_id.as_str()),
+                    first_path,
+                    Some(oid),
+                    "reachable LFS object is absent".into(),
+                );
+            } else if filtered {
+                report.pointers.filtered += 1;
+                issue(
+                    Severity::Info,
+                    "filtered",
+                    Some(full_id.as_str()),
+                    first_path,
+                    Some(oid),
+                    "all published tip paths are excluded by the mirror filter".into(),
+                );
+            } else {
+                report.pointers.not_mirrored += 1;
+                issue(
+                    Severity::Info,
+                    "not-mirrored",
+                    Some(full_id.as_str()),
+                    first_path,
+                    Some(oid),
+                    "historical-only LFS object; mirrors download from tips only".into(),
+                );
             }
         }
 
-        if !scan.truncated {
+        if !scan.truncated && scan.errors.is_empty() {
             if let Some(oids) = repo_refs {
                 for oid in oids {
                     if !history_oids.contains(oid.as_str()) {
@@ -691,44 +753,13 @@ pub async fn fsck(cfg: &Config, options: &FsckOptions) -> Result<FsckReport, HfE
         }
     }
 
-    // Blob store pass. `list` is sorted, so the deterministic sample is stable.
-    let disk_oids = inventory
-        .store
-        .list()
-        .await
-        .map_err(|err| HfError::Internal(anyhow::anyhow!("listing the blob store: {err}")))?;
-    let disk_set: HashSet<Oid> = disk_oids.iter().cloned().collect();
-    let verify_set: HashSet<Oid> = match options.verify {
-        HashVerify::None => HashSet::new(),
-        HashVerify::All => disk_set.clone(),
-        HashVerify::Sample(limit) => {
-            let limit = limit.max(1);
-            if disk_oids.len() <= limit {
-                disk_set.clone()
-            } else {
-                let stride = disk_oids.len().div_ceil(limit);
-                disk_oids.iter().step_by(stride).cloned().collect()
-            }
-        }
+    let stride = match options.verify {
+        HashVerify::None => None,
+        HashVerify::All => Some(1),
+        HashVerify::Sample(limit) => Some(disk_blobs.len().div_ceil(limit.max(1)).max(1)),
     };
-
-    for oid in &disk_oids {
+    for (index, (oid, meta)) in disk_blobs.iter().enumerate() {
         let path = inventory.store.path(oid);
-        let meta = match tokio::fs::metadata(&path).await {
-            Ok(meta) => meta,
-            Err(err) => {
-                report.blobs.unreadable += 1;
-                issue(
-                    Severity::Error,
-                    "unreadable-blob",
-                    None,
-                    None,
-                    Some(oid.as_str()),
-                    format!("{}: {err}", path.display()),
-                );
-                continue;
-            }
-        };
         report.blobs.files += 1;
         report.blobs.bytes = report.blobs.bytes.saturating_add(meta.len());
 
@@ -764,24 +795,7 @@ pub async fn fsck(cfg: &Config, options: &FsckOptions) -> Result<FsckReport, HfE
             }
         }
 
-        if let Some((declared, repo, pointer_path)) = pointer_sizes.get(oid.as_str()) {
-            if *declared != meta.len() {
-                report.blobs.size_mismatches += 1;
-                issue(
-                    Severity::Error,
-                    "pointer-size-mismatch",
-                    Some(repo.as_str()),
-                    Some(pointer_path.as_str()),
-                    Some(oid.as_str()),
-                    format!(
-                        "LFS pointer declares {declared} bytes, stored blob is {} bytes",
-                        meta.len()
-                    ),
-                );
-            }
-        }
-
-        if verify_set.contains(oid) {
+        if stride.is_some_and(|stride| index % stride == 0) {
             match sha256_file(&path).await {
                 Ok(digest) => {
                     report.blobs.hash_checked += 1;
@@ -832,8 +846,8 @@ pub async fn fsck(cfg: &Config, options: &FsckOptions) -> Result<FsckReport, HfE
                 continue;
             }
         };
-        if !disk_set.contains(&parsed) {
-            let referenced = inventory.refs_by_oid.contains_key(oid);
+        if !disk_blobs.contains_key(&parsed) {
+            let referenced = inventory.refs_by_oid.contains_key(oid) || grants.contains(oid);
             if referenced {
                 report.blobs.missing_files += 1;
                 issue(
@@ -842,7 +856,7 @@ pub async fn fsck(cfg: &Config, options: &FsckOptions) -> Result<FsckReport, HfE
                     None,
                     None,
                     Some(oid.as_str()),
-                    "lfs_objects row is referenced by a repository but the file is absent"
+                    "blob is missing despite a repository reference or active upload grant"
                         .to_owned(),
                 );
             } else {
@@ -858,7 +872,6 @@ pub async fn fsck(cfg: &Config, options: &FsckOptions) -> Result<FsckReport, HfE
         }
     }
 
-    drop(issue);
     report.issues = issues;
     report.issues.sort_by(|a, b| {
         (a.severity, &a.code, &a.repo, &a.oid).cmp(&(b.severity, &b.code, &b.repo, &b.oid))
@@ -880,7 +893,7 @@ pub async fn fsck(cfg: &Config, options: &FsckOptions) -> Result<FsckReport, HfE
 pub async fn gc_report(cfg: &Config, options: &GcOptions) -> Result<GcReport, HfError> {
     let inventory = Inventory::open(cfg).await?;
     let now = meltingface_db::now();
-    let grace = options.grace_secs.max(0);
+    let grace = options.grace_secs.max(DEFAULT_GRACE_SECS);
     let mut report = GcReport {
         generated_at: now,
         data_dir: cfg.data_dir.display().to_string(),
@@ -938,22 +951,7 @@ pub async fn gc_report(cfg: &Config, options: &GcOptions) -> Result<GcReport, Hf
         .iter()
         .map(|repo| repo.id.as_str())
         .collect();
-    let mut disk_repo_ids: HashSet<String> = HashSet::new();
-    match tokio::fs::read_dir(inventory.data_dir.join("repos")).await {
-        Ok(mut entries) => {
-            while let Some(entry) = entries.next_entry().await.map_err(io_error)? {
-                if !entry.file_type().await.map_err(io_error)?.is_dir() {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                if let Some(id) = name.strip_suffix(".git") {
-                    disk_repo_ids.insert(id.to_owned());
-                }
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(io_error(err)),
-    }
+    let disk_repo_ids = inventory.disk_repo_ids().map_err(io_error)?;
     for id in &disk_repo_ids {
         if !repo_ids.contains(id.as_str()) {
             blocker(
@@ -968,17 +966,23 @@ pub async fn gc_report(cfg: &Config, options: &GcOptions) -> Result<GcReport, Hf
     let mut git_referenced: BTreeSet<String> = BTreeSet::new();
     for repo in &inventory.repos {
         let full_id = repo.full_id();
-        let path = inventory.repo_path(repo);
-        if !path.is_dir() {
+        if inventory.mirrors.get(&repo.id).map(|mirror| mirror.id) != repo.mirror_id {
             blocker(
-                "missing-git-directory",
+                "inconsistent-mirror-link",
                 Some(full_id.as_str()),
-                format!("{} does not exist", path.display()),
+                "repository and mirror disagree".into(),
             );
-            continue;
         }
-        let git = match GitRepo::open(&path) {
-            Ok(git) => git,
+        let git = match inventory.open_git(repo) {
+            Ok(Some(git)) => git,
+            Ok(None) => {
+                blocker(
+                    "missing-git-directory",
+                    Some(full_id.as_str()),
+                    format!("repos/{}.git does not exist", repo.id),
+                );
+                continue;
+            }
             Err(err) => {
                 blocker(
                     "unreadable-git-repository",
@@ -988,31 +992,6 @@ pub async fn gc_report(cfg: &Config, options: &GcOptions) -> Result<GcReport, Hf
                 continue;
             }
         };
-        let refs = match git.ref_inventory().await {
-            Ok(refs) => refs,
-            Err(err) => {
-                blocker(
-                    "ref-inventory-failed",
-                    Some(full_id.as_str()),
-                    err.to_string(),
-                );
-                continue;
-            }
-        };
-        for name in &refs.uncertain {
-            blocker(
-                "uncertain-ref",
-                Some(full_id.as_str()),
-                format!("reference {name} is outside the public namespaces"),
-            );
-        }
-        for name in &refs.broken {
-            blocker(
-                "broken-ref",
-                Some(full_id.as_str()),
-                format!("reference {name} does not point at a readable commit"),
-            );
-        }
         match git.lfs_pointers_in_history().await {
             Ok(scan) => {
                 if scan.truncated {
@@ -1020,6 +999,13 @@ pub async fn gc_report(cfg: &Config, options: &GcOptions) -> Result<GcReport, Hf
                         "history-truncated",
                         Some(full_id.as_str()),
                         "history walk hit the commit cap; reachability is incomplete".to_owned(),
+                    );
+                }
+                for name in &scan.uncertain_refs {
+                    blocker(
+                        "uncertain-ref",
+                        Some(full_id.as_str()),
+                        format!("non-public or detached ref {name:?}"),
                     );
                 }
                 for error in &scan.errors {
@@ -1035,29 +1021,27 @@ pub async fn gc_report(cfg: &Config, options: &GcOptions) -> Result<GcReport, Hf
                 err.to_string(),
             ),
         }
-    }
-    drop(blocker);
-
-    let disk_oids = inventory
-        .store
-        .list()
-        .await
-        .map_err(|err| HfError::Internal(anyhow::anyhow!("listing the blob store: {err}")))?;
-    let mut disk_sizes: BTreeMap<String, u64> = BTreeMap::new();
-    for oid in &disk_oids {
-        match tokio::fs::metadata(inventory.store.path(oid)).await {
-            Ok(meta) => {
-                disk_sizes.insert(oid.as_str().to_owned(), meta.len());
-            }
-            Err(err) => {
-                report.skipped.unknown_age += 1;
-                report.notes.push(format!(
-                    "could not stat {}: {err}",
-                    inventory.store.path(oid).display()
-                ));
-            }
+        match git.stored_pointer_oids().await {
+            Ok(oids) => git_referenced.extend(oids.into_iter().map(|oid| oid.as_str().to_owned())),
+            Err(err) => blocker(
+                "stored-object-scan-error",
+                Some(full_id.as_str()),
+                err.to_string(),
+            ),
         }
     }
+    for mirror in inventory
+        .mirrors
+        .values()
+        .filter(|mirror| mirror.state == "syncing")
+    {
+        blocker(
+            "mirror-syncing",
+            None,
+            format!("mirror {} is marked syncing", mirror.id),
+        );
+    }
+    let disk_blobs = inventory.disk_blobs().map_err(io_error)?;
 
     let grants: HashSet<String> = inventory
         .db
@@ -1067,53 +1051,48 @@ pub async fn gc_report(cfg: &Config, options: &GcOptions) -> Result<GcReport, Hf
         .into_iter()
         .collect();
 
-    let all_oids: BTreeSet<String> = disk_sizes
-        .keys()
-        .cloned()
-        .chain(inventory.objects.keys().cloned())
-        .collect();
-    for oid in all_oids {
-        if inventory.refs_by_oid.contains_key(&oid) {
+    for (parsed, meta) in &disk_blobs {
+        let oid = parsed.as_str();
+        if inventory.refs_by_oid.contains_key(oid) {
             report.skipped.referenced_database += 1;
             continue;
         }
-        if git_referenced.contains(&oid) {
+        if git_referenced.contains(oid) {
             report.skipped.referenced_git += 1;
             continue;
         }
-        if grants.contains(&oid) {
+        if grants.contains(oid) {
             report.skipped.upload_grants += 1;
             continue;
         }
-        let row = inventory.objects.get(&oid);
-        let size = disk_sizes.get(&oid).copied().unwrap_or_else(|| {
-            row.and_then(|row| u64::try_from(row.size).ok())
-                .unwrap_or(0)
-        });
-        let reason = if disk_sizes.contains_key(&oid) && row.is_none() {
+        let row = inventory.objects.get(oid);
+        let size = meta.len();
+        let reason = if row.is_none() {
             "disk-without-database-row"
         } else {
             "database-row-without-references"
         };
-        let parsed = Oid::from_hex(&oid).map_err(|err| {
-            HfError::Internal(anyhow::anyhow!(
-                "database contains invalid oid {oid}: {err}"
-            ))
-        })?;
-        let blob_path = inventory.store.path(&parsed);
-        let age = match object_age(&blob_path, row, now).await {
-            Ok(Some(age)) => age,
-            Ok(None) | Err(_) => {
+        let Some(mut age) = file_age(meta, now) else {
+            report.skipped.unknown_age += 1;
+            continue;
+        };
+        if let Some(row) = row {
+            let last_seen = row
+                .verified_at
+                .unwrap_or(row.created_at)
+                .max(row.created_at);
+            let Some(row_age) = age_at(last_seen, now) else {
                 report.skipped.unknown_age += 1;
                 continue;
-            }
-        };
+            };
+            age = age.min(row_age);
+        }
         if age < grace {
             report.skipped.young += 1;
             continue;
         }
         let candidate = LfsCandidate {
-            oid,
+            oid: oid.to_owned(),
             size,
             reason: reason.to_owned(),
             age_secs: age,
@@ -1127,24 +1106,39 @@ pub async fn gc_report(cfg: &Config, options: &GcOptions) -> Result<GcReport, Hf
         }
     }
 
-    // Xet staging: everything under `xet/tmp` and `xet/repos/*/tmp`.
-    for root in xet_staging_roots(&inventory.data_dir).await? {
-        for (path, bytes, age) in staging_files(&root).await? {
-            let candidate = XetCandidate {
-                path: relative_path(&inventory.data_dir, &path),
-                bytes,
-                age_secs: age,
+    for root in xet_staging_roots(&inventory.data_dir).map_err(io_error)? {
+        for entry in std::fs::read_dir(root).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            if !entry.file_type().map_err(io_error)?.is_file()
+                || !is_xet_stage_name(&entry.file_name())
+            {
+                report.notes.push(format!(
+                    "retaining unrecognized Xet staging entry {:?}",
+                    entry.path()
+                ));
+                continue;
+            }
+            let meta = entry.metadata().map_err(io_error)?;
+            let Some(age) = file_age(&meta, now) else {
+                report.skipped.unknown_age += 1;
+                continue;
             };
             if age < grace {
                 report.skipped.young += 1;
                 continue;
             }
+            let candidate = XetCandidate {
+                path: relative_path(&inventory.data_dir, &entry.path()),
+                bytes: meta.len(),
+                age_secs: age,
+            };
             if blockers.is_empty() {
-                report.xet_staging_bytes = report.xet_staging_bytes.saturating_add(bytes);
+                report.xet_staging_bytes = report.xet_staging_bytes.saturating_add(candidate.bytes);
                 report.xet_staging.push(candidate);
             } else {
-                report.deferred_xet_staging_bytes =
-                    report.deferred_xet_staging_bytes.saturating_add(bytes);
+                report.deferred_xet_staging_bytes = report
+                    .deferred_xet_staging_bytes
+                    .saturating_add(candidate.bytes);
                 report.deferred_xet_staging.push(candidate);
             }
         }
@@ -1183,82 +1177,80 @@ async fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Conservative age of an object: the smaller of its row age and file age.
-async fn object_age(path: &Path, row: Option<&LfsObject>, now: i64) -> io::Result<Option<i64>> {
-    let mut ages: Vec<i64> = Vec::new();
-    if let Some(row) = row {
-        ages.push(now.saturating_sub(row.created_at).max(0));
+fn check_fanout(entry: &std::fs::DirEntry) -> io::Result<()> {
+    let name = entry.file_name();
+    let name = name.as_encoded_bytes();
+    if !entry.file_type()?.is_dir()
+        || name.len() != 2
+        || !name
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return Err(paths::invalid(format!(
+            "invalid blob fanout {}",
+            entry.path().display()
+        )));
     }
-    match tokio::fs::metadata(path).await {
-        Ok(meta) => match meta.modified() {
-            Ok(modified) => {
-                if let Ok(duration) = modified.duration_since(UNIX_EPOCH) {
-                    let at = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
-                    ages.push(now.saturating_sub(at).max(0));
-                }
-            }
-            Err(err) => {
-                if ages.is_empty() {
-                    return Err(err);
-                }
-            }
-        },
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if ages.is_empty() {
-                return Ok(None);
-            }
-        }
-        Err(err) => return Err(err),
-    }
-    Ok(ages.into_iter().min())
+    Ok(())
 }
 
-async fn xet_staging_roots(data_dir: &Path) -> Result<Vec<PathBuf>, HfError> {
-    let mut roots = vec![data_dir.join("xet").join("tmp")];
-    let repos = data_dir.join("xet").join("repos");
-    let mut entries = match tokio::fs::read_dir(&repos).await {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(roots),
-        Err(err) => return Err(io_error(err)),
+fn strict_filter(mirror: &Mirror) -> anyhow::Result<MirrorFilter> {
+    let include: Vec<String> = serde_json::from_str(&mirror.include_globs)?;
+    let exclude: Vec<String> = serde_json::from_str(&mirror.exclude_globs)?;
+    Ok(MirrorFilter::new(&include, &exclude)?)
+}
+
+fn age_at(at: i64, now: i64) -> Option<i64> {
+    (0..=now).contains(&at).then(|| now - at)
+}
+
+fn file_age(meta: &std::fs::Metadata, now: i64) -> Option<i64> {
+    let timestamp = i64::try_from(
+        meta.modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+    )
+    .ok()?;
+    age_at(timestamp, now)
+}
+
+fn is_xet_stage_name(name: &std::ffi::OsStr) -> bool {
+    let Some((label, suffix)) = name.to_str().and_then(|name| name.split_once('-')) else {
+        return false;
     };
-    while let Some(entry) = entries.next_entry().await.map_err(io_error)? {
-        if entry.file_type().await.map_err(io_error)?.is_dir() {
-            roots.push(entry.path().join("tmp"));
+    matches!(label, "xorb" | "shard")
+        && uuid::Uuid::parse_str(suffix)
+            .is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == suffix)
+}
+
+fn xet_staging_roots(data_dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let xet = crate::xet::xet_root(data_dir);
+    let mut roots = Vec::new();
+    let legacy = xet.join("tmp");
+    if paths::directory(&legacy)? {
+        roots.push(legacy);
+    }
+    let repos = xet.join(crate::xet::REPO_DIR);
+    if !paths::directory(&repos)? {
+        return Ok(roots);
+    }
+    for entry in std::fs::read_dir(repos)? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(crate::xet::valid_repo_id)
+        {
+            continue;
+        }
+        let tmp = entry.path().join("tmp");
+        if paths::directory(&tmp)? {
+            roots.push(tmp);
         }
     }
     Ok(roots)
-}
-
-async fn staging_files(root: &Path) -> Result<Vec<(PathBuf, u64, i64)>, HfError> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let mut entries = match tokio::fs::read_dir(&dir).await {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(io_error(err)),
-        };
-        while let Some(entry) = entries.next_entry().await.map_err(io_error)? {
-            let file_type = entry.file_type().await.map_err(io_error)?;
-            if file_type.is_dir() {
-                stack.push(entry.path());
-                continue;
-            }
-            if !file_type.is_file() {
-                continue;
-            }
-            let meta = entry.metadata().await.map_err(io_error)?;
-            let age = meta
-                .modified()
-                .ok()
-                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-                .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-                .map(|at| meltingface_db::now().saturating_sub(at).max(0))
-                .unwrap_or(0);
-            out.push((entry.path(), meta.len(), age));
-        }
-    }
-    Ok(out)
 }
 
 fn relative_path(base: &Path, path: &Path) -> String {
@@ -1268,11 +1260,6 @@ fn relative_path(base: &Path, path: &Path) -> String {
         .map(|component| component.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
-}
-
-/// Read-only helper used by tests and callers that want the job view.
-pub fn job_is_active(job: &Job) -> bool {
-    matches!(job.state.as_str(), "queued" | "running")
 }
 
 #[cfg(test)]
@@ -1386,9 +1373,10 @@ mod tests {
             .path()
             .join("xet/repos/11111111-2222-3333-4444-555555555555/tmp");
         tokio::fs::create_dir_all(&staging).await.expect("staging");
-        tokio::fs::write(staging.join("shard-1"), b"partial")
-            .await
-            .expect("write");
+        let staging = staging.join(format!("shard-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&staging, b"partial").expect("write");
+        age_file(&staging);
+        age_file(&hub.store.path(&orphan));
         hub.db.close().await;
         drop(hub);
 
@@ -1444,6 +1432,8 @@ mod tests {
         assert_eq!(report.skipped.upload_grants, 1);
 
         let hub = Hub::open(&cfg).await.expect("hub");
+        let orphan = store_bytes(&hub, b"deferred").await;
+        age_file(&hub.store.path(&orphan));
         hub.db
             .enqueue_job("mirror_sync", "{}", None, None)
             .await
@@ -1456,6 +1446,177 @@ mod tests {
         assert!(!report.safe);
         assert!(!report.active_jobs.is_empty());
         assert!(report.lfs_candidates.is_empty());
+        assert_eq!(report.deferred_lfs[0].oid, orphan.as_str());
+    }
+
+    #[tokio::test]
+    async fn history_respects_mirror_tip_paths_and_gc_marks_unreachable_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path());
+        let hub = Hub::open(&cfg).await.unwrap();
+        let id = RepoId::parse("mirrored").unwrap();
+        let repo = hub
+            .create_repo(None, RepoType::Model, &id, true, "main")
+            .await
+            .unwrap();
+        let mut mirror = meltingface_db::NewMirror::new(
+            &repo.id,
+            "https://huggingface.co",
+            "m/m",
+            RepoType::Model,
+        );
+        mirror.include_globs = vec!["*.keep".into()];
+        let mirror = hub.db.create_mirror(&mirror).await.unwrap();
+        sqlx::query("UPDATE repos SET mirror_id = ? WHERE id = ?")
+            .bind(mirror.id)
+            .bind(&repo.id)
+            .execute(hub.db.write_pool())
+            .await
+            .unwrap();
+        hub.db.set_mirror_state(mirror.id, "error").await.unwrap();
+
+        let git = hub.open_git(&repo).unwrap();
+        let mut old = git.commit_builder(None);
+        let filtered = LfsPointer::new(Oid::from_bytes(&[1; 32]).unwrap(), 1);
+        let history = LfsPointer::new(Oid::from_bytes(&[2; 32]).unwrap(), 1);
+        let missing = LfsPointer::new(Oid::from_bytes(&[3; 32]).unwrap(), 1);
+        old.put_lfs("old.keep", &filtered).unwrap();
+        old.put_lfs("history.keep", &history).unwrap();
+        commit(old, "main").await;
+        let mut tip = git.commit_builder(None);
+        tip.delete_file("old.keep").unwrap();
+        tip.delete_file("history.keep").unwrap();
+        tip.put_lfs("excluded.bin", &filtered).unwrap();
+        tip.put_lfs("wanted.keep", &missing).unwrap();
+        let tip = commit(tip, "main").await;
+
+        let retained = store_bytes(&hub, b"unreachable").await;
+        age_file(&hub.store.path(&retained));
+        let mut off_branch = git.commit_builder(None);
+        off_branch
+            .put_lfs(
+                "still-served-by-sha",
+                &LfsPointer::new(retained.clone(), 11),
+            )
+            .unwrap();
+        commit(off_branch, "discarded").await;
+        git.delete_branch("discarded").await.unwrap();
+        let orphan = store_bytes(&hub, b"orphan").await;
+        age_file(&hub.store.path(&orphan));
+        let young = store_bytes(&hub, b"young").await;
+        hub.db.close().await;
+        drop(hub);
+
+        let report = fsck(
+            &cfg,
+            &FsckOptions {
+                verify: HashVerify::All,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.pointers.filtered, 1, "{report:?}");
+        assert_eq!(report.pointers.not_mirrored, 1, "{report:?}");
+        assert_eq!(report.pointers.missing, 1, "{report:?}");
+        let report = gc_report(&cfg, &GcOptions::default()).await.unwrap();
+        assert!(report.safe, "{report:?}");
+        assert_eq!(report.skipped.referenced_git, 1);
+        assert_eq!(report.skipped.young, 1);
+        assert_eq!(report.lfs_candidates[0].oid, orphan.as_str());
+        assert_ne!(report.lfs_candidates[0].oid, young.as_str());
+
+        let internal = git.path().join("refs/mirror-import");
+        std::fs::create_dir(&internal).unwrap();
+        std::fs::write(internal.join("0"), format!("{tip}\n")).unwrap();
+        // An uncertain staging ref and a broken public ref both block reporting.
+        std::fs::write(
+            git.path().join("refs/heads/broken"),
+            format!("{}\n", "f".repeat(40)),
+        )
+        .unwrap();
+        let report = gc_report(&cfg, &GcOptions::default()).await.unwrap();
+        assert!(!report.safe);
+        assert!(report.lfs_candidates.is_empty());
+        assert!(report.blockers.iter().any(|b| b.code == "uncertain-ref"));
+        assert!(report
+            .blockers
+            .iter()
+            .any(|b| b.code == "history-scan-error"));
+        assert_eq!(report.deferred_lfs[0].oid, orphan.as_str());
+    }
+
+    async fn commit(builder: meltingface_git::CommitBuilder, branch: &str) -> String {
+        let signature = Signature::now("Fixture", "fixture@example.com");
+        builder
+            .commit(
+                signature.clone(),
+                signature,
+                "fixture",
+                branch,
+                RefExpect::CurrentTip,
+            )
+            .await
+            .unwrap()
+            .commit
+    }
+
+    #[tokio::test]
+    async fn offline_inspection_does_not_create_state_and_rejects_wal_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let cfg = config(&data);
+        assert!(fsck(&cfg, &FsckOptions::default()).await.is_err());
+        assert!(gc_report(&cfg, &GcOptions::default()).await.is_err());
+        assert!(!data.exists());
+        let hub = Hub::open(&cfg).await.unwrap();
+        assert!(fsck(&cfg, &FsckOptions::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("sidecar"));
+        hub.db.close().await;
+        drop(hub);
+
+        let db = data.join("meltingface.db");
+        let before = std::fs::read(&db).unwrap();
+        std::fs::remove_file(data.join("secret.key")).unwrap();
+        std::fs::remove_dir(data.join("tmp")).unwrap();
+        assert!(fsck(&cfg, &FsckOptions::default()).await.unwrap().is_ok());
+        assert!(gc_report(&cfg, &GcOptions::default()).await.unwrap().safe);
+        assert_eq!(std::fs::read(db).unwrap(), before);
+        for name in [
+            "secret.key",
+            "tmp",
+            "meltingface.db-wal",
+            "meltingface.db-shm",
+            "meltingface.db-journal",
+        ] {
+            assert!(!data.join(name).exists(), "{name} created by inspection");
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            std::os::unix::fs::symlink(outside, data.join("blobs/sha256/aa")).unwrap();
+            assert!(fsck(&cfg, &FsckOptions::default()).await.is_err());
+            assert!(gc_report(&cfg, &GcOptions::default()).await.is_err());
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&data, &link).unwrap();
+            assert!(fsck(&config(&link), &FsckOptions::default())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("symlink"));
+        }
+    }
+
+    fn age_file(path: &Path) {
+        let file = std::fs::File::open(path).expect("file");
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1)),
+        )
+        .expect("set mtime");
     }
 
     fn now() -> i64 {

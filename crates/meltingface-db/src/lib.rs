@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::SqlitePool;
+use sqlx::{Connection, SqlitePool};
 
 mod audit;
 mod collaborators;
@@ -104,34 +104,37 @@ impl Db {
 
     /// Close both pools, waiting for in-flight queries.
     pub async fn close(&self) {
-        self.write.close().await;
         self.read.close().await;
+        // Keep a standalone connection alive until the pool (including any
+        // returned connections) closes. Its explicitly awaited close gives
+        // SQLite a chance to checkpoint and remove WAL sidecars before exit.
+        let final_connection = self.write.acquire().await.ok().map(|conn| conn.detach());
+        self.write.close().await;
+        if let Some(conn) = final_connection {
+            let _ = conn.close().await;
+        }
     }
 
-    /// Open an existing database without creating it and without migrations.
-    ///
-    /// Used by read-only maintenance (`melt fsck`, `melt gc`): these commands
-    /// must not touch a live or half-restored data directory. The "write" pool
-    /// is a second read-only pool so [`Db`] stays the single handle type; any
-    /// accidental write fails at the SQLite level.
-    pub async fn connect_read_only(url: &str) -> Result<Self> {
-        let options = SqliteConnectOptions::from_str(url)?
+    /// Open a checked, offline database file without migrations or sidecars.
+    /// Callers must exclude writers and reject uncheckpointed sidecars first.
+    pub async fn connect_read_only(path: &std::path::Path) -> Result<Self> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
             .create_if_missing(false)
             .read_only(true)
+            .immutable(true)
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5));
 
-        let write = SqlitePoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(Duration::from_secs(30))
-            .connect_with(options.clone())
-            .await?;
         let read = SqlitePoolOptions::new()
-            .max_connections(8)
+            .max_connections(1)
             .acquire_timeout(Duration::from_secs(30))
             .connect_with(options)
             .await?;
-        Ok(Self { write, read })
+        Ok(Self {
+            write: read.clone(),
+            read,
+        })
     }
 
     /// Round-trip a trivial query; used by health checks and tests.

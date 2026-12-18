@@ -55,6 +55,10 @@ async fn restore_preserves_secret_database_and_blob_hashes() {
 
     let cfg = config(&source);
     let hub = Hub::open(&cfg).await.expect("source hub");
+    hub.db
+        .create_user("fixture", None, None, true)
+        .await
+        .expect("fixture user");
 
     let id = RepoId::parse("acme/restored").expect("repo id");
     let repo = hub
@@ -97,12 +101,21 @@ async fn restore_preserves_secret_database_and_blob_hashes() {
         .expect("read source secret");
     assert!(!secret_before.is_empty());
     let repo_id = repo.id.clone();
+    let lfs_key = hub.lfs_upload_key;
+    let xet = source.join("xet/repos").join(&repo.id);
+    std::fs::create_dir_all(xet.join("shards")).expect("Xet directory");
+    std::fs::create_dir(xet.join("tmp")).expect("Xet staging");
+    std::fs::write(xet.join("shards/example"), b"opaque CAS data").expect("Xet shard fixture");
+    std::fs::write(xet.join("tmp/partial"), b"not durable").expect("Xet staging fixture");
     hub.db.close().await;
     drop(hub);
 
     let manifest = backup_data_dir(&source, &snapshot).await.expect("backup");
     assert_eq!(manifest.format, meltingface_service::FORMAT_VERSION);
-    assert!(manifest.secret_sha256.is_some(), "{manifest:?}");
+    assert_eq!(
+        manifest.secret_sha256,
+        hex::encode(Sha256::digest(&secret_before))
+    );
     assert_eq!(manifest.areas["blobs"].files, 1);
 
     let report = restore_data_dir(&snapshot, &restored, true)
@@ -119,6 +132,33 @@ async fn restore_preserves_secret_database_and_blob_hashes() {
         .await
         .expect("read restored secret");
     assert_eq!(secret_after, secret_before, "secret.key must survive");
+    let restored_xet = restored.join("xet/repos").join(&repo_id);
+    assert_eq!(
+        std::fs::read(restored_xet.join("shards/example")).unwrap(),
+        b"opaque CAS data"
+    );
+    assert!(!restored_xet.join("tmp").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for root in [&snapshot, &restored] {
+            assert_eq!(mode(root), 0o700);
+            assert_eq!(mode(&root.join("secret.key")), 0o600);
+            assert_eq!(mode(&root.join("meltingface.db")), 0o600);
+            let (ab, cd) = oid.fanout();
+            assert_eq!(
+                mode(
+                    &root
+                        .join("blobs/sha256")
+                        .join(ab)
+                        .join(cd)
+                        .join(oid.as_str())
+                ),
+                0o444
+            );
+        }
+    }
 
     let restored_cfg = config(&restored);
     let fsck = maintenance::fsck(
@@ -135,6 +175,16 @@ async fn restore_preserves_secret_database_and_blob_hashes() {
     assert_eq!(fsck.blobs.hash_mismatches, 0);
 
     let restored_hub = Hub::open(&restored_cfg).await.expect("restored hub");
+    assert_eq!(restored_hub.lfs_upload_key, lfs_key);
+    assert!(
+        restored_hub
+            .db
+            .user_by_name("fixture")
+            .await
+            .unwrap()
+            .unwrap()
+            .is_admin
+    );
     let row = restored_hub
         .db
         .lfs_object(oid.as_str())
@@ -167,6 +217,87 @@ async fn restore_preserves_secret_database_and_blob_hashes() {
 }
 
 #[tokio::test]
+async fn rejects_nested_destinations_traversal_and_tampering_without_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let snapshot = dir.path().join("snapshot");
+    let destination = dir.path().join("restored");
+    let hub = Hub::open(&config(&source)).await.unwrap();
+    hub.db.close().await;
+    drop(hub);
+    let xet = source.join("xet");
+    std::fs::create_dir_all(&xet).unwrap();
+    std::fs::write(xet.join("payload"), b"valid").unwrap();
+
+    assert!(backup_data_dir(&source, &source.join("nested"))
+        .await
+        .is_err());
+    assert!(!source.join("nested").exists());
+    backup_data_dir(&source, &snapshot).await.unwrap();
+    assert!(restore_data_dir(&snapshot, &snapshot.join("nested"), true)
+        .await
+        .is_err());
+    std::fs::create_dir(&destination).unwrap();
+    assert!(restore_data_dir(&snapshot, &destination, true)
+        .await
+        .is_err());
+    std::fs::remove_dir(&destination).unwrap();
+
+    let manifest = snapshot.join(meltingface_service::MANIFEST_NAME);
+    let original = std::fs::read(&manifest).unwrap();
+    let mut altered: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let area = altered["areas"].as_object_mut().unwrap();
+    let xet = area.remove("xet").unwrap();
+    area.insert("../escape".into(), xet);
+    std::fs::write(&manifest, serde_json::to_vec(&altered).unwrap()).unwrap();
+    assert!(restore_data_dir(&snapshot, &destination, false)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("area names"));
+    assert!(!destination.exists());
+    assert!(!dir.path().join("escape").exists());
+
+    std::fs::write(&manifest, original).unwrap();
+    std::fs::write(snapshot.join("xet/payload"), b"other").unwrap();
+    assert!(restore_data_dir(&snapshot, &destination, false)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("does not match"));
+    assert!(!destination.exists());
+    assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".melt-incomplete-")));
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path(), snapshot.join("xet/link")).unwrap();
+        assert!(restore_data_dir(&snapshot, &destination, false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected storage entry"));
+        let outside = dir.path().join("redirect");
+        std::os::unix::fs::symlink(&source, &outside).unwrap();
+        assert!(restore_data_dir(&snapshot, &outside.join("new"), false)
+            .await
+            .is_err());
+        assert!(!source.join("new").exists());
+    }
+
+    let key = source.join("secret.key");
+    std::fs::write(&key, b"bad key").unwrap();
+    assert!(backup_data_dir(&source, &dir.path().join("bad-backup"))
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(key).unwrap(), b"bad key");
+    assert!(!dir.path().join("bad-backup").exists());
+}
+
+#[tokio::test]
 async fn restore_refuses_a_non_empty_destination() {
     let source_parent = tempfile::tempdir().expect("source tempdir");
     let snapshot_parent = tempfile::tempdir().expect("snapshot tempdir");
@@ -186,7 +317,7 @@ async fn restore_refuses_a_non_empty_destination() {
     let error = restore_data_dir(&snapshot, &occupied, false)
         .await
         .expect_err("must refuse");
-    assert!(error.to_string().contains("not empty"), "{error}");
+    assert!(error.to_string().contains("already exists"), "{error}");
     assert_eq!(
         std::fs::read(occupied.join("keep.me")).expect("marker intact"),
         b"do not overwrite"

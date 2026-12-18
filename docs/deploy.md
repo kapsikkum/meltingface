@@ -235,37 +235,16 @@ Behaviour worth knowing before pointing this at a large repo:
   downloaded (`storage_reserve_bytes` keeps a reserve). Failed jobs retry with
   exponential backoff and resume from the blob store; a mirror whose job used up
   its attempts is parked in `error` and is resynced with `melt mirror sync`.
-- Historical commits older than the mirrored tips are not fetched, and neither
-  are LFS objects referenced only by them (default policy, see the milestone
-  plan). `git clone --filter=blob:none` still works for the mirrored tips.
+- Selected Git histories stay intact. LFS objects referenced only by older
+  commits are not downloaded by the mirror. `git clone --filter=blob:none`
+  still works for the mirrored tips.
 
 ## Backups and restore
 
-The full procedure, verification steps, and the `melt backup`/`melt restore`
-commands are in [`docs/storage.md`](storage.md). Keep `secret.key` with the
-snapshot: losing it invalidates signed LFS upload URLs and Xet tokens.
-
-State lives in `dataDir`:
-
-- `meltingface.db` (SQLite, WAL) — users, repos, LFS pointers, refs.
-- `secret.key` — HMAC secret for signed LFS URLs and Xet tokens.
-- `repos/` — bare git repositories.
-- `blobs/` — content-addressed LFS blobs, immutable.
-- `xet/` — Xet CAS (M3), regenerable except for in-flight uploads.
-
-Stop `meltingface` first so the database snapshot and the refs agree. Then:
-
-```sh
-sudo -u meltingface melt backup --data-dir /var/lib/meltingface \
-  --to "/backup/meltingface/$(date +%Y%m%d-%H%M%S)"
-```
-
-`melt backup` uses `VACUUM INTO`, copies `repos/`, `blobs/`, `xet/` and
-`secret.key`, and writes a manifest with the database and secret hashes. Restore
-into a fresh directory with `melt restore --from <snapshot> --data-dir <new>`,
-verify with `melt fsck --verify all`, then `chown -R meltingface:meltingface`
-and start the service. [`docs/storage.md`](storage.md) has the full procedure,
-the verification rules and the edge cases.
+Follow the [offline backup and restore procedure](storage.md). Keep the server
+signing key (`secret.key` or the configured `secret_key_file`) and external
+service configuration with your protected backup. Restore into a fresh location
+and run `melt fsck --verify all` before switching the service to it.
 
 ## Hardening and caveats
 

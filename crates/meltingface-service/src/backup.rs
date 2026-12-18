@@ -1,569 +1,484 @@
-//! Consistent offline backup and restore of the data directory.
-//!
-//! The procedure is deliberately conservative:
-//!
-//! * it is **offline**: the caller stops `melt serve` first, so the single-file
-//!   SQLite snapshot and the copied git refs agree;
-//! * the database is exported with `VACUUM INTO`, never by copying a live
-//!   `*.db`/`*.db-wal` pair;
-//! * `secret.key` is part of the snapshot (signed LFS URLs and Xet tokens are
-//!   derived from it) and its hash is recorded;
-//! * `repos/`, `blobs/` and `xet/` are copied with permissions preserved;
-//!   in-flight `tmp/` staging directories are skipped when the service is
-//!   stopped but leftovers may exist;
-//! * a manifest records a sha256 for the database, the secret, and a digest of
-//!   every area's sorted `path\0size` list;
-//! * restore refuses a non-empty destination, re-verifies every manifest
-//!   digest, runs `PRAGMA integrity_check`, and (unless `quick`) re-hashes every
-//!   blob file against its oid.
-//!
-//! Custom `db_url` setups are out of scope: [`backup_data_dir`] requires the
-//! default `{data}/meltingface.db` so it can create a consistent copy. Back up a
-//! custom database separately and document it next to the snapshot.
+//! Offline snapshot and restore. Publish a private, verified directory only
+//! after all work succeeds. No manifest field is used as a filesystem path.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use meltingface_core::HfError;
+use meltingface_store::Oid;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Connection, SqliteConnection};
 
-/// Name of the manifest inside a snapshot directory.
+use crate::secret::parse_secret;
+use crate::storage_path::{self as paths, invalid};
+
+pub use crate::secret::SECRET_FILE;
 pub const MANIFEST_NAME: &str = "meltingface-backup.json";
-
-/// Manifest format version written by this build.
-pub const FORMAT_VERSION: u32 = 1;
-
-/// Default SQLite filename inside the data directory.
+pub const FORMAT_VERSION: u32 = 2;
 pub const DB_FILE: &str = "meltingface.db";
+const AREAS: [&str; 3] = ["blobs", "repos", "xet"];
 
-/// Server secret filename inside the data directory.
-pub const SECRET_FILE: &str = "secret.key";
-
-/// One copied subtree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AreaManifest {
-    /// Regular files copied (symlinks are counted too).
     pub files: u64,
-    /// Total regular-file bytes.
     pub bytes: u64,
-    /// sha256 over sorted `relative/path\0size\n` lines.
+    /// Digest of path, entry type and per-file content hashes in walk order.
     pub digest: String,
 }
 
-/// Snapshot manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackupManifest {
-    /// [`FORMAT_VERSION`].
     pub format: u32,
-    /// Unix seconds when the snapshot started.
     pub created_at: i64,
-    /// Absolute source data directory, for operators reading old snapshots.
     pub source_data_dir: String,
-    /// sha256 of the snapshot database file.
     pub db_sha256: String,
-    /// Size of the snapshot database file.
     pub db_bytes: u64,
-    /// sha256 of `secret.key`, when the source had one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub secret_sha256: Option<String>,
-    /// `repos`, `blobs`, `xet` and any future areas, keyed by directory name.
+    pub secret_sha256: String,
     pub areas: BTreeMap<String, AreaManifest>,
 }
 
-/// What a restore verified.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RestoreReport {
-    /// Destination data directory.
     pub data_dir: String,
-    /// Manifest creation timestamp.
     pub backup_created_at: i64,
-    /// Areas copied, with their file counts.
     pub areas: BTreeMap<String, u64>,
-    /// `PRAGMA integrity_check` result (`ok` on success).
     pub db_integrity: String,
-    /// Database hash matched the manifest.
     pub db_verified: bool,
-    /// Secret was present and matched the manifest.
     pub secret_verified: bool,
-    /// Blob files re-hashed against their oid.
     pub blobs_verified: u64,
-    /// `false` when the caller requested a quick restore.
     pub blob_contents_checked: bool,
 }
 
-/// Write a consistent offline snapshot of `data_dir` into `snapshot_dir`.
-///
-/// `snapshot_dir` must not exist or be empty. The source directory is only
-/// read; the only write is the `VACUUM INTO` target inside the snapshot.
-pub async fn backup_data_dir(
-    data_dir: &Path,
-    snapshot_dir: &Path,
-) -> Result<BackupManifest, HfError> {
-    if !data_dir.is_dir() {
-        return Err(HfError::BadRequest(format!(
-            "data directory {} does not exist",
-            data_dir.display()
-        )));
-    }
-    ensure_empty_destination(snapshot_dir)?;
-    tokio::fs::create_dir_all(snapshot_dir)
-        .await
-        .map_err(|err| internal(format!("creating {}: {err}", snapshot_dir.display())))?;
+/// Snapshot the default local layout. All writers must remain stopped.
+pub async fn backup_data_dir(source: &Path, destination: &Path) -> Result<BackupManifest, HfError> {
+    Ok(backup(source, destination).await?)
+}
 
-    let db_path = data_dir.join(DB_FILE);
-    if !db_path.is_file() {
-        return Err(HfError::BadRequest(format!(
-            "{} is missing; this command only supports the default SQLite database",
-            db_path.display()
-        )));
-    }
-    let snapshot_db = snapshot_dir.join(DB_FILE);
-    vacuum_into(&db_path, &snapshot_db).await?;
-    let db_bytes = tokio::fs::metadata(&snapshot_db)
+async fn backup(source: &Path, destination: &Path) -> anyhow::Result<BackupManifest> {
+    let (source, destination) = check_locations(source, destination)?;
+    let db = source.join(DB_FILE);
+    paths::offline_database(&db)?;
+    let secret = read_secret(&source.join(SECRET_FILE))?;
+    let stage = Stage::new(&destination)?;
+    let snapshot_db = stage.root.join(DB_FILE);
+    let db_target = snapshot_db
+        .to_str()
+        .context("SQLite output path must be UTF-8")?;
+    let mut conn = open_db(&db).await?;
+    sqlx::query("VACUUM INTO ?")
+        .bind(db_target)
+        .execute(&mut conn)
         .await
-        .map_err(|err| internal(format!("stat {}: {err}", snapshot_db.display())))?
-        .len();
-    let db_sha256 = sha256_file_blocking(snapshot_db).map_err(io_internal)?;
+        .context("exporting the snapshot database")?;
+    conn.close().await?;
+    set_private(&snapshot_db)?;
+    File::open(&snapshot_db)?.sync_all()?;
+    check_db(&snapshot_db).await?;
+    let (db_bytes, db_sha256) = hash_file(&snapshot_db)?;
 
     let mut areas = BTreeMap::new();
-    for area in ["repos", "blobs", "xet"] {
-        let source = data_dir.join(area);
-        let destination = snapshot_dir.join(area);
-        let stats = copy_area_blocking(source, destination).map_err(io_internal)?;
-        areas.insert(area.to_owned(), stats);
+    for area in AREAS {
+        let (manifest, _) = copy_area(&source, &stage.root, area, true, true)?;
+        areas.insert(area.to_owned(), manifest);
     }
-
-    let secret_path = data_dir.join(SECRET_FILE);
-    let secret_sha256 = if secret_path.is_file() {
-        let destination = snapshot_dir.join(SECRET_FILE);
-        tokio::fs::copy(&secret_path, &destination)
-            .await
-            .map_err(|err| internal(format!("copying {}: {err}", secret_path.display())))?;
-        set_secret_mode(&destination).map_err(io_internal)?;
-        Some(sha256_file_blocking(destination).map_err(io_internal)?)
-    } else {
-        None
-    };
-
+    private_write(&stage.root.join(SECRET_FILE), &secret)?;
     let manifest = BackupManifest {
         format: FORMAT_VERSION,
         created_at: meltingface_db::now(),
-        source_data_dir: absolute_display(data_dir),
+        source_data_dir: source.display().to_string(),
         db_sha256,
         db_bytes,
-        secret_sha256,
+        secret_sha256: hex::encode(Sha256::digest(&secret)),
         areas,
     };
-    let encoded = serde_json::to_vec_pretty(&manifest)
-        .map_err(|err| internal(format!("encoding the manifest: {err}")))?;
-    tokio::fs::write(snapshot_dir.join(MANIFEST_NAME), encoded)
-        .await
-        .map_err(|err| internal(format!("writing the manifest: {err}")))?;
+    private_write(
+        &stage.root.join(MANIFEST_NAME),
+        &serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    paths::offline_database(&db)?;
+    stage.publish(&destination)?;
     Ok(manifest)
 }
 
-/// Restore a snapshot into an empty `data_dir`.
-///
-/// Does not run migrations: the next `melt serve` (or `Hub::open`) does that.
-/// With `verify_blobs` every file under `blobs/sha256` is re-hashed and checked
-/// against its oid; that is the slow part of a large restore.
+/// Restore and verify before publishing at a path that does not exist.
+/// `verify_blobs` additionally checks that LFS filenames match their hashes;
+/// even a quick restore matches every byte against the backup manifest.
 pub async fn restore_data_dir(
-    snapshot_dir: &Path,
-    data_dir: &Path,
+    source: &Path,
+    destination: &Path,
     verify_blobs: bool,
 ) -> Result<RestoreReport, HfError> {
-    if !snapshot_dir.is_dir() {
-        return Err(HfError::BadRequest(format!(
-            "snapshot directory {} does not exist",
-            snapshot_dir.display()
-        )));
-    }
-    let raw = tokio::fs::read(snapshot_dir.join(MANIFEST_NAME))
-        .await
-        .map_err(|err| internal(format!("reading the backup manifest: {err}")))?;
-    let manifest: BackupManifest = serde_json::from_slice(&raw)
-        .map_err(|err| HfError::BadRequest(format!("invalid backup manifest: {err}")))?;
-    if manifest.format != FORMAT_VERSION {
-        return Err(HfError::BadRequest(format!(
-            "unsupported backup format {}; this build reads {FORMAT_VERSION}",
-            manifest.format
-        )));
-    }
-    ensure_empty_destination(data_dir)?;
-    tokio::fs::create_dir_all(data_dir)
-        .await
-        .map_err(|err| internal(format!("creating {}: {err}", data_dir.display())))?;
+    Ok(restore(source, destination, verify_blobs).await?)
+}
 
-    let mut copied = BTreeMap::new();
-    for (area, expected) in &manifest.areas {
-        let source = snapshot_dir.join(area);
-        if !source.is_dir() {
-            if expected.files == 0 && expected.bytes == 0 {
-                copied.insert(area.clone(), 0);
-                continue;
-            }
-            return Err(HfError::BadRequest(format!(
-                "snapshot is missing the {area} tree"
-            )));
-        }
-        let actual = copy_area_blocking(source, data_dir.join(area)).map_err(io_internal)?;
-        if &actual != expected {
-            return Err(HfError::BadRequest(format!(
-                "restored {area} tree does not match the manifest (files {} vs {}, bytes {} vs {})",
-                actual.files, expected.files, actual.bytes, expected.bytes
-            )));
-        }
-        copied.insert(area.clone(), actual.files);
-    }
+async fn restore(
+    source: &Path,
+    destination: &Path,
+    verify_blobs: bool,
+) -> anyhow::Result<RestoreReport> {
+    let (source, destination) = check_locations(source, destination)?;
+    let manifest_path = source.join(MANIFEST_NAME);
+    anyhow::ensure!(
+        paths::regular(&manifest_path)?.len() <= 64 * 1024,
+        "oversized backup manifest"
+    );
+    let manifest: BackupManifest = serde_json::from_slice(&fs::read(manifest_path)?)?;
+    anyhow::ensure!(
+        manifest.format == FORMAT_VERSION,
+        "unsupported backup format {}",
+        manifest.format
+    );
+    anyhow::ensure!(
+        manifest.areas.len() == AREAS.len()
+            && AREAS.iter().all(|area| manifest.areas.contains_key(*area)),
+        "unexpected backup area names"
+    );
+    let db = source.join(DB_FILE);
+    paths::offline_database(&db)?;
+    let secret = read_secret(&source.join(SECRET_FILE))?;
+    anyhow::ensure!(
+        hex::encode(Sha256::digest(&secret)) == manifest.secret_sha256,
+        "snapshot secret hash does not match the manifest"
+    );
 
-    let db_source = snapshot_dir.join(DB_FILE);
-    let db_bytes = tokio::fs::metadata(&db_source)
-        .await
-        .map_err(|err| HfError::BadRequest(format!("snapshot database is missing: {err}")))?
-        .len();
-    if db_bytes != manifest.db_bytes {
-        return Err(HfError::BadRequest(format!(
-            "snapshot database is {db_bytes} bytes, manifest says {}",
-            manifest.db_bytes
-        )));
-    }
-    let db_hash = sha256_file_blocking(&db_source).map_err(io_internal)?;
-    if db_hash != manifest.db_sha256 {
-        return Err(HfError::BadRequest(
-            "snapshot database hash does not match the manifest".to_owned(),
-        ));
-    }
-    let db_destination = data_dir.join(DB_FILE);
-    tokio::fs::copy(&db_source, &db_destination)
-        .await
-        .map_err(|err| internal(format!("copying the database: {err}")))?;
-    let restored_hash = sha256_file_blocking(&db_destination).map_err(io_internal)?;
-    if restored_hash != manifest.db_sha256 {
-        return Err(HfError::BadRequest(
-            "restored database hash does not match the manifest".to_owned(),
-        ));
-    }
-    let db_integrity = sqlite_integrity_check(&db_destination).await?;
-    if db_integrity != "ok" {
-        return Err(HfError::BadRequest(format!(
-            "restored database failed integrity_check: {db_integrity}"
-        )));
-    }
+    let stage = Stage::new(&destination)?;
+    let restored_db = stage.root.join(DB_FILE);
+    let (bytes, digest) = copy_file(&db, &restored_db, true)?;
+    anyhow::ensure!(
+        bytes == manifest.db_bytes && digest == manifest.db_sha256,
+        "snapshot database does not match the manifest"
+    );
+    check_db(&restored_db).await?;
+    private_write(&stage.root.join(SECRET_FILE), &secret)?;
 
-    let mut secret_verified = false;
-    if let Some(expected) = &manifest.secret_sha256 {
-        let source = snapshot_dir.join(SECRET_FILE);
-        let hash = sha256_file_blocking(&source).map_err(|err| {
-            HfError::BadRequest(format!(
-                "snapshot secret.key is missing or unreadable: {err}"
-            ))
-        })?;
-        if &hash != expected {
-            return Err(HfError::BadRequest(
-                "snapshot secret.key hash does not match the manifest".to_owned(),
-            ));
-        }
-        let destination = data_dir.join(SECRET_FILE);
-        tokio::fs::copy(&source, &destination)
-            .await
-            .map_err(|err| internal(format!("copying secret.key: {err}")))?;
-        set_secret_mode(&destination).map_err(io_internal)?;
-        if sha256_file_blocking(&destination).map_err(io_internal)? != *expected {
-            return Err(HfError::BadRequest(
-                "restored secret.key hash does not match the manifest".to_owned(),
-            ));
-        }
-        secret_verified = true;
+    let mut areas = BTreeMap::new();
+    let mut blobs_verified = 0;
+    for area in AREAS {
+        let (actual, checked) = copy_area(&source, &stage.root, area, false, verify_blobs)?;
+        anyhow::ensure!(
+            actual == manifest.areas[area],
+            "snapshot {area} tree does not match the manifest"
+        );
+        areas.insert(area.to_owned(), actual.files);
+        blobs_verified += checked;
     }
-
-    let blobs_verified = if verify_blobs {
-        verify_blob_tree(&data_dir.join("blobs").join("sha256")).map_err(io_internal)?
-    } else {
-        0
-    };
-
+    stage.publish(&destination)?;
     Ok(RestoreReport {
-        data_dir: absolute_display(data_dir),
+        data_dir: destination.display().to_string(),
         backup_created_at: manifest.created_at,
-        areas: copied,
-        db_integrity,
+        areas,
+        db_integrity: "ok".to_owned(),
         db_verified: true,
-        secret_verified,
+        secret_verified: true,
         blobs_verified,
         blob_contents_checked: verify_blobs,
     })
 }
 
-fn ensure_empty_destination(path: &Path) -> Result<(), HfError> {
-    match std::fs::read_dir(path) {
-        Ok(mut entries) => {
-            if entries.next().is_some() {
-                return Err(HfError::BadRequest(format!(
-                    "{} is not empty; restore/backup needs a fresh directory",
-                    path.display()
-                )));
-            }
-            Ok(())
+fn check_locations(source: &Path, destination: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let source = paths::absolute(source)?;
+    let destination = paths::absolute(destination)?;
+    if source.starts_with(&destination) || destination.starts_with(&source) {
+        return Err(invalid("source and destination must not overlap"));
+    }
+    if !paths::directory(&source)? {
+        return Err(invalid(format!(
+            "source {} does not exist",
+            source.display()
+        )));
+    }
+    if paths::metadata(&destination)?.is_some() {
+        return Err(invalid(format!(
+            "destination {} already exists",
+            destination.display()
+        )));
+    }
+    if !paths::directory(
+        destination
+            .parent()
+            .ok_or_else(|| invalid("no destination parent"))?,
+    )? {
+        return Err(invalid("destination parent directory must already exist"));
+    }
+    Ok((source, destination))
+}
+
+struct Stage {
+    _guard: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Stage {
+    fn new(destination: &Path) -> io::Result<Self> {
+        let parent = destination
+            .parent()
+            .ok_or_else(|| invalid("no destination parent"))?;
+        let guard = tempfile::Builder::new()
+            .prefix(".melt-incomplete-")
+            .tempdir_in(parent)?;
+        let root = guard.path().join("payload");
+        fs::create_dir(&root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(internal(format!("reading {}: {err}", path.display()))),
+        Ok(Self {
+            _guard: guard,
+            root,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn publish(self, destination: &Path) -> io::Result<()> {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        let parent = File::open(
+            destination
+                .parent()
+                .ok_or_else(|| invalid("no destination parent"))?,
+        )?;
+        File::open(&self.root)?.sync_all()?;
+        renameat_with(CWD, &self.root, CWD, destination, RenameFlags::NOREPLACE)?;
+        // A directory-sync failure means publication is complete but durability
+        // could not be confirmed. Never roll back a published directory.
+        parent.sync_all()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn publish(self, _destination: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "atomic storage publication requires Linux",
+        ))
     }
 }
 
-async fn vacuum_into(source: &Path, destination: &Path) -> Result<(), HfError> {
-    let options = SqliteConnectOptions::new()
-        .filename(source)
-        .create_if_missing(false);
-    let mut connection = SqliteConnection::connect_with(&options)
-        .await
-        .map_err(|err| internal(format!("opening {}: {err}", source.display())))?;
-    let escaped = destination.to_string_lossy().replace('\'', "''");
-    let result = sqlx::query(&format!("VACUUM INTO '{escaped}'"))
-        .execute(&mut connection)
-        .await;
-    let closed = connection.close().await;
-    result.map_err(|err| internal(format!("VACUUM INTO {}: {err}", destination.display())))?;
-    closed.map_err(|err| internal(format!("closing the database: {err}")))?;
-    Ok(())
+async fn open_db(path: &Path) -> anyhow::Result<SqliteConnection> {
+    Ok(SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .immutable(true),
+    )
+    .await?)
 }
 
-async fn sqlite_integrity_check(path: &Path) -> Result<String, HfError> {
-    let options = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(false)
-        .read_only(true);
-    let mut connection = SqliteConnection::connect_with(&options)
-        .await
-        .map_err(|err| internal(format!("opening {}: {err}", path.display())))?;
+async fn check_db(path: &Path) -> anyhow::Result<()> {
+    let mut conn = open_db(path).await?;
     let result: String = sqlx::query_scalar("PRAGMA integrity_check")
-        .fetch_one(&mut connection)
-        .await
-        .map_err(|err| internal(format!("integrity_check: {err}")))?;
-    connection
-        .close()
-        .await
-        .map_err(|err| internal(format!("closing the restored database: {err}")))?;
-    Ok(result)
-}
-
-struct AreaAccumulator {
-    files: u64,
-    bytes: u64,
-    digest: Sha256,
-}
-
-impl AreaAccumulator {
-    fn new() -> Self {
-        Self {
-            files: 0,
-            bytes: 0,
-            digest: Sha256::new(),
-        }
-    }
-
-    fn entry(&mut self, relative: &str, bytes: u64) {
-        self.files += 1;
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.digest.update(relative.as_bytes());
-        self.digest.update([0]);
-        self.digest.update(bytes.to_string().as_bytes());
-        self.digest.update(b"\n");
-    }
-
-    fn finish(self) -> AreaManifest {
-        AreaManifest {
-            files: self.files,
-            bytes: self.bytes,
-            digest: hex::encode(self.digest.finalize()),
-        }
-    }
-}
-
-/// Copy `source` into `destination`, skipping `tmp` staging directories.
-///
-/// Performs blocking I/O; the async entry points call it directly today but it
-/// is kept separate so tests can exercise the same code without a runtime.
-fn copy_area_blocking(source: PathBuf, destination: PathBuf) -> io::Result<AreaManifest> {
-    let mut accumulator = AreaAccumulator::new();
-    if !source.is_dir() {
-        return Ok(accumulator.finish());
-    }
-    copy_dir_blocking(&source, &destination, "", &mut accumulator)?;
-    Ok(accumulator.finish())
-}
-
-fn copy_dir_blocking(
-    source: &Path,
-    destination: &Path,
-    relative: &str,
-    accumulator: &mut AreaAccumulator,
-) -> io::Result<()> {
-    std::fs::create_dir_all(destination)?;
-    let mut entries: Vec<std::fs::DirEntry> =
-        std::fs::read_dir(source)?.collect::<Result<_, _>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let file_type = entry.file_type()?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if file_type.is_dir() && name == "tmp" {
-            continue;
-        }
-        let child = if relative.is_empty() {
-            name.clone()
-        } else {
-            format!("{relative}/{name}")
-        };
-        let target = destination.join(&name);
-        if file_type.is_dir() {
-            copy_dir_blocking(&entry.path(), &target, &child, accumulator)?;
-        } else if file_type.is_file() {
-            std::fs::copy(entry.path(), &target)?;
-            let bytes = std::fs::metadata(&target)?.len();
-            accumulator.entry(&child, bytes);
-        } else if file_type.is_symlink() {
-            #[cfg(unix)]
-            {
-                let link = std::fs::read_link(entry.path())?;
-                let _ = std::fs::remove_file(&target);
-                std::os::unix::fs::symlink(&link, &target)?;
-                accumulator.entry(&child, link.to_string_lossy().as_bytes().len() as u64);
-            }
-            #[cfg(not(unix))]
-            {}
-        }
-    }
+        .fetch_one(&mut conn)
+        .await?;
+    anyhow::ensure!(result == "ok", "SQLite integrity_check failed: {result}");
+    anyhow::ensure!(
+        sqlx::query("PRAGMA foreign_key_check")
+            .fetch_optional(&mut conn)
+            .await?
+            .is_none(),
+        "SQLite foreign_key_check failed"
+    );
+    conn.close().await?;
     Ok(())
 }
 
-fn set_secret_mode(path: &Path) -> io::Result<()> {
+fn read_secret(path: &Path) -> io::Result<Vec<u8>> {
+    if paths::regular(path)?.len() > 4096 {
+        return Err(invalid("server secret file is oversized"));
+    }
+    let bytes = fs::read(path)?;
+    parse_secret(path, &bytes)?;
+    Ok(bytes)
+}
+
+fn open_output(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn set_private(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
 }
 
-fn sha256_file_blocking(path: impl AsRef<Path>) -> io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1024 * 1024];
+fn private_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = open_output(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn hash_file(path: &Path) -> io::Result<(u64, String)> {
+    hash_stream(File::open(path)?, io::sink())
+}
+
+fn copy_file(source: &Path, destination: &Path, private: bool) -> io::Result<(u64, String)> {
+    let mut out = open_output(destination)?;
+    let result = hash_stream(File::open(source)?, &mut out)?;
+    if !private {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(source)?.permissions().mode();
+            out.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        }
+    }
+    out.sync_all()?;
+    Ok(result)
+}
+
+fn hash_stream(mut input: impl Read, mut output: impl Write) -> io::Result<(u64, String)> {
+    let mut hash = Sha256::new();
+    let mut bytes = 0;
+    let mut buffer = vec![0; 128 * 1024];
     loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
+        let len = input.read(&mut buffer)?;
+        if len == 0 {
             break;
         }
-        hasher.update(&buffer[..read]);
+        output.write_all(&buffer[..len])?;
+        hash.update(&buffer[..len]);
+        bytes += len as u64;
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok((bytes, hex::encode(hash.finalize())))
 }
 
-/// Re-hash every blob and compare it with its filename and fan-out.
-fn verify_blob_tree(root: &Path) -> io::Result<u64> {
-    if !root.is_dir() {
-        return Ok(0);
+fn copy_area(
+    source: &Path,
+    destination: &Path,
+    area: &str,
+    backup: bool,
+    verify_blobs: bool,
+) -> io::Result<(AreaManifest, u64)> {
+    let from = source.join(area);
+    let to = destination.join(area);
+    let mut walk = CopyArea {
+        area,
+        backup,
+        verify_blobs,
+        files: 0,
+        bytes: 0,
+        checked: 0,
+        hash: Sha256::new(),
+    };
+    if paths::directory(&from)? {
+        walk.directory(&from, &to, Path::new(""))?;
+    } else if backup && area == "xet" {
+        // Xet can be disabled; represent it as an empty tree in the snapshot.
+        fs::create_dir(&to)?;
+        File::open(&to)?.sync_all()?;
+    } else {
+        return Err(invalid(format!("missing storage area {}", from.display())));
     }
-    let mut stack = vec![root.to_path_buf()];
-    let mut verified = 0u64;
-    while let Some(directory) = stack.pop() {
-        for entry in std::fs::read_dir(&directory)? {
-            let entry = entry?;
-            let file_type = entry.file_type()?;
-            if file_type.is_dir() {
-                stack.push(entry.path());
-                continue;
-            }
-            if !file_type.is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.len() != 64
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("blob file name {name:?} is not a sha256 oid"),
-                ));
-            }
-            let cd = directory
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let ab = directory
-                .parent()
-                .and_then(Path::file_name)
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if ab != name[..2] || cd != name[2..4] {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("blob {name} is in the wrong fan-out directory {ab}/{cd}"),
-                ));
-            }
-            let digest = sha256_file_blocking(entry.path())?;
-            if digest != name {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("blob {name} hashes to {digest}"),
-                ));
-            }
-            verified += 1;
+    Ok((
+        AreaManifest {
+            files: walk.files,
+            bytes: walk.bytes,
+            digest: hex::encode(walk.hash.finalize()),
+        },
+        walk.checked,
+    ))
+}
+
+struct CopyArea<'a> {
+    area: &'a str,
+    backup: bool,
+    verify_blobs: bool,
+    files: u64,
+    bytes: u64,
+    checked: u64,
+    hash: Sha256,
+}
+
+impl CopyArea<'_> {
+    fn entry(&mut self, path: &Path, kind: u8) {
+        let name = path.as_os_str().as_encoded_bytes();
+        self.hash.update([kind]);
+        self.hash.update((name.len() as u64).to_le_bytes());
+        self.hash.update(name);
+    }
+
+    fn directory(&mut self, from: &Path, to: &Path, relative: &Path) -> io::Result<()> {
+        if relative.components().count() > 128 {
+            return Err(invalid("storage directory nesting is too deep"));
         }
+        fs::create_dir(to)?;
+        let mut entries = fs::read_dir(from)?.collect::<io::Result<Vec<_>>>()?;
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let path = relative.join(entry.file_name());
+            let target = to.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if self.area == "repos" && relative.as_os_str().is_empty() {
+                if !kind.is_dir() || path.extension().is_none_or(|ext| ext != "git") {
+                    return Err(invalid(format!(
+                        "unexpected repo entry {}",
+                        entry.path().display()
+                    )));
+                }
+                paths::check_git_layout(&entry.path())?;
+            }
+            if kind.is_dir() {
+                if self.backup && self.area == "xet" && is_xet_staging(&path) {
+                    continue;
+                }
+                self.entry(&path, b'd');
+                self.directory(&entry.path(), &target, &path)?;
+            } else if kind.is_file() {
+                let (bytes, digest) = copy_file(&entry.path(), &target, false)?;
+                if self.area == "blobs" && self.verify_blobs {
+                    check_blob(&path, &digest)?;
+                    self.checked += 1;
+                }
+                self.files += 1;
+                self.bytes += bytes;
+                self.entry(&path, b'f');
+                self.hash.update(bytes.to_le_bytes());
+                self.hash.update(digest.as_bytes());
+            } else {
+                return Err(invalid(format!(
+                    "unexpected storage entry {}",
+                    entry.path().display()
+                )));
+            }
+        }
+        File::open(to)?.sync_all()
     }
-    Ok(verified)
 }
 
-fn absolute_display(path: &Path) -> String {
-    path.canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .display()
-        .to_string()
-}
-
-fn internal(message: String) -> HfError {
-    HfError::Internal(anyhow::anyhow!(message))
-}
-
-fn io_internal(err: io::Error) -> HfError {
-    HfError::Internal(anyhow::anyhow!(err))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn area_digest_tracks_paths_and_sizes() {
-        let mut a = AreaAccumulator::new();
-        a.entry("a", 1);
-        a.entry("b", 2);
-        let first = a.finish();
-
-        let mut b = AreaAccumulator::new();
-        b.entry("a", 1);
-        b.entry("b", 2);
-        assert_eq!(first, b.finish());
-
-        let mut c = AreaAccumulator::new();
-        c.entry("a", 2);
-        c.entry("b", 1);
-        assert_ne!(first, c.finish());
+fn is_xet_staging(path: &Path) -> bool {
+    if path == Path::new("tmp") {
+        return true;
     }
+    let mut parts = path.iter();
+    matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(repos), Some(id), Some(tmp), None) if repos == "repos" && tmp == "tmp" && id.to_str().is_some_and(crate::xet::valid_repo_id))
+}
 
-    #[test]
-    fn rejects_non_oid_blob_names() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().join("blobs/sha256/aa/bb");
-        std::fs::create_dir_all(&root).expect("dirs");
-        std::fs::write(root.join("not-a-hash"), b"x").expect("write");
-        assert!(verify_blob_tree(&dir.path().join("blobs/sha256")).is_err());
+fn check_blob(path: &Path, digest: &str) -> io::Result<()> {
+    let oid = Oid::from_hex(digest).map_err(|err| invalid(err.to_string()))?;
+    let (ab, cd) = oid.fanout();
+    if path != Path::new("sha256").join(ab).join(cd).join(digest) {
+        return Err(invalid(format!(
+            "blob {} hashes to {digest} or is misfiled",
+            path.display()
+        )));
     }
+    Ok(())
 }
