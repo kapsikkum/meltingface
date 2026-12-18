@@ -5,23 +5,34 @@
 //! and the operations the API and the CLI share: create a repo, open one,
 //! import an existing git+LFS repository, and re-index its model card.
 
+pub mod backup;
 pub mod card;
 pub mod commit;
 pub mod error;
 pub mod hub;
 mod import;
 pub mod jobs;
+pub mod maintenance;
 pub mod mirror;
 mod push;
 pub mod repo_admin;
 pub mod secret;
+mod storage_path;
 pub mod users;
 pub mod xet;
 
+pub use backup::{
+    backup_data_dir, restore_data_dir, AreaManifest, BackupManifest, RestoreReport, DB_FILE,
+    FORMAT_VERSION, MANIFEST_NAME, SECRET_FILE,
+};
 pub use card::parse_card;
 pub use commit::{AppliedCommit, CommitHeader, CommitOp, CommitPlan};
 pub use error::{db_error, store_error};
 pub use hub::Hub;
+pub use maintenance::{
+    fsck, gc_report, FsckIssue, FsckOptions, FsckReport, GcBlocker, GcOptions, GcReport,
+    HashVerify, LfsCandidate, Severity, XetCandidate,
+};
 pub use repo_admin::{
     ensure_writable, validate_branch_name, validate_tag_name, CreateRepoOutcome, CreateRepoRequest,
     RepoSettings, DEFAULT_BRANCH,

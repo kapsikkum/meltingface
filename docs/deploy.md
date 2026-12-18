@@ -235,49 +235,16 @@ Behaviour worth knowing before pointing this at a large repo:
   downloaded (`storage_reserve_bytes` keeps a reserve). Failed jobs retry with
   exponential backoff and resume from the blob store; a mirror whose job used up
   its attempts is parked in `error` and is resynced with `melt mirror sync`.
-- Historical commits older than the mirrored tips are not fetched, and neither
-  are LFS objects referenced only by them (default policy, see the milestone
-  plan). `git clone --filter=blob:none` still works for the mirrored tips.
+- Selected Git histories stay intact. LFS objects referenced only by older
+  commits are not downloaded by the mirror. `git clone --filter=blob:none`
+  still works for the mirrored tips.
 
 ## Backups and restore
 
-State lives in `dataDir`:
-
-- `meltingface.db` (SQLite, WAL) — users, repos, LFS pointers, refs.
-- `repos/` — bare git repositories.
-- `blobs/` — content-addressed LFS blobs, immutable.
-- `xet/` — Xet CAS (M3), regenerable except for in-flight uploads.
-
-Pause writes during the backup so the database snapshot and repository refs
-agree. The example assumes the default SQLite path, a mounted backup destination,
-and `sqlite3` and `rsync` on the host:
-
-```sh
-stamp=$(date +%Y%m%d-%H%M%S)
-sudo install -d -m 0750 -o meltingface -g meltingface /var/lib/meltingface/backup
-sudo -u meltingface sqlite3 /var/lib/meltingface/meltingface.db \
-  "VACUUM INTO '/var/lib/meltingface/backup/$stamp.db'"
-sudo install -d -m 0700 "/backup/meltingface/snapshots/$stamp"
-sudo install -m 0600 "/var/lib/meltingface/backup/$stamp.db" \
-  "/backup/meltingface/snapshots/$stamp/meltingface.db"
-sudo rsync -a /var/lib/meltingface/repos/ "/backup/meltingface/snapshots/$stamp/repos/"
-sudo rsync -a /var/lib/meltingface/blobs/ /backup/meltingface/blobs/
-```
-
-Protect the backup destination like the live data directory. Blobs are immutable
-and named by hash, so subsequent copies are incremental. Do not copy a live
-`*.db`/`*.db-wal` pair by hand; `VACUUM INTO` yields a consistent single file.
-
-Restore:
-
-1. `systemctl stop meltingface`
-2. Restore into a clean `dataDir`: copy `repos/` and `meltingface.db` from the
-   same completed snapshot, and copy the shared `blobs/` tree. Do not carry over
-   stale WAL or SHM files.
-3. `chown -R meltingface:meltingface <dataDir>`
-4. `systemctl start meltingface`; it re-runs migrations on open.
-5. Spot-check with an authenticated request to `/api/whoami-v2` and a client
-   download.
+Follow the [offline backup and restore procedure](storage.md). Keep the server
+signing key (`secret.key` or the configured `secret_key_file`) and external
+service configuration with your protected backup. Restore into a fresh location
+and run `melt fsck --verify all` before switching the service to it.
 
 ## Hardening and caveats
 

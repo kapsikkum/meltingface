@@ -49,6 +49,15 @@ impl FsBlobStore {
         &self.root
     }
 
+    /// Wrap an existing root without creating any directory.
+    ///
+    /// Read-only maintenance (`melt fsck`, `melt gc`) must not create a layout
+    /// on a data directory that is missing one; [`Self::list`] already reports
+    /// an absent blob tree as empty.
+    pub fn existing(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
     fn blob_dir(&self) -> PathBuf {
         self.root.join(BLOB_PREFIX)
     }

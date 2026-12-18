@@ -217,6 +217,38 @@ impl Db {
         Ok(rows.into_iter().map(|(oid,)| oid).collect())
     }
 
+    /// Every LFS object row, ordered by oid. Read-only inventory for fsck/GC.
+    pub async fn list_lfs_objects(&self) -> Result<Vec<LfsObject>> {
+        let sql = format!("SELECT {LFS_COLUMNS} FROM lfs_objects ORDER BY oid");
+        let objects = sqlx::query_as::<_, LfsObject>(&sql)
+            .fetch_all(self.read_pool())
+            .await?;
+        Ok(objects)
+    }
+
+    /// Every `(repo_id, oid)` edge, ordered. Read-only inventory for fsck/GC.
+    pub async fn all_lfs_refs(&self) -> Result<Vec<(String, String)>> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT repo_id, oid FROM repo_lfs_refs ORDER BY repo_id, oid")
+                .fetch_all(self.read_pool())
+                .await?;
+        Ok(rows)
+    }
+
+    /// Oids with an upload grant that has not expired at `at`.
+    ///
+    /// GC must treat these as reachable even before a commit mentions them: the
+    /// grant is what lets the uploading repository claim shared bytes.
+    pub async fn unexpired_upload_grant_oids(&self, at: i64) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT DISTINCT oid FROM lfs_upload_grants WHERE expires_at >= ? ORDER BY oid",
+        )
+        .bind(at)
+        .fetch_all(self.read_pool())
+        .await?;
+        Ok(rows.into_iter().map(|(oid,)| oid).collect())
+    }
+
     /// Delete object rows that nothing references and that are older than
     /// `grace_secs`. Returns the removed oids so the caller can delete files.
     pub async fn prune_lfs_objects(&self, grace_secs: i64) -> Result<Vec<String>> {

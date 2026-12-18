@@ -16,12 +16,17 @@ meltingface-xet = { path = "../meltingface-xet" }
 anyhow.workspace = true
 futures.workspace = true
 hex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
 
 # Upstream token: the sync engine hands `UpstreamConfig` a `SecretString`
 # resolved from an environment variable at run time.
@@ -49,6 +54,6 @@ serde_norway = "0.9.42"
 
 [dev-dependencies]
 axum.workspace = true
+bytes.workspace = true
 hex.workspace = true
 sha2.workspace = true
-tempfile.workspace = true

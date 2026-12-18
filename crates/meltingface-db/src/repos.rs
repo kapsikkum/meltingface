@@ -296,6 +296,17 @@ impl Db {
         Ok(repo)
     }
 
+    /// Every repository row, ordered by id. Read-only inventory for fsck/GC.
+    ///
+    /// Unfiltered: operators need to see private, gated and disabled repos too.
+    pub async fn list_all_repos(&self) -> Result<Vec<Repo>> {
+        let sql = format!("SELECT {REPO_COLUMNS} FROM repos ORDER BY id");
+        let repos = sqlx::query_as::<_, Repo>(&sql)
+            .fetch_all(self.read_pool())
+            .await?;
+        Ok(repos)
+    }
+
     /// Like [`Db::repo_by_id`] but maps a missing row to [`DbError::NotFound`].
     pub async fn repo_required(&self, id: &str) -> Result<Repo> {
         self.repo_by_id(id).await?.ok_or(DbError::NotFound)

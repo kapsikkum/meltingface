@@ -48,8 +48,9 @@ impl LfsPointer {
         if lines.next() != Some(POINTER_VERSION_LINE) {
             return Err(PointerError::BadVersion);
         }
-        let body = text[POINTER_VERSION_LINE.len() + 1..]
-            .strip_suffix('\n')
+        let body = text
+            .get(POINTER_VERSION_LINE.len() + 1..)
+            .and_then(|body| body.strip_suffix('\n'))
             .ok_or(PointerError::MissingNewline)?;
 
         let mut oid = None;
@@ -219,6 +220,10 @@ mod tests {
     fn rejects_missing_and_bad_fields() {
         let hex = "a".repeat(64);
         let cases = [
+            (
+                POINTER_VERSION_LINE.to_owned(),
+                PointerError::MissingNewline,
+            ),
             (
                 format!("{POINTER_VERSION_LINE}\nsize 1\n"),
                 PointerError::MissingField("oid"),
