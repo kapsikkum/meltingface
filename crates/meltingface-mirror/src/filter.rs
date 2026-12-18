@@ -67,6 +67,11 @@ impl MirrorFilter {
         }
     }
 
+    /// A glob that matches this exact normalized repo-relative path.
+    pub fn literal_path(path: &str) -> String {
+        globset::escape(&normalize(path))
+    }
+
     /// Configured include patterns.
     pub fn include_patterns(&self) -> &[String] {
         &self.include_patterns
@@ -173,6 +178,14 @@ mod tests {
         let bad = vec!["[".to_owned()];
         let error = MirrorFilter::new(&bad, &[]).expect_err("invalid glob");
         assert!(matches!(error, MirrorError::Config(_)), "{error:?}");
+    }
+
+    #[test]
+    fn exact_exclusion_does_not_expand_glob_metacharacters() {
+        let literal = MirrorFilter::literal_path("weights/a[1]*?.bin");
+        let filter = filter(&["*.bin"], &[&literal]);
+        assert!(!filter.accepts("weights/a[1]*?.bin"));
+        assert!(filter.accepts("weights/a1more.bin"));
     }
 
     #[test]

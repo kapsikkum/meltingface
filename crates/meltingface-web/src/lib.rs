@@ -3,6 +3,7 @@
 mod account;
 mod browse;
 mod cards;
+mod mirrors;
 mod repos;
 mod routes;
 mod views;
@@ -35,6 +36,7 @@ const FORM_LIMIT: usize = 8 * 1024;
 pub(crate) struct WebState {
     pub app: Arc<AppState>,
     pub login: Arc<LoginLimits>,
+    pub mirror_plans: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Clone)]
@@ -74,6 +76,7 @@ pub async fn router(app: Arc<AppState>) -> anyhow::Result<Router> {
     let state = WebState {
         app: Arc::clone(&app),
         login: Arc::new(LoginLimits::default()),
+        mirror_plans: Arc::new(tokio::sync::Semaphore::new(2)),
     };
     let api = meltingface_api::router(app);
     let ui = Router::new()
@@ -187,7 +190,13 @@ async fn dispatch(
         Page::Tokens => account::create_token(&state, ctx, request).await,
         Page::RevokeToken => account::revoke_token(&state, ctx, request).await,
         Page::AdminUsers => account::admin_users(&state, ctx).await,
-        Page::AdminMirrors => account::admin_mirrors(&state, ctx).await,
+        Page::AdminMirrors => mirrors::dashboard(&state, ctx, false).await,
+        Page::AdminMirrorStatus => mirrors::dashboard(&state, ctx, true).await,
+        Page::AdminMirrorNew => mirrors::new_form(&state, ctx, &request).await,
+        Page::AdminMirrorPreview => mirrors::preview(&state, ctx, &session, request).await,
+        Page::AdminMirrorSelect => mirrors::select(&state, ctx, &session, request).await,
+        Page::AdminMirrorEnqueue => mirrors::enqueue(&state, ctx, &session, request).await,
+        Page::AdminMirrorRetry => mirrors::retry(&state, ctx, request).await,
         Page::Repo(kind, id, tab) => repos::page(&state, ctx, *kind, id, tab, request).await,
         Page::Static => Err(WebError::not_found()),
     }

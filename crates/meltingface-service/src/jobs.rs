@@ -125,6 +125,35 @@ pub async fn mirror_has_active_job(db: &Db, mirror_id: i64) -> Result<bool, DbEr
     Ok(active_job(db, mirror_id).await?.is_some())
 }
 
+/// Retry the latest failed sync, keeping its approved revision pins, if any.
+/// A stale form must not retry a later job or replace a running job.
+pub async fn retry_mirror_job(hub: &Hub, mirror_id: i64, failed_id: i64) -> Result<(), HfError> {
+    let at = now();
+    let result = sqlx::query(
+        "INSERT INTO jobs (kind, payload, state, max_attempts, created_at, run_after, mirror_id)
+         SELECT job.kind, job.payload, 'queued', job.max_attempts, ?, ?, job.mirror_id
+         FROM jobs job JOIN mirrors mirror ON mirror.id = job.mirror_id
+         WHERE mirror.id = ? AND mirror.state <> 'paused' AND job.id = ?
+           AND job.kind = ? AND job.state = 'failed'
+           AND NOT EXISTS (SELECT 1 FROM jobs other WHERE other.mirror_id = mirror.id
+                           AND (other.id > job.id OR other.state IN ('queued','running')))",
+    )
+    .bind(at)
+    .bind(at)
+    .bind(mirror_id)
+    .bind(failed_id)
+    .bind(mirror::JOB_KIND)
+    .execute(hub.db.write_pool())
+    .await
+    .map_err(|err| db_error(err.into()))?;
+    if result.rows_affected() == 0 {
+        return Err(HfError::Conflict(
+            "This job is no longer eligible for retry.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Recent jobs of a mirror, newest first.
 async fn jobs_for_mirror(db: &Db, mirror_id: i64, limit: i64) -> Result<Vec<Job>, DbError> {
     // `SELECT *` keeps this in step with the `jobs` table without duplicating
@@ -186,8 +215,30 @@ pub async fn scheduler_pass(hub: &Hub) -> Result<SchedulerReport, DbError> {
             report.busy += 1;
             continue;
         }
-        enqueue_sync(&hub.db, mirror.id).await?;
-        report.enqueued.push(mirror.id);
+        // Recheck in the insert. A pinned first job may fail between the
+        // scheduler's read and this write, before the worker marks the mirror
+        // as `error`. Never let the scheduler replace it with an unpinned job.
+        let inserted = sqlx::query(
+            "INSERT INTO jobs (kind, payload, state, max_attempts, created_at, run_after, mirror_id)
+             SELECT ?, ?, 'queued', ?, ?, ?, mirror.id FROM mirrors mirror
+             WHERE mirror.id = ? AND mirror.last_sync_at IS ? AND mirror.state NOT IN ('paused', 'error')
+               AND NOT EXISTS (SELECT 1 FROM jobs job WHERE job.mirror_id = mirror.id
+                               AND job.state IN ('queued', 'running'))
+               AND (SELECT state FROM jobs WHERE mirror_id = mirror.id ORDER BY id DESC LIMIT 1)
+                   IS NOT 'failed'",
+        )
+        .bind(mirror::JOB_KIND)
+        .bind(serde_json::json!({ "mirror_id": mirror.id }).to_string())
+        .bind(meltingface_db::DEFAULT_MAX_ATTEMPTS)
+        .bind(at)
+        .bind(at)
+        .bind(mirror.id)
+        .bind(mirror.last_sync_at)
+        .execute(hub.db.write_pool())
+        .await?;
+        if inserted.rows_affected() != 0 {
+            report.enqueued.push(mirror.id);
+        }
     }
     Ok(report)
 }

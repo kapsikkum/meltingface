@@ -1,5 +1,6 @@
 //! Process configuration: defaults, optional TOML file, `MELT_*` environment.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -35,6 +36,9 @@ pub struct Config {
     pub allow_registration: bool,
     /// Upstream endpoints that mirrors may use.
     pub upstream_allowlist: Vec<String>,
+    /// Optional token environment variable per exact configured endpoint URL.
+    /// Applies to browser-created mirrors; the browser cannot select a variable.
+    pub upstream_token_env: BTreeMap<String, String>,
     /// Maximum number of concurrent mirror downloads.
     pub mirror_concurrency: usize,
     /// Free space kept on the data filesystem, in bytes.
@@ -54,6 +58,7 @@ impl Default for Config {
                 .iter()
                 .map(|url| (*url).to_owned())
                 .collect(),
+            upstream_token_env: BTreeMap::new(),
             mirror_concurrency: 4,
             storage_reserve_bytes: 0,
         }
@@ -106,6 +111,7 @@ mod tests {
         assert_eq!(cfg.data_dir, PathBuf::from("./data"));
         assert!(!cfg.allow_registration);
         assert_eq!(cfg.upstream_allowlist, vec!["https://huggingface.co"]);
+        assert!(cfg.upstream_token_env.is_empty());
         assert_eq!(cfg.mirror_concurrency, 4);
         assert_eq!(cfg.storage_reserve_bytes, 0);
         assert_eq!(cfg.public_url, None);
@@ -137,6 +143,9 @@ allow_registration = true
 mirror_concurrency = 16
 storage_reserve_bytes = 1073741824
 upstream_allowlist = ["https://huggingface.co", "https://hf.example.net"]
+
+[upstream_token_env]
+"https://huggingface.co" = "HF_TOKEN"
 "#
         )
         .expect("write config");
@@ -150,6 +159,7 @@ upstream_allowlist = ["https://huggingface.co", "https://hf.example.net"]
         assert_eq!(cfg.mirror_concurrency, 16);
         assert_eq!(cfg.storage_reserve_bytes, 1_073_741_824);
         assert_eq!(cfg.upstream_allowlist.len(), 2);
+        assert_eq!(cfg.upstream_token_env["https://huggingface.co"], "HF_TOKEN");
         assert_eq!(
             cfg.database_url(),
             "sqlite:///srv/meltingface/meltingface.db"

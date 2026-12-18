@@ -1,0 +1,47 @@
+<section class="panel" id="mirror-status" {% if polling %}hx-get="/admin/mirrors/status" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+  <div class="panel-head">
+    <h2>Configured mirrors</h2>
+    <span class="muted">{{ queued }} queued</span>
+  </div>
+  {% if mirrors.is_empty() %}
+  <p class="empty">No mirrors configured.</p>
+  {% else %}
+  <div class="tbl-wrap">
+    <table class="tbl mirror-table">
+      <thead><tr><th scope="col">Repository</th><th scope="col">Last publication</th><th scope="col">Latest sync job</th></tr></thead>
+      <tbody>
+      {% for mirror in mirrors %}
+      <tr>
+        <td><strong class="mono">{{ mirror.local }}</strong> <span class="pill">{{ mirror.kind }}</span>
+          <div class="muted">{{ mirror.upstream }} · {{ mirror.endpoint }}</div>
+        </td>
+        <td><span class="pill">{{ mirror.state }}</span>
+          {% if let Some(sha) = mirror.sha %}
+          <div><code>{{ sha }}</code></div><div class="muted">{{ mirror.synced }}</div>
+          {% else %}<div class="muted">Not published yet</div>{% endif %}
+        </td>
+        <td>
+          {% if let Some(row) = mirror.job %}
+          <span class="pill">{{ row.job.state }}</span> <span class="muted">#{{ row.job.id }} · {{ row.job.attempts }}/{{ row.job.max_attempts }} attempts</span>
+          {% if row.job.bytes_total > 0 %}
+          <div><progress aria-label="LFS download progress for {{ mirror.local }}" value="{{ row.job.bytes_done }}" max="{{ row.job.bytes_total }}"></progress></div>
+          <div class="muted">{{ row.done }} / {{ row.total }} · {{ row.job.files_done }}/{{ row.job.files_total }} objects</div>
+          {% endif %}
+          {% if let Some(message) = row.message %}<div>{{ message }}</div>{% endif %}
+          {% if row.can_retry %}
+          <form method="post" action="/admin/mirrors/retry">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="mirror" value="{{ mirror.id }}">
+            <input type="hidden" name="job" value="{{ row.job.id }}">
+            <button type="submit" class="btn btn-small" aria-label="Retry job {{ row.job.id }}">Retry job</button>
+          </form>
+          {% endif %}
+          {% else %}<span class="muted">No jobs yet</span>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
