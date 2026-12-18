@@ -1,0 +1,761 @@
+//! The Xet CAS surface: the write-token route plus the ingest subset of `/xet`.
+//!
+//! Wire spec: `docs/xet-ingest.md` §1.2, §1.3 and §6; plan §4.5. The domain
+//! layer lives in `meltingface-service::xet` (tokens, stores, concurrency) and
+//! `meltingface-xet` (formats, validation, reconstruction); this module only
+//! turns HTTP into calls and HTTP statuses.
+//!
+//! `casUrl` handed to the client is `{public_url}/xet` (no trailing slash) and
+//! the client appends `/v1/...`, so this is the whole route table:
+//!
+//! | request | answer |
+//! |---|---|
+//! | `GET  /api/{t}/{repo}/xet-write-token/{rev}` | token JSON + `X-Xet-*` headers |
+//! | `GET  /api/{t}/{repo}/xet-read-token/{rev}` | `404` (downloads never use Xet) |
+//! | `GET  /xet/v1/chunks/{prefix}/{hash}` | `404` — disables global dedupe |
+//! | `POST /xet/v1/xorb-grants/{prefix}/{hash}` | `404` — forces direct xorb upload |
+//! | `POST /xet/v1/xorbs/{prefix}/{hash}` | ingest, `{"was_inserted":bool}` |
+//! | `HEAD /xet/v1/xorbs/{prefix}/{hash}` | `200`/`404` |
+//! | `POST /xet/v2/shards` | `404` — the client falls back to v1 |
+//! | `POST /xet/v1/shards` | reconstruct, `{"result":1,"shard_hash":"<hex>"}` |
+//! | `POST /xet/v1/telemetry` | `200 {}` (fire and forget) |
+//!
+//! Two rules from the spec are load bearing:
+//!
+//! * the grant route must answer `404` and not `501`, because only `404` maps to
+//!   `Unavailable` in the client and makes it take the direct path
+//!   (`xet:xet_client/src/cas_client/remote_client.rs:521-524`);
+//! * a `5xx` is retried five times, so client-caused rejections must be `400`,
+//!   `401`, `403` or `413` (`retry_wrapper.rs:583-591`).
+
+use axum::body::{to_bytes, Body};
+use axum::response::{IntoResponse, Response};
+use futures::StreamExt;
+use http::header::{self, HeaderName, HeaderValue};
+use http::{HeaderMap, Method, StatusCode};
+use meltingface_auth::{Action, Actor};
+use meltingface_core::{HfError, RepoId, RepoType, Revision};
+use meltingface_db::{now, Repo};
+use meltingface_service::db_error;
+use meltingface_store::ByteStream;
+use meltingface_xet::format::shard::shard_hash;
+use meltingface_xet::{ingest_shard, MerkleHash, XetError, XetTokenClaims, XetTokens};
+use serde_json::json;
+
+use crate::error::{json_error, method_not_allowed, ApiError, X_ERROR_CODE};
+use crate::state::AppState;
+
+/// Lifetime of a minted CAS token, in seconds.
+///
+/// The client refreshes 30 s before expiry, which costs one cheap GET, so a
+/// long life only saves requests. `docs/xet-ingest.md` §6 suggests one hour;
+/// two keeps a slow `upload_folder` from needing a refresh mid-batch.
+pub const TOKEN_TTL_SECS: u64 = 2 * 60 * 60;
+
+/// Path suffix appended to the public URL to form `casUrl`.
+pub const CAS_PATH: &str = "/xet";
+
+/// Whether `path` belongs to the CAS surface (`/xet` and below).
+///
+/// CAS requests carry the Xet bearer token, not a Hub token, so the normal auth
+/// extractor must not interpret them.
+pub fn is_cas_path(path: &str) -> bool {
+    path == CAS_PATH || path.starts_with("/xet/")
+}
+
+/// Segment a xorb/shard path may use for the (ignored) storage prefix.
+///
+/// The openapi document says `default-merkledb`, the 1.8.x client sends its
+/// configured `data.default_prefix` (`default`). The prefix never selects
+/// storage here, so any single well-formed segment is accepted
+/// (`docs/xet-ingest.md` §1.3).
+const MAX_PREFIX_LEN: usize = 64;
+
+/// One parsed CAS request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CasRequest {
+    /// `.../v1/xorbs/{prefix}/{hash}` (POST upload, HEAD existence).
+    Xorb {
+        /// Storage prefix, accepted and ignored.
+        prefix: String,
+        /// 64-character hex xorb merkle hash from the URL.
+        hash: String,
+    },
+    /// `.../v1/shards`.
+    Shard,
+    /// `.../v1/telemetry` (accepted and discarded).
+    Telemetry,
+    /// Anything else, including every `/v2/*` and grant/chunk path.
+    NotFound,
+}
+
+/// Parse the segments *after* the leading `xet` segment.
+pub fn parse_cas(tail: &[&str]) -> CasRequest {
+    match tail {
+        ["v1", "xorbs", prefix, hash] => match (prefix_segment(prefix), hash_segment(hash)) {
+            (true, true) => CasRequest::Xorb {
+                prefix: (*prefix).to_owned(),
+                hash: (*hash).to_owned(),
+            },
+            _ => CasRequest::NotFound,
+        },
+        ["v1", "shards"] => CasRequest::Shard,
+        ["v1", "telemetry"] => CasRequest::Telemetry,
+        _ => CasRequest::NotFound,
+    }
+}
+
+/// A single, non-empty path segment safe to echo into logs.
+fn prefix_segment(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && prefix.len() <= MAX_PREFIX_LEN
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// A 64-character lowercase-or-uppercase hex merkle hash.
+fn hash_segment(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// `{public_url}/xet`, the value the client concatenates `/v1/...` onto.
+pub fn cas_url(public_url: &str) -> String {
+    let base = public_url.trim_end_matches('/');
+    format!("{}{CAS_PATH}", base.strip_suffix(CAS_PATH).unwrap_or(base))
+}
+
+/// Read the `Authorization: Bearer <token>` value, if present.
+///
+/// The Scheme match is case-insensitive; `Basic` and anything else is rejected
+/// (`None`) because CAS only ever presents a bearer token.
+pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// Verify the request's bearer token as a write token and return its claims.
+pub fn verify_write_token(
+    tokens: &XetTokens,
+    headers: &HeaderMap,
+    now: u64,
+) -> Result<XetTokenClaims, XetError> {
+    let token = bearer_token(headers)
+        .ok_or_else(|| XetError::BadToken("missing Bearer token".to_owned()))?;
+    tokens.verify_write(token, now)
+}
+
+/// Whether a declared body length already exceeds `max` (cheap early rejection).
+pub fn over_cap(declared: Option<u64>, max: u64) -> bool {
+    declared.is_some_and(|length| length > max)
+}
+
+/// `Content-Length` as a number, when present and well formed.
+fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether the query string carries `?name=1` (also accepts `true`/empty).
+pub fn query_flag(query: Option<&str>, name: &str) -> bool {
+    let Some(query) = query else {
+        return false;
+    };
+    query.split('&').any(|pair| {
+        let (key, value) = match pair.split_once('=') {
+            Some((key, value)) => (key, value),
+            None => (pair, ""),
+        };
+        key == name && !matches!(value, "0" | "false" | "False")
+    })
+}
+
+/// `GET /api/{t}/{repo}/xet-write-token/{rev}`.
+///
+/// Requires write access to the repository; mirrors refuse uploads with `403`
+/// because they are read-only by construction.
+pub async fn write_token(
+    state: &AppState,
+    actor: &Actor,
+    repo_type: RepoType,
+    id: &RepoId,
+    revision: &Revision,
+    query: Option<&str>,
+) -> Response {
+    let Some(xet) = state.hub.xet.as_ref() else {
+        // 2.x has no fallback to LFS, so this aborts the upload with a readable
+        // error instead of pretending the route exists.
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "xet upload ingest is disabled on this server (set MELT_XET_ENABLED=1)",
+        );
+    };
+
+    let repo = match state.hub.find_repo(repo_type, id).await {
+        Ok(Some(repo)) => repo,
+        Ok(None) => {
+            return ApiError::new(HfError::repo_not_found(actor.is_anonymous())).into_response()
+        }
+        Err(err) => return ApiError::new(err).into_response(),
+    };
+    if repo.mirror_id.is_some() {
+        return ApiError::new(HfError::Forbidden)
+            .with_message("this repository is a mirror; uploads are refused")
+            .into_response();
+    }
+    if let Err(err) = state.hub.authorize(actor, &repo, Action::Write).await {
+        return ApiError::new(err).into_response();
+    }
+
+    // `create_pr` sends the literal revision `None`, which cannot exist yet.
+    let create_pr = query_flag(query, "create_pr");
+    let revision_text = revision.as_str();
+    if !(create_pr && revision_text == "None") {
+        match revision_acceptable(state, &repo, revision_text).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return ApiError::new(HfError::RevisionNotFound)
+                    .with_message("revision not found.")
+                    .into_response()
+            }
+            Err(err) => return ApiError::new(err).into_response(),
+        }
+    }
+
+    let exp = now().max(0) as u64 + TOKEN_TTL_SECS;
+    let claims = XetTokenClaims::write(repo.id.clone(), revision_text, exp);
+    match xet.tokens().response(&claims, &cas_url(&state.public_url)) {
+        Ok(body) => token_response(&body),
+        Err(err) => xet_error_response(&err),
+    }
+}
+
+/// `GET /api/{t}/{repo}/xet-read-token/{rev}` — never implemented.
+///
+/// Downloads stay on plain HTTP/LFS: we never emit `X-Xet-Hash`, so a client
+/// never asks for a read token (`docs/api-compat.md` §10.1).
+pub fn read_token() -> Response {
+    json_error(
+        StatusCode::NOT_FOUND,
+        "xet download tokens are not issued; downloads use plain HTTP",
+    )
+}
+
+/// A revision is acceptable when it is a branch (or a pull request reference),
+/// or when the repo has no commits yet (the first upload to a fresh repo must
+/// not be rejected).
+///
+/// Tags and raw commit ids are refused: a write token is only ever minted for a
+/// place the following commit route can actually write to, so a client cannot
+/// ingest blobs under a revision that can never reference them.
+async fn revision_acceptable(
+    state: &AppState,
+    repo: &Repo,
+    revision: &str,
+) -> Result<bool, HfError> {
+    let git = match state.hub.open_git(repo) {
+        Ok(git) => git,
+        Err(err) => {
+            // No readable bare repo yet: let the commit route judge, do not
+            // block a first upload on a repository that is still being created.
+            tracing::debug!(error = %err, "cannot open the repo to validate the xet revision");
+            return Ok(true);
+        }
+    };
+    match git.resolve_rev(revision).await {
+        Ok(resolved) => Ok(resolved
+            .ref_name
+            .as_deref()
+            .is_some_and(|name| name.starts_with("refs/heads/") || name.starts_with("refs/pr/"))),
+        Err(HfError::RevisionNotFound) => {
+            // An empty repository resolves nothing, not even its default branch.
+            match git.resolve_rev(&repo.default_branch).await {
+                Ok(_) => Ok(false),
+                Err(HfError::RevisionNotFound) => Ok(true),
+                Err(err) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Serialize the token body and attach the three `X-Xet-*` headers.
+fn token_response(body: &meltingface_xet::XetTokenResponse) -> Response {
+    let payload = match serde_json::to_string(body) {
+        Ok(payload) => payload,
+        Err(err) => {
+            tracing::error!(error = %err, "serializing xet token response");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error.");
+        }
+    };
+    let mut response = Response::new(Body::from(payload));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    for (name, value) in body.headers() {
+        let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        let Ok(value) = HeaderValue::from_str(&value) else {
+            continue;
+        };
+        response.headers_mut().insert(name, value);
+    }
+    response
+}
+
+/// Everything under `/xet`: the CAS subset the 1.8.x uploader uses.
+pub async fn cas(
+    state: &AppState,
+    method: &Method,
+    headers: &HeaderMap,
+    tail: &[String],
+    body: Body,
+) -> Response {
+    let segments: Vec<&str> = tail.iter().map(String::as_str).collect();
+    match parse_cas(&segments) {
+        CasRequest::Xorb { prefix, hash } => {
+            if *method == Method::POST {
+                xorb_upload(state, headers, &prefix, &hash, body).await
+            } else if *method == Method::HEAD {
+                xorb_head(state, headers, &prefix, &hash).await
+            } else {
+                method_not_allowed(&[Method::POST, Method::HEAD])
+            }
+        }
+        CasRequest::Shard => {
+            if *method == Method::POST {
+                shard_upload(state, headers, body).await
+            } else {
+                method_not_allowed(&[Method::POST])
+            }
+        }
+        CasRequest::Telemetry => {
+            if *method == Method::POST {
+                // Fire and forget: the client ignores the body entirely
+                // (`xet:xet_client/src/cas_client/telemetry/sink.rs:85-90`).
+                json_response(StatusCode::OK, &json!({}))
+            } else {
+                method_not_allowed(&[Method::POST])
+            }
+        }
+        CasRequest::NotFound => json_error(StatusCode::NOT_FOUND, "Not Found"),
+    }
+}
+
+/// `POST /xet/v1/xorbs/{prefix}/{hash}`: store a footerless xorb body.
+async fn xorb_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    prefix: &str,
+    hash: &str,
+    body: Body,
+) -> Response {
+    let (xet, repo) = match ingest_context(state, headers).await {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    let store = match xet.repo_store(&repo.id).await {
+        Ok(store) => store,
+        Err(err) => return hf_error_response(err),
+    };
+    let Ok(hash) = MerkleHash::from_hex(hash) else {
+        return xet_error_response(&XetError::BadXorb(
+            "the URL hash is not 64 hex characters".to_owned(),
+        ));
+    };
+    if over_cap(content_length(headers), xet.limits().max_xorb_bytes) {
+        return xet_error_response(&XetError::XorbTooLarge {
+            size: content_length(headers).unwrap_or_default(),
+            max: xet.limits().max_xorb_bytes,
+        });
+    }
+
+    // Waiting for a slot (rather than rejecting) is what the adaptive client
+    // pool expects; the cap keeps memory bounded at `concurrency * max_xorb`.
+    let _slot = xet.xorb_slot().await;
+    let stream: ByteStream = Box::pin(
+        body.into_data_stream()
+            .map(|item| item.map_err(std::io::Error::other)),
+    );
+    match store.xorbs().put_footerless_stream(&hash, stream).await {
+        Ok(was_inserted) => {
+            tracing::debug!(xorb = %hash, prefix, was_inserted, "xet xorb upload");
+            json_response(StatusCode::OK, &json!({ "was_inserted": was_inserted }))
+        }
+        Err(err) => xet_error_response(&err),
+    }
+}
+
+/// `HEAD /xet/v1/xorbs/{prefix}/{hash}`: does the server already hold it?
+///
+/// The 1.8.x uploader never calls this; it exists so the CAS surface answers the
+/// same question the upload does instead of leaking a `404` shaped hole.
+async fn xorb_head(state: &AppState, headers: &HeaderMap, prefix: &str, hash: &str) -> Response {
+    let (xet, repo) = match ingest_context(state, headers).await {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    let store = match xet.repo_store(&repo.id).await {
+        Ok(store) => store,
+        Err(err) => return hf_error_response(err),
+    };
+    let Ok(hash) = MerkleHash::from_hex(hash) else {
+        return json_error(StatusCode::NOT_FOUND, "Not Found");
+    };
+    match store.xorbs().exists(&hash).await {
+        Ok(true) => {
+            tracing::debug!(xorb = %hash, prefix, "xet xorb head");
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::OK;
+            response
+        }
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "Not Found"),
+        Err(err) => xet_error_response(&err),
+    }
+}
+
+/// `POST /xet/v1/shards`: validate a shard and reconstruct every file it names.
+///
+/// Synchronous on purpose (`docs/xet-ingest.md` §4.3): the client's next request
+/// is the commit that references these blobs, and the v1 shard POST has no read
+/// timeout, so finishing here removes any need for cross-handler coordination.
+async fn shard_upload(state: &AppState, headers: &HeaderMap, body: Body) -> Response {
+    let (xet, repo) = match ingest_context(state, headers).await {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    let store = match xet.repo_store(&repo.id).await {
+        Ok(store) => store,
+        Err(err) => return hf_error_response(err),
+    };
+    let max = xet.limits().max_shard_bytes;
+    if over_cap(content_length(headers), max) {
+        return xet_error_response(&XetError::ShardTooLarge {
+            size: content_length(headers).unwrap_or_default(),
+            max,
+        });
+    }
+
+    let _slot = xet.shard_slot().await;
+    let limit = usize::try_from(max).unwrap_or(usize::MAX);
+    let bytes = match to_bytes(body, limit).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return xet_error_response(&XetError::ShardTooLarge {
+                size: max.saturating_add(1),
+                max,
+            });
+        }
+    };
+    if bytes.len() as u64 > max {
+        return xet_error_response(&XetError::ShardTooLarge {
+            size: bytes.len() as u64,
+            max,
+        });
+    }
+
+    let hash = shard_hash(&bytes);
+    let tmp = store.tmp_dir();
+    // Reconstruction reads xorbs from *this repository's* store only, so a
+    // shard cannot name chunks another repository uploaded.
+    let ingested = match ingest_shard(&bytes, store.xorbs(), state.hub.store.as_ref(), &tmp).await {
+        Ok(ingested) => ingested,
+        Err(err) => return xet_error_response(&err),
+    };
+
+    // Record the blob inventory plus a *repo-scoped* upload grant for every
+    // reconstructed oid. `repo_lfs_refs` stays untouched: the commit that
+    // references these oids does that, so a shard never makes an object
+    // downloadable or claimable on its own.
+    let mut reconstructed = 0u64;
+    for file in &ingested {
+        let size = i64::try_from(file.size).unwrap_or(i64::MAX);
+        if let Err(err) = state
+            .hub
+            .db
+            .upsert_lfs_object(file.sha256.as_str(), size)
+            .await
+        {
+            return hf_error_response(db_error(err));
+        }
+        if let Err(err) = state
+            .hub
+            .record_upload_grant(&repo.id, &file.sha256, file.size)
+            .await
+        {
+            return hf_error_response(err);
+        }
+        reconstructed += file.size;
+    }
+    tracing::debug!(
+        shard = %hash,
+        files = ingested.len(),
+        bytes = reconstructed,
+        "xet shard ingested"
+    );
+
+    json_response(
+        StatusCode::OK,
+        &json!({ "result": 1, "shard_hash": hash.hex() }),
+    )
+}
+
+/// Verify the bearer token and resolve the repository it is bound to.
+///
+/// The repository comes from the signed claims, never from the URL or body; the
+/// token must still point at an existing, writable, non-mirror repo. There is no
+/// actor in a CAS request, so this is the whole authorization check (a token is
+/// self-contained, `docs/xet-ingest.md` §6).
+async fn ingest_context<'a>(
+    state: &'a AppState,
+    headers: &HeaderMap,
+) -> Result<(&'a meltingface_service::XetService, Repo), Response> {
+    let Some(xet) = state.hub.xet.as_ref() else {
+        return Err(json_error(StatusCode::NOT_FOUND, "Not Found"));
+    };
+    let claims = verify_write_token(xet.tokens(), headers, now().max(0) as u64)
+        .map_err(|err| xet_error_response(&err))?;
+
+    let repo = match state.hub.db.repo_by_id(&claims.repo_uuid).await {
+        Ok(Some(repo)) => repo,
+        // The token outlived its repository, or was minted elsewhere.
+        Ok(None) => return Err(xet_error_response(&XetError::WrongRepo)),
+        Err(err) => return Err(hf_error_response(db_error(err))),
+    };
+    if repo.mirror_id.is_some() {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "this repository is a mirror; uploads are refused",
+        ));
+    }
+    if repo.disabled {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Access to this resource is disabled.",
+        ));
+    }
+    tracing::debug!(repo = %repo.full_id(), "xet ingest for repository");
+    Ok((xet, repo))
+}
+
+/// Map a [`XetError`] onto the CAS response: the exact status, a JSON body, and
+/// the Hub `X-Error-Code` so a client can tell rejections apart.
+fn xet_error_response(err: &XetError) -> Response {
+    tracing::warn!(code = err.error_code(), message = %err.message(), "Xet request rejected");
+    if err.status_code() >= 500 {
+        tracing::error!(error = %err, "xet ingest failure");
+    } else {
+        tracing::debug!(status = err.status_code(), error = %err, "xet request rejected");
+    }
+    let status =
+        StatusCode::from_u16(err.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = json_error(status, &err.message());
+    if let Ok(value) = HeaderValue::from_str(err.error_code()) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(X_ERROR_CODE), value);
+    }
+    response
+}
+
+/// Map a Hub error (database, blob store) onto a CAS response.
+fn hf_error_response(err: HfError) -> Response {
+    if let HfError::Internal(detail) = &err {
+        tracing::error!(error = %detail, "xet backend failure");
+    }
+    json_error(err.status(), &err.message())
+}
+
+/// `200` with a JSON body.
+fn json_response(status: StatusCode, body: &serde_json::Value) -> Response {
+    let mut response = Response::new(Body::from(body.to_string()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers_with(name: &'static str, value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_str(value).expect("header"),
+        );
+        headers
+    }
+
+    #[test]
+    fn parses_the_cas_route_table() {
+        let hash = "A".repeat(64);
+        let expected = CasRequest::Xorb {
+            prefix: "default".to_owned(),
+            hash: hash.clone(),
+        };
+        assert_eq!(
+            parse_cas(&["v1", "xorbs", "default", hash.as_str()]),
+            expected
+        );
+
+        // The prefix is accepted and ignored, whatever the client calls it.
+        for prefix in ["default", "default-merkledb", "x"] {
+            assert!(matches!(
+                parse_cas(&["v1", "xorbs", prefix, hash.as_str()]),
+                CasRequest::Xorb { .. }
+            ));
+        }
+        assert_eq!(parse_cas(&["v1", "shards"]), CasRequest::Shard);
+        assert_eq!(parse_cas(&["v1", "telemetry"]), CasRequest::Telemetry);
+
+        // v2 shards, grants and chunk probes must not exist: the client keys its
+        // fallbacks off a 404 from exactly these paths.
+        let lower = "a".repeat(64);
+        let truncated = lower[..63].to_owned();
+        let not_hex = "z".repeat(64);
+        let tails: Vec<Vec<&str>> = vec![
+            vec!["v2", "shards"],
+            vec!["v1", "xorb-grants", "default", lower.as_str()],
+            vec!["v1", "chunks", "default", lower.as_str()],
+            vec!["v1", "xorbs", "default"],
+            vec!["v1", "xorbs", "default", "short"],
+            vec!["v1", "xorbs", "default", truncated.as_str()],
+            vec!["v1", "xorbs", "default", not_hex.as_str()],
+            vec!["v1", "xorbs", "", lower.as_str()],
+            vec!["v1", "xorbs", "default", lower.as_str(), "extra"],
+            vec!["v1"],
+            vec![],
+        ];
+        for tail in tails {
+            assert_eq!(parse_cas(&tail), CasRequest::NotFound, "{tail:?}");
+        }
+    }
+
+    #[test]
+    fn builds_the_cas_url_without_a_trailing_slash() {
+        assert_eq!(cas_url("http://host:8080"), "http://host:8080/xet");
+        assert_eq!(
+            cas_url("https://hf.example.com/"),
+            "https://hf.example.com/xet"
+        );
+        assert_eq!(
+            cas_url("https://hf.example.com/xet/"),
+            "https://hf.example.com/xet"
+        );
+    }
+
+    #[test]
+    fn extracts_only_bearer_tokens() {
+        assert_eq!(
+            bearer_token(&headers_with("authorization", "Bearer mfx1.abc.def")),
+            Some("mfx1.abc.def")
+        );
+        assert_eq!(
+            bearer_token(&headers_with("authorization", "bearer   spaced  ")),
+            Some("spaced")
+        );
+        assert_eq!(
+            bearer_token(&headers_with("authorization", "Basic dXNlcjpwdw==")),
+            None
+        );
+        assert_eq!(
+            bearer_token(&headers_with("authorization", "Bearer ")),
+            None
+        );
+        assert_eq!(bearer_token(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn rejects_a_token_bound_to_another_repo() {
+        let tokens = XetTokens::new([5u8; 32]);
+        let now = 1_700_000_000;
+        let claims = XetTokenClaims::write("repo-a-uuid", "main", now + TOKEN_TTL_SECS);
+        let token = tokens.issue(&claims).expect("issue");
+        let headers = headers_with("authorization", &format!("Bearer {token}"));
+
+        let verified = verify_write_token(&tokens, &headers, now).expect("verify");
+        assert_eq!(verified, claims);
+        // Bind the token to its own repo, then to a different one.
+        tokens
+            .verify_write_for_repo(&token, now, "repo-a-uuid")
+            .expect("own repo");
+        assert!(matches!(
+            tokens.verify_write_for_repo(&token, now, "repo-b-uuid"),
+            Err(XetError::WrongRepo)
+        ));
+        // The same token presented as a read/default bearer is still a write
+        // token; only repo binding and expiry can stop it.
+        assert!(tokens.verify_write(&token, now + TOKEN_TTL_SECS).is_err());
+    }
+
+    #[test]
+    fn caps_the_declared_body_length() {
+        let max = 96 * 1024 * 1024;
+        assert!(!over_cap(None, max));
+        assert!(!over_cap(Some(0), max));
+        assert!(!over_cap(Some(max), max));
+        assert!(over_cap(Some(max + 1), max));
+        assert!(over_cap(Some(u64::MAX), max));
+        // `max_shard_bytes` is the shard cap, not the xorb cap.
+        assert!(over_cap(Some(4 * 1024 * 1024 * 1024), 256 * 1024 * 1024));
+    }
+
+    #[test]
+    fn reads_the_create_pr_flag() {
+        assert!(query_flag(Some("create_pr=1"), "create_pr"));
+        assert!(query_flag(Some("create_pr"), "create_pr"));
+        assert!(query_flag(Some("a=1&create_pr=true"), "create_pr"));
+        assert!(!query_flag(Some("create_pr=0"), "create_pr"));
+        assert!(!query_flag(Some("create_pr=false"), "create_pr"));
+        assert!(!query_flag(Some("other=1"), "create_pr"));
+        assert!(!query_flag(None, "create_pr"));
+    }
+
+    #[test]
+    fn xet_errors_keep_their_status_and_code() {
+        let response = xet_error_response(&XetError::XorbTooLarge { size: 10, max: 5 });
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            response
+                .headers()
+                .get(X_ERROR_CODE)
+                .map(|v| v.to_str().unwrap()),
+            Some("PayloadTooLarge")
+        );
+
+        let response = xet_error_response(&XetError::WrongRepo);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = xet_error_response(&XetError::BadShard("nope".to_owned()));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    #[test]
+    fn cas_paths_never_use_the_hub_token() {
+        // The dedicated router sends only these to the CAS handler, and the
+        // auth extractor skips them, so an `mfx1.` bearer is never parsed as a
+        // Hub token (and a Hub token never reaches the CAS verifier).
+        assert!(is_cas_path("/xet"));
+        assert!(is_cas_path("/xet/"));
+        assert!(is_cas_path("/xet/v1/shards"));
+        assert!(!is_cas_path("/xetfoo"));
+        assert!(!is_cas_path("/api/models/acme/x/xet-write-token/main"));
+        assert!(!is_cas_path("/acme/model/resolve/main/x"));
+    }
+}

@@ -112,7 +112,7 @@ pub(crate) async fn page(
     match tab {
         RepoPage::Card => card(state, ctx, repo, &row, &git).await,
         RepoPage::Tree(rev, path) => tree(ctx, repo, &row, &git, rev, path, request).await,
-        RepoPage::Blob(rev, path) => blob(state, ctx, repo, &git, rev, path).await,
+        RepoPage::Blob(rev, path) => blob(state, ctx, repo, &row.id, &git, rev, path).await,
         RepoPage::Commits(rev) => commits(ctx, repo, &row, &git, rev, request).await,
         RepoPage::Commit(sha) => commit(ctx, repo, &git, sha).await,
         RepoPage::Refs => refs(ctx, repo, &git).await,
@@ -464,6 +464,7 @@ async fn blob(
     state: &WebState,
     ctx: Context,
     repo: Header,
+    repo_id: &str,
     git: &GitRepo,
     rev: &str,
     path: &str,
@@ -478,6 +479,9 @@ async fn blob(
         (None, "This file exceeds the 256 KiB preview limit.")
     } else {
         let data = if let Some(pointer) = &entry.lfs {
+            if !state.app.hub.blob_claimable(repo_id, pointer.oid()).await? {
+                return Err(HfError::EntryNotFound.into());
+            }
             // A mirror may not have downloaded this object yet.
             let mut data = Vec::new();
             match state.app.hub.store.open_read(pointer.oid()).await {

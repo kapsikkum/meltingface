@@ -55,6 +55,7 @@ async fn migrations_apply_and_tables_exist() {
         "repo_collaborators",
         "lfs_objects",
         "repo_lfs_refs",
+        "lfs_upload_grants",
         "mirrors",
         "jobs",
         "audit_log",
@@ -1126,4 +1127,78 @@ async fn set_created(db: &Db, id: &str, created_at: i64) {
         .execute(db.write_pool())
         .await
         .expect("set created_at");
+}
+#[tokio::test]
+async fn upload_grants_are_repo_scoped() {
+    let (_dir, db) = test_db().await;
+    let private = db
+        .create_repo(&NewRepo::new(
+            RepoType::Model,
+            &repo_id("acme/private"),
+            true,
+        ))
+        .await
+        .expect("private repo");
+    let other = db
+        .create_repo(&NewRepo::new(
+            RepoType::Model,
+            &repo_id("acme/other"),
+            false,
+        ))
+        .await
+        .expect("other repo");
+
+    let oid = "a".repeat(64);
+    db.insert_lfs_object(&oid, 42).await.expect("object");
+    let at = meltingface_db::now();
+
+    assert!(!db
+        .upload_granted(&private.id, &oid, at)
+        .await
+        .expect("no grant yet"));
+    db.record_upload_grant(&private.id, &oid, 42, at + 60)
+        .await
+        .expect("grant");
+
+    // The grant belongs to the repository that uploaded the bytes: knowing the
+    // oid must not let another repository claim it.
+    assert!(db
+        .upload_granted(&private.id, &oid, at)
+        .await
+        .expect("own grant"));
+    assert!(!db
+        .upload_granted(&other.id, &oid, at)
+        .await
+        .expect("other repo"));
+
+    // Expiry is enforced, and re-recording refreshes it.
+    assert!(!db
+        .upload_granted(&private.id, &oid, at + 61)
+        .await
+        .expect("expired"));
+    db.record_upload_grant(&private.id, &oid, 42, at + 120)
+        .await
+        .expect("refresh");
+    assert!(db
+        .upload_granted(&private.id, &oid, at + 61)
+        .await
+        .expect("refreshed"));
+
+    // Pruning drops only expired rows.
+    assert_eq!(db.prune_upload_grants(at + 100).await.expect("prune"), 0);
+    assert_eq!(db.prune_upload_grants(at + 121).await.expect("prune"), 1);
+    assert!(!db
+        .upload_granted(&private.id, &oid, at)
+        .await
+        .expect("pruned"));
+
+    // Deleting the repo cascades the grant away.
+    db.record_upload_grant(&private.id, &oid, 42, at + 600)
+        .await
+        .expect("grant again");
+    assert!(db.delete_repo(&private.id).await.expect("delete"));
+    assert!(!db
+        .upload_granted(&private.id, &oid, at)
+        .await
+        .expect("cascaded"));
 }

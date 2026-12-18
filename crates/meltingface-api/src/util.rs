@@ -82,6 +82,29 @@ pub fn truthy(value: &str) -> bool {
     )
 }
 
+/// Decode standard or URL-safe base64, ignoring whitespace and tolerating a
+/// missing pad.
+///
+/// `huggingface_hub` sends file contents base64-encoded (`encoding: "base64"`)
+/// and preupload samples as the base64 of the first 512 bytes. `None` means the
+/// input is not valid base64; the caller turns that into a `400`.
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine as _;
+
+    // Clients wrap long base64 at line boundaries; whitespace is never data.
+    let cleaned: String = input
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect();
+    for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
+        if let Ok(bytes) = engine.decode(&cleaned) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
 /// Format unix seconds as the `2026-01-01T00:00:00.000Z` shape HF returns.
 pub fn iso8601(seconds: i64) -> String {
     let days = seconds.div_euclid(86_400);
@@ -141,6 +164,28 @@ mod tests {
         assert!(truthy("True"));
         assert!(truthy("1"));
         assert!(!truthy("false"));
+    }
+
+    #[test]
+    fn decodes_base64() {
+        assert_eq!(base64_decode("").expect("empty"), Vec::<u8>::new());
+        assert_eq!(base64_decode("aGVsbG8=").expect("hello"), b"hello");
+        // Missing padding, as huggingface_hub sometimes emits.
+        assert_eq!(base64_decode("aGVsbG8").expect("hello"), b"hello");
+        assert_eq!(base64_decode("aGVs bG8=\n").expect("whitespace"), b"hello");
+        assert_eq!(base64_decode("AAEC").expect("binary"), vec![0, 1, 2]);
+        // URL-safe alphabet.
+        assert_eq!(
+            base64_decode("--__").expect("url safe"),
+            vec![0xfb, 0xef, 0xff]
+        );
+    }
+
+    #[test]
+    fn rejects_bad_base64() {
+        for bad in ["!", "a", "aGVsbG8==", "a=b", "aGVsbG8*"] {
+            assert!(base64_decode(bad).is_none(), "{bad:?}");
+        }
     }
 
     #[test]

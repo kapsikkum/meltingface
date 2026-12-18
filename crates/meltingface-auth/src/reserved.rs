@@ -28,6 +28,7 @@ pub const RESERVED_NAMES: &[&str] = &[
     "metrics",
     "lfs",
     "blobs",
+    "xet",
     "-",
 ];
 
@@ -71,6 +72,7 @@ mod tests {
             "metrics",
             "lfs",
             "blobs",
+            "xet",
             "-",
         ] {
             assert!(is_reserved(name), "{name} must be reserved");

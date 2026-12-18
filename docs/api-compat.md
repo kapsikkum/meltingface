@@ -646,6 +646,14 @@ Mechanics:
 * Auth failures: `401` + `LFS-Authenticate: Basic realm="..."`; `403` for read-only users
   on `operation: upload`.
 
+Server-side rule (meltingface, not visible on the wire): the blob store is shared by every
+repository, so an object existing is **not** evidence that a repository may reference it.
+A blob becomes claimable by a repository only when (a) that repository redeemed a signed
+upload URL for it — the URL's HMAC binds the repository UUID, so a URL minted for repo A can
+never store a blob for repo B — or (b) the repository already references the blob in
+`repo_lfs_refs`. Commits (`lfsFile`), `git push` indexing, `resolve` and the batch download
+half all enforce this; knowing a private repo's sha256 is never enough.
+
 ### 8.9 Commit — `POST /api/{t}s/{repo}/commit/{quote(rev, safe='')}?[create_pr=1]`
 
 `_commit_api.py:1020-1090` (V2).

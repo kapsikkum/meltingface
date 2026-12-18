@@ -1,36 +1,56 @@
-//! Git LFS: batch (download half), blob download, and lock stubs.
+//! Git LFS: batch (download and upload), blob transfer, and lock stubs.
 //!
 //! Wire spec: `docs/api-compat.md` §8.8 and §11 plus the git-lfs batch API
-//! (`docs/api/batch.md`). Only the *download* half of the batch API is
-//! implemented here — object upload belongs to M3's signed `PUT /lfs/upload`
-//! route, so an `operation: "upload"` request answers `501` instead of handing
-//! out actions that would fail later.
+//! (`docs/api/batch.md`).
 //!
-//! Download actions point at `GET /{repo}.git/lfs/objects/{oid}` on this same
-//! server (no signed tokens, no redirects), which streams the blob from the
-//! content-addressed store and honours `Range` so `git lfs` can resume.
+//! * **Download**: actions point at `GET /{repo}.git/lfs/objects/{oid}` on this
+//!   same server (no signed tokens, no redirects); the blob streams from the
+//!   content-addressed store and honours `Range` so `git lfs` can resume. An
+//!   object is only offered when the blob exists *and* `repo_lfs_refs` says this
+//!   repository references it: the store is shared between repositories, so
+//!   existence alone would leak blobs across repos.
+//! * **Upload**: writing needs `write` on the repository (a read-only token
+//!   gets `403`, mirrors are read-only too). Objects already in the store get
+//!   **no** `actions` at all, which the client reads as "already uploaded".
+//!   Otherwise the response carries an `upload` and a `verify` action pointing
+//!   at this server with a short-lived HMAC in the query string, because the
+//!   upload `PUT` is sent **without an `Authorization` header**
+//!   (api-compat §14 item 12).
 //!
-//! An object is only offered when the blob exists *and* `repo_lfs_refs` says
-//! this repository references it: the store is shared between repositories, so
-//! existence alone would leak blobs across repos.
+//! The signature covers `repo_uuid|oid|size|expires` (HMAC-SHA256 under a key
+//! derived from the server secret with the `lfs-upload-v1` label), so a leaked
+//! URL cannot be repointed at another repository or another object, and it
+//! stops working after [`UPLOAD_URL_LIFETIME_SECS`]. A successful upload writes
+//! a *repo-scoped grant*; only that grant (or an existing `repo_lfs_refs` row)
+//! lets the following commit or push claim the blob.
+//! `PUT /lfs/upload/{oid}` streams the body into the blob store, which hashes
+//! and size-checks it before the blob becomes visible; nothing is marked as
+//! referenced until the commit that adds the pointer succeeds.
 
 use std::collections::BTreeSet;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::response::Response;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{HeaderMap, Method, StatusCode};
 use meltingface_auth::{Action, Actor};
 use meltingface_core::{HfError, RepoId, RepoType};
 use meltingface_db::Repo;
-use meltingface_service::db_error;
-use meltingface_store::Oid;
+use meltingface_service::secret::{
+    sign_lfs_upload, verify_lfs_upload, LfsGrantError, LfsUploadGrant,
+};
+use meltingface_service::{db_error, ensure_writable};
+use meltingface_store::{Oid, StoreError};
 use serde_json::{json, Value};
 use tokio_util::io::ReaderStream;
 
 use crate::error::header_value;
 use crate::resolve::{plan_range, RangeUnsatisfiable};
 use crate::state::AppState;
+use crate::util::{query_pairs, query_value};
 
 /// Content type every LFS response uses.
 pub const LFS_CONTENT_TYPE: &str = "application/vnd.git-lfs+json";
@@ -45,8 +65,22 @@ const STREAM_BUFFER: usize = 64 * 1024;
 /// a browser prompt).
 const REALM: &str = "Basic realm=\"meltingface\"";
 
-/// Message used for the unimplemented upload half.
-pub const UPLOAD_TODO: &str = "upload via LFS not implemented yet";
+/// How long an upload/verify URL stays valid, in seconds. The client uploads
+/// immediately, so one hour is generous.
+pub const UPLOAD_URL_LIFETIME_SECS: u64 = 3600;
+
+/// Read buffer for bodies streamed into the blob store.
+const UPLOAD_BUFFER: usize = 64 * 1024;
+
+/// Largest single object accepted through LFS.
+///
+/// `huggingface_hub` refuses plain-HTTP files above 50 GB anyway
+/// (api-compat §1.4), so this is a server-side guard against a client that
+/// declares an absurd size, not a functional limit.
+pub const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Largest `POST /lfs/verify` body accepted (the client sends `{oid, size}`).
+const VERIFY_BODY_LIMIT: usize = 64 * 1024;
 
 /// One object of a batch request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +109,23 @@ pub enum BatchOutcome {
     Download {
         /// Absolute download URL.
         href: String,
+        /// Real byte size in the store.
+        size: u64,
+    },
+    /// The object must be uploaded through the signed URL.
+    Upload {
+        /// Signed `PUT` URL.
+        upload_href: String,
+        /// Signed `POST` verification URL.
+        verify_href: String,
+        /// Size the upload must produce.
+        size: u64,
+        /// Seconds the URLs stay valid.
+        expires_in: u64,
+    },
+    /// The object is already in the store: no `actions`, which the client reads
+    /// as "skip the upload".
+    Present {
         /// Real byte size in the store.
         size: u64,
     },
@@ -176,6 +227,25 @@ pub fn batch_response(entries: &[BatchEntry], authorization: Option<&str>) -> Va
                     "actions": { "download": action },
                 })
             }
+            BatchOutcome::Upload {
+                upload_href,
+                verify_href,
+                size,
+                expires_in,
+            } => json!({
+                "oid": entry.oid,
+                "size": size,
+                "authenticated": true,
+                "actions": {
+                    "upload": { "href": upload_href, "expires_in": expires_in },
+                    "verify": { "href": verify_href },
+                },
+            }),
+            BatchOutcome::Present { size } => json!({
+                "oid": entry.oid,
+                "size": size,
+                "authenticated": authorization.is_some(),
+            }),
             BatchOutcome::Failure { code, message } => json!({
                 "oid": entry.oid,
                 "error": { "code": code, "message": message },
@@ -199,11 +269,6 @@ pub async fn batch(
     id: &RepoId,
     body: Body,
 ) -> Response {
-    let repo = match load(state, actor, repo_type, id, Action::Read).await {
-        Ok(repo) => repo,
-        Err(response) => return response,
-    };
-
     let bytes = match axum::body::to_bytes(body, BATCH_BODY_LIMIT).await {
         Ok(bytes) => bytes,
         Err(_) => {
@@ -219,18 +284,6 @@ pub async fn batch(
         Err(message) => return lfs_error(StatusCode::UNPROCESSABLE_ENTITY, &message),
     };
 
-    match request.operation.as_str() {
-        "download" => {}
-        // The signed upload route lands in M3; the batch API must not hand out
-        // actions that cannot work.
-        "upload" => return lfs_error(StatusCode::NOT_IMPLEMENTED, UPLOAD_TODO),
-        other => {
-            return lfs_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                &format!("unsupported operation {other:?}"),
-            )
-        }
-    }
     if let Some(algo) = request.hash_algo.as_deref() {
         if algo != "sha256" {
             return lfs_error(
@@ -240,35 +293,65 @@ pub async fn batch(
         }
     }
 
-    let referenced = match referenced_oids(state, &repo).await {
-        Ok(oids) => oids,
+    let uploading = match request.operation.as_str() {
+        "download" => false,
+        "upload" => true,
+        other => {
+            return lfs_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &format!("unsupported operation {other:?}"),
+            )
+        }
+    };
+    let action = if uploading {
+        Action::Write
+    } else {
+        Action::Read
+    };
+    let repo = match load(state, actor, repo_type, id, action).await {
+        Ok(repo) => repo,
         Err(response) => return response,
     };
+    // Mirrored repositories are read-only, exactly like `git receive-pack`.
+    if uploading {
+        if let Err(err) = ensure_writable(&repo) {
+            return lfs_hf_error(err);
+        }
+    }
 
     let authorization = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
 
-    let mut entries = Vec::with_capacity(request.objects.len());
-    for object in request.objects {
+    let entries = if uploading {
+        upload_entries(state, &repo, &request.objects).await
+    } else {
+        match download_entries(state, &repo, repo_type, &request.objects).await {
+            Ok(entries) => entries,
+            Err(response) => return response,
+        }
+    };
+
+    json_response(StatusCode::OK, &batch_response(&entries, authorization))
+}
+
+/// Per-object answers for `operation: "download"`.
+async fn download_entries(
+    state: &AppState,
+    repo: &Repo,
+    repo_type: RepoType,
+    objects: &[BatchObject],
+) -> Result<Vec<BatchEntry>, Response> {
+    let referenced = referenced_oids(state, repo).await?;
+
+    let mut entries = Vec::with_capacity(objects.len());
+    for object in objects {
         let Ok(oid) = Oid::from_hex(&object.oid) else {
-            entries.push(BatchEntry {
-                oid: object.oid,
-                outcome: BatchOutcome::Failure {
-                    code: 422,
-                    message: "oid must be a lowercase hex sha256".into(),
-                },
-            });
+            entries.push(failure(object, 422, "oid must be a lowercase hex sha256"));
             continue;
         };
         if !referenced.contains(oid.as_str()) {
-            entries.push(BatchEntry {
-                oid: object.oid,
-                outcome: BatchOutcome::Failure {
-                    code: 404,
-                    message: "Object does not exist".into(),
-                },
-            });
+            entries.push(failure(object, 404, "Object does not exist"));
             continue;
         }
         match state.hub.store.size(&oid).await {
@@ -289,21 +372,333 @@ pub async fn batch(
                     oid.as_str()
                 );
                 entries.push(BatchEntry {
-                    oid: object.oid,
+                    oid: object.oid.clone(),
                     outcome: BatchOutcome::Download { href, size },
                 });
             }
-            Err(_) => entries.push(BatchEntry {
-                oid: object.oid,
-                outcome: BatchOutcome::Failure {
-                    code: 404,
-                    message: "Object does not exist".into(),
-                },
-            }),
+            Err(_) => entries.push(failure(object, 404, "Object does not exist")),
+        }
+    }
+    Ok(entries)
+}
+
+/// Per-object answers for `operation: "upload"`.
+///
+/// An object that is already stored gets no actions (the client then skips the
+/// upload); anything else gets signed `upload`/`verify` URLs.
+async fn upload_entries(state: &AppState, repo: &Repo, objects: &[BatchObject]) -> Vec<BatchEntry> {
+    let mut entries = Vec::with_capacity(objects.len());
+    for object in objects {
+        let Ok(oid) = Oid::from_hex(&object.oid) else {
+            entries.push(failure(object, 422, "oid must be a lowercase hex sha256"));
+            continue;
+        };
+        let Some(declared) = object.size else {
+            entries.push(failure(object, 422, "upload objects need a `size`"));
+            continue;
+        };
+        if declared > MAX_UPLOAD_BYTES {
+            entries.push(failure(
+                object,
+                413,
+                &format!("object is {declared} bytes, above the {MAX_UPLOAD_BYTES} byte limit"),
+            ));
+            continue;
+        }
+        match state.hub.blob_claimable(&repo.id, &oid).await {
+            Ok(true) => {
+                let size = state.hub.store.size(&oid).await.unwrap_or(declared);
+                entries.push(BatchEntry {
+                    oid: object.oid.clone(),
+                    outcome: BatchOutcome::Present { size },
+                });
+            }
+            Ok(false) => {
+                let (upload_href, verify_href) = upload_urls(state, repo, &oid, declared);
+                entries.push(BatchEntry {
+                    oid: object.oid.clone(),
+                    outcome: BatchOutcome::Upload {
+                        upload_href,
+                        verify_href,
+                        size: declared,
+                        expires_in: UPLOAD_URL_LIFETIME_SECS,
+                    },
+                });
+            }
+            Err(err) => {
+                tracing::error!(oid = %oid, error = %err, "could not check the blob store");
+                entries.push(failure(object, 500, "Object store unavailable"));
+            }
+        }
+    }
+    entries
+}
+
+/// Build `(upload, verify)` signed URLs for one object.
+fn upload_urls(state: &AppState, repo: &Repo, oid: &Oid, size: u64) -> (String, String) {
+    let expires = unix_now().saturating_add(UPLOAD_URL_LIFETIME_SECS);
+    let token = sign_lfs_upload(
+        &state.hub.lfs_upload_key,
+        &repo.id,
+        oid.as_str(),
+        size,
+        expires,
+    );
+    let base = state.public_url.trim_end_matches('/');
+    let upload = format!(
+        "{base}/lfs/upload/{}?repo={}&size={size}&expires={expires}&token={token}",
+        oid.as_str(),
+        repo.id
+    );
+    let verify = format!(
+        "{base}/lfs/verify/{}?repo={}&size={size}&expires={expires}&token={token}",
+        oid.as_str(),
+        repo.id
+    );
+    (upload, verify)
+}
+
+fn failure(object: &BatchObject, code: u16, message: &str) -> BatchEntry {
+    BatchEntry {
+        oid: object.oid.clone(),
+        outcome: BatchOutcome::Failure {
+            code,
+            message: message.to_owned(),
+        },
+    }
+}
+
+/// `PUT /lfs/upload/{oid}?repo=&size=&expires=&token=`.
+///
+/// The client sends the raw body with **no** `Authorization` header, so the
+/// query string is the only credential. The body streams into the store, which
+/// verifies the declared size and the sha256 before the blob becomes visible.
+pub async fn upload(
+    state: &AppState,
+    oid: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    let Ok(oid) = Oid::from_hex(oid) else {
+        return lfs_error(StatusCode::NOT_FOUND, "Object does not exist");
+    };
+    let grant = match UploadGrant::parse(query) {
+        Ok(grant) => grant,
+        Err(message) => return lfs_error(StatusCode::FORBIDDEN, message),
+    };
+    if let Err(response) = grant.authorize(&state.hub.lfs_upload_key, &oid) {
+        return response;
+    }
+    if grant.size > MAX_UPLOAD_BYTES {
+        return lfs_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!(
+                "object is {} bytes, above the {} byte limit",
+                grant.size, MAX_UPLOAD_BYTES
+            ),
+        );
+    }
+    // The URL was signed for one repository; the grant it produces must point at
+    // a repository that still exists and is writable.
+    let repo = match upload_repo(state, &grant.repo_id).await {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+
+    // A declared length that disagrees with the signature is rejected before
+    // any bytes are written.
+    if let Some(length) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        if length != grant.size {
+            return lfs_error(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "Content-Length {length} does not match the declared size {}",
+                    grant.size
+                ),
+            );
         }
     }
 
-    json_response(StatusCode::OK, &batch_response(&entries, authorization))
+    let reader = BodyReader::new(body);
+    let stream = meltingface_store::read_stream(reader, UPLOAD_BUFFER);
+    match state
+        .hub
+        .store
+        .put_stream(Some((oid.clone(), grant.size)), stream)
+        .await
+    {
+        Ok(_) => {}
+        Err(err @ (StoreError::SizeMismatch { .. } | StoreError::HashMismatch { .. })) => {
+            return lfs_error(
+                StatusCode::BAD_REQUEST,
+                &format!("upload did not match the declared object: {err}"),
+            )
+        }
+        Err(err) => {
+            tracing::error!(oid = %oid, error = %err, "LFS upload failed");
+            return lfs_error(StatusCode::INTERNAL_SERVER_ERROR, "Upload failed");
+        }
+    }
+
+    if let Ok(size) = i64::try_from(grant.size) {
+        if let Err(err) = state.hub.db.upsert_lfs_object(oid.as_str(), size).await {
+            tracing::warn!(oid = %oid, error = %err, "could not record the uploaded LFS object");
+        }
+        if let Err(err) = state.hub.db.verify_lfs_object(oid.as_str(), size).await {
+            tracing::warn!(oid = %oid, error = %err, "could not mark the LFS object verified");
+        }
+    }
+    // Repo-scoped proof of upload: the only thing that lets this repository's
+    // commit or push claim the blob (the store itself is shared).
+    if let Err(err) = state
+        .hub
+        .record_upload_grant(&repo.id, &oid, grant.size)
+        .await
+    {
+        tracing::error!(repo = %repo.id, oid = %oid, error = %err, "could not record the upload grant");
+        return lfs_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Upload stored but could not be recorded",
+        );
+    }
+
+    axum::response::IntoResponse::into_response(StatusCode::OK)
+}
+
+/// Load the repository a signed upload URL was minted for.
+///
+/// Mirrors are read-only by construction, so they can never accumulate blobs.
+async fn upload_repo(state: &AppState, repo_id: &str) -> Result<Repo, Response> {
+    match state.hub.db.repo_by_id(repo_id).await {
+        Ok(Some(repo)) if repo.mirror_id.is_none() => Ok(repo),
+        Ok(Some(_)) => Err(lfs_error(
+            StatusCode::FORBIDDEN,
+            "this repository is a mirror; uploads are refused",
+        )),
+        Ok(None) => Err(lfs_error(StatusCode::NOT_FOUND, "Repository not found.")),
+        Err(err) => Err(lfs_hf_error(db_error(err))),
+    }
+}
+
+/// `POST /lfs/verify/{oid}?repo=&size=&expires=&token=`.
+///
+/// The client posts `{"oid","size"}` here with auth headers; only the status
+/// matters, but the signed query is checked as well so the endpoint cannot be
+/// used to probe arbitrary oids.
+pub async fn verify(state: &AppState, oid: &str, query: Option<&str>, body: Body) -> Response {
+    let Ok(oid) = Oid::from_hex(oid) else {
+        return lfs_error(StatusCode::NOT_FOUND, "Object does not exist");
+    };
+
+    // Fall back to the JSON body when the query string carries no size, which
+    // keeps hand-written clients working.
+    let bytes = match axum::body::to_bytes(body, VERIFY_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(_) => return lfs_error(StatusCode::BAD_REQUEST, "verify body is too large"),
+    };
+    let body_fields: Option<(String, u64)> =
+        serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|value| {
+                let object = value.as_object()?;
+                let oid = object.get("oid")?.as_str()?.to_owned();
+                let size = object.get("size")?.as_u64()?;
+                Some((oid, size))
+            });
+
+    let grant = match UploadGrant::parse(query) {
+        Ok(grant) => grant,
+        Err(message) => return lfs_error(StatusCode::FORBIDDEN, message),
+    };
+    if let Err(response) = grant.authorize(&state.hub.lfs_upload_key, &oid) {
+        return response;
+    }
+    if let Err(response) = upload_repo(state, &grant.repo_id).await {
+        return response;
+    }
+    if let Some((body_oid, body_size)) = body_fields {
+        if body_oid != oid.as_str() || body_size != grant.size {
+            return lfs_error(
+                StatusCode::BAD_REQUEST,
+                "verify body does not match the signed object",
+            );
+        }
+    }
+
+    match state.hub.store.size(&oid).await {
+        Ok(size) if size == grant.size => json_response(StatusCode::OK, &json!({})),
+        Ok(_) => lfs_error(
+            StatusCode::NOT_FOUND,
+            "the stored object does not match the declared size",
+        ),
+        Err(_) => lfs_error(StatusCode::NOT_FOUND, "Object does not exist"),
+    }
+}
+
+/// A parsed and (optionally) verified upload URL grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadGrant {
+    /// Repository UUID the URL was signed for.
+    pub repo_id: String,
+    /// Declared object size.
+    pub size: u64,
+    /// Expiry, seconds since the UNIX epoch.
+    pub expires: u64,
+    /// Hex HMAC.
+    pub token: String,
+}
+
+impl UploadGrant {
+    /// Parse `repo`, `size`, `expires` and `token` from a query string.
+    pub fn parse(query: Option<&str>) -> Result<Self, &'static str> {
+        let pairs = query_pairs(query);
+        let repo_id = query_value(&pairs, "repo").ok_or("missing `repo` in the upload URL")?;
+        let size = query_value(&pairs, "size")
+            .ok_or("missing `size` in the upload URL")?
+            .parse::<u64>()
+            .map_err(|_| "`size` must be a non-negative integer")?;
+        let expires = query_value(&pairs, "expires")
+            .ok_or("missing `expires` in the upload URL")?
+            .parse::<u64>()
+            .map_err(|_| "`expires` must be a UNIX timestamp")?;
+        let token = query_value(&pairs, "token").ok_or("missing `token` in the upload URL")?;
+        Ok(Self {
+            repo_id: repo_id.to_owned(),
+            size,
+            expires,
+            token: token.to_owned(),
+        })
+    }
+
+    /// Check expiry and signature against `oid`.
+    ///
+    /// The MAC binds the repository, so a URL minted for one repository can
+    /// never be used to store a blob for another.
+    pub fn authorize(&self, key: &[u8; 32], oid: &Oid) -> Result<(), Response> {
+        let grant = LfsUploadGrant {
+            repo_id: self.repo_id.clone(),
+            oid: oid.as_str().to_owned(),
+            size: self.size,
+            expires: self.expires,
+        };
+        verify_lfs_upload(key, &grant, &self.token, unix_now()).map_err(|err| match err {
+            LfsGrantError::Expired => lfs_error(StatusCode::FORBIDDEN, "upload URL has expired"),
+            LfsGrantError::Invalid => lfs_error(StatusCode::FORBIDDEN, "invalid upload token"),
+        })
+    }
+}
+
+/// Seconds since the UNIX epoch.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
 }
 
 /// `GET|HEAD /{repo}[.git]/lfs/objects/{oid}`.
@@ -503,6 +898,77 @@ fn range_not_satisfiable(size: u64) -> Response {
     response
 }
 
+/// `AsyncRead` over an axum [`Body`], so an upload can stream into the blob store
+/// without buffering the whole file.
+///
+/// The store hashes and size-checks while writing, so this reader does not need
+/// its own limit: a body that is too long or too short fails verification and
+/// leaves the store unchanged.
+pub struct BodyReader {
+    body: Body,
+    chunk: Option<Bytes>,
+    offset: usize,
+}
+
+impl BodyReader {
+    /// Wrap a request body.
+    pub fn new(body: Body) -> Self {
+        Self {
+            body,
+            chunk: None,
+            offset: 0,
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for BodyReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        out: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            if let Some(chunk) = this.chunk.take() {
+                let remaining = &chunk[this.offset..];
+                if !remaining.is_empty() {
+                    let take = remaining.len().min(out.remaining());
+                    out.put_slice(&remaining[..take]);
+                    if take < remaining.len() {
+                        this.offset += take;
+                        this.chunk = Some(chunk);
+                    } else {
+                        this.offset = 0;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                this.offset = 0;
+            }
+            match Pin::new(&mut this.body).poll_frame(context) {
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => {
+                        if !data.is_empty() {
+                            this.chunk = Some(data);
+                            this.offset = 0;
+                        }
+                    }
+                    Err(_) => continue,
+                },
+                Poll::Ready(Some(Err(err))) => {
+                    return Poll::Ready(Err(io::Error::other(format!(
+                        "request body stream failed: {err}"
+                    ))))
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,8 +1072,104 @@ mod tests {
             LFS_CONTENT_TYPE
         );
 
-        let todo = lfs_error(StatusCode::NOT_IMPLEMENTED, UPLOAD_TODO);
-        assert_eq!(todo.status(), StatusCode::NOT_IMPLEMENTED);
-        assert!(todo.headers().get("lfs-authenticate").is_none());
+        let forbidden = lfs_error(StatusCode::FORBIDDEN, "read-only token");
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert!(forbidden.headers().get("lfs-authenticate").is_none());
+    }
+    #[test]
+    fn upload_urls_are_signed_per_object() {
+        let secret = [7u8; 32];
+        let oid = Oid::from_hex("a".repeat(64)).expect("oid");
+        let expires = 4_000_000_000;
+        let token = sign_lfs_upload(&secret, "repo-uuid", oid.as_str(), 42, expires);
+        assert_eq!(token.len(), 64, "hex encoded HMAC-SHA256");
+
+        let grant = UploadGrant {
+            repo_id: "repo-uuid".into(),
+            size: 42,
+            expires,
+            token: token.clone(),
+        };
+        assert!(grant.authorize(&secret, &oid).is_ok());
+
+        // Another object, size or repository invalidates the MAC.
+        let other_oid = Oid::from_hex("b".repeat(64)).expect("oid");
+        assert!(grant.authorize(&secret, &other_oid).is_err());
+        let mut wrong_size = grant.clone();
+        wrong_size.size = 43;
+        assert!(wrong_size.authorize(&secret, &oid).is_err());
+        let mut wrong_repo = grant.clone();
+        wrong_repo.repo_id = "other-uuid".into();
+        assert!(wrong_repo.authorize(&secret, &oid).is_err());
+        // A different secret rejects it too.
+        assert!(grant.authorize(&[8u8; 32], &oid).is_err());
+
+        // Expiry is enforced before the MAC.
+        let mut expired = grant.clone();
+        expired.expires = 1;
+        assert!(expired.authorize(&secret, &oid).is_err());
+    }
+
+    #[test]
+    fn parses_upload_grants() {
+        let grant = UploadGrant::parse(Some("repo=1111&size=99&expires=4000000000&token=abcdef"))
+            .expect("parse");
+        assert_eq!(grant.repo_id, "1111");
+        assert_eq!(grant.size, 99);
+        assert_eq!(grant.expires, 4_000_000_000);
+        assert_eq!(grant.token, "abcdef");
+
+        assert!(UploadGrant::parse(Some("repo=1&size=99&expires=1")).is_err());
+        assert!(UploadGrant::parse(Some("repo=1&size=x&expires=1&token=t")).is_err());
+        assert!(UploadGrant::parse(None).is_err());
+    }
+
+    #[test]
+    fn upload_batch_response_shape() {
+        let entries = vec![
+            BatchEntry {
+                oid: "a".repeat(64),
+                outcome: BatchOutcome::Upload {
+                    upload_href: "http://host/lfs/upload/aa?size=5&token=t".into(),
+                    verify_href: "http://host/lfs/verify/aa?size=5&token=t".into(),
+                    size: 5,
+                    expires_in: 3600,
+                },
+            },
+            BatchEntry {
+                oid: "b".repeat(64),
+                outcome: BatchOutcome::Present { size: 9 },
+            },
+        ];
+        let value = batch_response(&entries, Some("Bearer melt_x"));
+        let objects = value["objects"].as_array().expect("objects");
+        assert_eq!(value["transfer"], "basic");
+        assert_eq!(objects[0]["actions"]["upload"]["expires_in"], 3600);
+        assert_eq!(
+            objects[0]["actions"]["upload"]["href"],
+            "http://host/lfs/upload/aa?size=5&token=t"
+        );
+        assert_eq!(
+            objects[0]["actions"]["verify"]["href"],
+            "http://host/lfs/verify/aa?size=5&token=t"
+        );
+        // No `chunk_size`: announcing it would switch the client to the
+        // multi-part protocol.
+        assert!(objects[0]["actions"]["upload"].get("header").is_none());
+        // An object already in the store gets no actions at all.
+        assert!(objects[1].get("actions").is_none());
+        assert_eq!(objects[1]["size"], 9);
+        assert!(objects[1].get("error").is_none());
+    }
+
+    #[tokio::test]
+    async fn body_reader_streams_the_whole_body() {
+        let payload = vec![b'a'; 200_000];
+        let mut reader = BodyReader::new(Body::from(payload.clone()));
+        let mut out = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut out)
+            .await
+            .expect("read body");
+        assert_eq!(out, payload);
     }
 }

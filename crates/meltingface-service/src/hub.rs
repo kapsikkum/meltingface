@@ -11,6 +11,8 @@ use meltingface_store::{DynBlobStore, FsBlobStore};
 
 use crate::card::{parse_card, MAX_README_BYTES};
 use crate::error::{db_error, store_error};
+use crate::secret::SECRET_LEN;
+use crate::xet::XetService;
 
 /// Everything the API needs to answer a request, minus HTTP state.
 #[derive(Clone)]
@@ -23,11 +25,21 @@ pub struct Hub {
     pub cfg: Config,
     /// Directory holding `{repo uuid}.git` bare repositories.
     pub repos_root: PathBuf,
+    /// Raw 32-byte server secret from `{data}/secret.key`.
+    ///
+    /// Never used directly: features derive purpose-bound keys from it with
+    /// `meltingface_service::secret::derive_key`.
+    pub secret: [u8; SECRET_LEN],
+    /// Key that signs LFS upload/verify URLs (`derive_key(secret, "lfs-upload-v1")`).
+    pub lfs_upload_key: [u8; SECRET_LEN],
+    /// Xet CAS ingest, when `MELT_XET_ENABLED` allows it.
+    pub xet: Option<XetService>,
 }
 
 impl Hub {
-    /// Build a hub for `cfg`: create the data directories, open the database
-    /// (applying migrations) and the blob store.
+    /// Build a hub for `cfg`: create the data directories, load (or create) the
+    /// server secret, open the database (applying migrations) and the blob
+    /// store, and prepare the Xet ingest service when it is enabled.
     pub async fn open(cfg: &Config) -> Result<Self, HfError> {
         tokio::fs::create_dir_all(&cfg.data_dir)
             .await
@@ -36,6 +48,16 @@ impl Hub {
         tokio::fs::create_dir_all(&repos_root)
             .await
             .map_err(|err| HfError::Internal(anyhow::anyhow!(err)))?;
+
+        let secret = crate::secret::load_or_create_secret_for(cfg).map_err(|err| {
+            HfError::Internal(anyhow::anyhow!(
+                "loading server secret from {}: {err}",
+                crate::secret::secret_path_for(cfg).display()
+            ))
+        })?;
+        let lfs_upload_key =
+            crate::secret::derive_key(&secret, crate::secret::LFS_UPLOAD_KEY_LABEL);
+        let xet = XetService::open_if_enabled(cfg, &secret).await?;
 
         let db = Db::connect(&cfg.database_url())
             .await
@@ -47,12 +69,14 @@ impl Hub {
                 .await
                 .map_err(|err| HfError::Internal(anyhow::anyhow!("opening blob store: {err}")))?,
         );
-
         Ok(Self {
             db,
             store,
             cfg: cfg.clone(),
             repos_root,
+            secret,
+            lfs_upload_key,
+            xet,
         })
     }
 
@@ -254,6 +278,58 @@ impl Hub {
     /// Size of a blob in the store.
     pub async fn blob_size(&self, oid: &meltingface_store::Oid) -> Result<u64, HfError> {
         self.store.size(oid).await.map_err(store_error)
+    }
+
+    /// How long an upload grant stays valid after the bytes were stored.
+    ///
+    /// The commit (or git push) that references the object follows within
+    /// seconds; a day leaves room for a slow client without keeping a claim
+    /// alive forever.
+    pub const UPLOAD_GRANT_TTL_SECS: i64 = 24 * 60 * 60;
+
+    /// Record that `repo_id` uploaded `oid` itself.
+    pub async fn record_upload_grant(
+        &self,
+        repo_id: &str,
+        oid: &meltingface_store::Oid,
+        size: u64,
+    ) -> Result<(), HfError> {
+        let size = i64::try_from(size).map_err(|_| {
+            HfError::BadRequest("the object is too large to record an upload grant for".into())
+        })?;
+        let expires = meltingface_db::now().saturating_add(Self::UPLOAD_GRANT_TTL_SECS);
+        self.db
+            .record_upload_grant(repo_id, oid.as_str(), size, expires)
+            .await
+            .map_err(db_error)
+    }
+
+    /// Whether `repo_id` may claim `oid`.
+    ///
+    /// The blob store is shared by every repository, so *existing bytes* prove
+    /// nothing. Only two things make an object claimable: this repository
+    /// uploaded it (a repo-scoped grant written after a signed URL was redeemed
+    /// and the bytes were verified) or this repository already references it
+    /// (`repo_lfs_refs`, written by a commit or a push that passed this check).
+    /// Without this rule a write to repo B could claim a private repo A's blob
+    /// just by naming its sha256.
+    pub async fn blob_claimable(
+        &self,
+        repo_id: &str,
+        oid: &meltingface_store::Oid,
+    ) -> Result<bool, HfError> {
+        if self
+            .db
+            .repo_references_lfs_oid(repo_id, oid.as_str())
+            .await
+            .map_err(db_error)?
+        {
+            return Ok(true);
+        }
+        self.db
+            .upload_granted(repo_id, oid.as_str(), meltingface_db::now())
+            .await
+            .map_err(db_error)
     }
 
     /// Path of the blob store root (diagnostics and the CLI).

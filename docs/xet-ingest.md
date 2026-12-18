@@ -381,9 +381,9 @@ stack + TLS for nothing.
 
 ```
 $DATA/
-  xet/xorbs/{ab}/{cd}/{<64 hex merklehash>}.xorb      xorb bytes + footer we rebuilt
-  xet/shards/{aa}/{bb}/{<64 hex data hash>}           raw uploaded shard (audit / replay)
-  xet/tmp/                                            in-flight xorb bodies
+  xet/repos/{repo_uuid}/xorbs/{ab}/{cd}/{<64 hex merklehash>}.xorb   xorb + rebuilt footer
+  xet/repos/{repo_uuid}/shards/{aa}/{bb}/{<64 hex data hash>}        raw shard (audit/replay)
+  xet/repos/{repo_uuid}/tmp/                                        in-flight xorb bodies
 ```
 `xet/` lives next to `blobs/` on the same filesystem so the final rename into the blob store is
 atomic (`crates/meltingface-store/src/fs.rs:1-14`). Xorb writes follow the same
@@ -516,11 +516,13 @@ Idempotency:
   All CAS routes therefore live under `/xet/v1/...` and cannot collide with Hub API paths.
 * `accessToken`: compact HMAC-signed bearer, format
   `mfx1.<base64url(payload)>.<base64url(HMAC-SHA256(key, "mfx1."+payload))>`; payload
-  `{"r":"<repo_uuid>","t":"<revision>","s":"write","e":<unix exp>}`. Add `hmac = "0.12"`
-  (RustCrypto, tiny, no_std-capable) to the workspace; verification is constant-time.
-* Key: 32 random bytes from `MELT_XET_SIGNING_KEY` (base64) or auto-generated into
-  `$DATA/xet/signing.key` (mode 0600) on first boot. Rotating the key invalidates in-flight tokens
-  only (≤ 1 h), which is acceptable.
+  `{"r":"<repo_uuid>","t":"<revision>","s":"write","e":<unix exp>}`. `hmac` 0.13
+  (RustCrypto, tiny, no_std-capable); verification is constant-time via
+  `Mac::verify_slice`.
+* Key: derived with `HMAC-SHA256(secret, "xet-v1")` from the single race-safe server secret at
+  `$DATA/secret.key` (or `secret_key_file`, mode 0600, created on first boot). LFS upload URLs
+  derive a different key (`lfs-upload-v1`), so a token from one family can never be replayed
+  against the other. Rotating the secret invalidates in-flight tokens only (≤ 2 h).
 * Lifetime: `exp = now + 3600`. The client refreshes at `exp - 30 s`
   (`auth.rs:29-30, 224`) and re-fetches the token route, which costs one cheap GET.
 * Authorization of the token route itself: the normal meltingface bearer token, requiring write
@@ -530,8 +532,12 @@ Idempotency:
   (`xet:xet_client/src/common/http_client.rs:355-362`), plus `X-Xet-Session-Id`
   (`xet:xet_client/src/cas_types/mod.rs:17-20`) which we accept and ignore.
 * Scope binding: since `/xet` is shared by all repos, tenant identity must come from the token, not
-  the URL. Xorbs are globally content-addressed so they need no repo binding; shard rows record the
-  token's `repo_uuid` for accounting and quota. Never trust a repo id from the request body.
+  the URL. Never trust a repo id from the request body. **Xet data is isolated per repository**:
+  a token resolves its repo UUID, and xorbs, shards and staging live under
+  `{data}/xet/repos/{repo_uuid}`, so a shard uploaded to repo B can only reconstruct chunks B
+  itself uploaded. That keeps reconstruction from materializing a private repo A's blob into the
+  shared blob store. Reconstructed oids additionally get a repo-scoped upload grant (see
+  `api-compat.md` §8.8) so the commit that follows can only claim them for that repository.
 * Reject `exp` in the past, wrong signature, wrong scope, and `rev` mismatches; respond 401 with the
   Hub error body shape (`api-compat.md:107-120`) so the client surfaces something readable.
 

@@ -51,6 +51,39 @@ pub fn parse_shard(bytes: &[u8]) -> Result<ParsedShard, XetError> {
     let header_len = size_of::<MDBShardFileHeader>() as u64;
     let footer_len = size_of::<MDBShardFileFooter>() as u64;
     let total = bytes.len() as u64;
+    // Native hf_xet strips the lookup tables and footer on upload. The two
+    // sentinel-terminated sections must consume the entire remaining body.
+    let mut wire = Cursor::new(bytes);
+    let header = MDBShardFileHeader::deserialize(&mut wire)?;
+    if header.footer_size == 0 {
+        if header.version != MDBShardFileHeader::default().version {
+            return Err(bad("unsupported wire shard version"));
+        }
+        let mut parsed = ParsedShard::default();
+        process_shard_file_info_section(
+            &mut wire,
+            |view| {
+                let file = MDBFileInfo::from(&view);
+                parsed.file_content.insert(file.metadata.file_hash, file);
+                Ok(())
+            },
+            Some(total - header_len),
+        )?;
+        let remaining = total - wire.position();
+        process_shard_xorb_info_section(
+            &mut wire,
+            |view| {
+                let xorb = MDBXorbInfo::from(&view);
+                parsed.xorb_content.insert(xorb.metadata.xorb_hash, xorb);
+                Ok(())
+            },
+            Some(remaining),
+        )?;
+        if wire.position() != total {
+            return Err(bad("unexpected bytes after wire shard"));
+        }
+        return Ok(parsed);
+    }
     if total < header_len + footer_len {
         return Err(bad("shard is shorter than its header and footer"));
     }

@@ -764,13 +764,13 @@ mod tests {
                 .and_then(|(_, value)| *value)
                 .map(|value| value.to_string_lossy().into_owned())
         };
-        assert_eq!(value("GIT_CONFIG_COUNT"), Some("2".to_owned()));
+        assert_eq!(value("GIT_CONFIG_COUNT"), Some("3".to_owned()));
         assert_eq!(
-            value("GIT_CONFIG_KEY_0"),
+            value("GIT_CONFIG_KEY_1"),
             Some("http.https://huggingface.co/.extraHeader".to_owned())
         );
         assert_eq!(
-            value("GIT_CONFIG_VALUE_0"),
+            value("GIT_CONFIG_VALUE_1"),
             Some("Authorization: Bearer hf_token".to_owned())
         );
         assert_eq!(value("GIT_TERMINAL_PROMPT"), Some("0".to_owned()));
@@ -902,7 +902,7 @@ mod tests {
         let has_auth = command
             .as_std()
             .get_envs()
-            .any(|(name, _)| name.to_string_lossy().starts_with("GIT_CONFIG_KEY_"));
+            .any(|(_, value)| value.is_some_and(|v| v.to_string_lossy().contains("hf_token")));
         assert!(
             !has_auth,
             "init/update-ref/for-each-ref must not see the token"

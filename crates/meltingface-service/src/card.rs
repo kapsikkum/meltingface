@@ -25,6 +25,13 @@ pub fn parse_card(readme: &str) -> CardMeta {
     card_from_json(&value)
 }
 
+pub fn validate_card(readme: &str) -> bool {
+    frontmatter(readme).is_none_or(|yaml| {
+        serde_norway::from_str::<serde_json::Value>(yaml)
+            .is_ok_and(|v| v.is_object() || v.is_null())
+    })
+}
+
 fn frontmatter(readme: &str) -> Option<&str> {
     split_frontmatter(readme).map(|(yaml, _)| yaml)
 }

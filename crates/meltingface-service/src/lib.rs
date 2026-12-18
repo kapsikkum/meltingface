@@ -6,14 +6,25 @@
 //! import an existing git+LFS repository, and re-index its model card.
 
 pub mod card;
+pub mod commit;
 pub mod error;
 pub mod hub;
 mod import;
 pub mod jobs;
 pub mod mirror;
 mod push;
+pub mod repo_admin;
+pub mod secret;
 pub mod users;
+pub mod xet;
 
 pub use card::parse_card;
+pub use commit::{AppliedCommit, CommitHeader, CommitOp, CommitPlan};
 pub use error::{db_error, store_error};
 pub use hub::Hub;
+pub use repo_admin::{
+    ensure_writable, validate_branch_name, validate_tag_name, CreateRepoOutcome, CreateRepoRequest,
+    RepoSettings, DEFAULT_BRANCH,
+};
+pub use secret::{load_or_create_secret, load_or_create_secret_for};
+pub use xet::XetService;

@@ -25,6 +25,7 @@ pub const RESERVED_FIRST_SEGMENTS: &[&str] = &[
     "spaces",
     "kernels",
     "healthz",
+    "xet",
     "static",
     "login",
     "logout",
@@ -159,8 +160,87 @@ pub enum Route {
         /// Raw (percent-decoded) sha256 oid, validated by the handler.
         oid: String,
     },
-    /// An API endpoint without a repo id whose handler lands in a later wave
-    /// (`whoami-v2`, `repos/create`, `repos/delete`, `repos/move`).
+    /// `PUT /lfs/upload/{oid}` — the signed upload action URL.
+    LfsUpload {
+        /// Raw (percent-decoded) sha256 oid, validated by the handler.
+        oid: String,
+    },
+    /// `POST /lfs/verify/{oid}` — the signed verification action URL.
+    LfsVerify {
+        /// Raw (percent-decoded) sha256 oid, validated by the handler.
+        oid: String,
+    },
+    /// `GET /api/{t}/{repo}/xet-write-token/{rev}` and `.../xet-read-token/{rev}`.
+    /// `write` selects between them; the CAS token itself is minted by
+    /// `crate::xet`.
+    XetToken {
+        /// Model or dataset.
+        repo_type: RepoType,
+        /// Validated repo id.
+        id: RepoId,
+        /// Revision segment; the literal `None` when the client asked for a PR.
+        revision: Revision,
+        /// `true` for `xet-write-token`, `false` for `xet-read-token`.
+        write: bool,
+    },
+    /// `/xet/...` — the Xet CAS surface (`docs/xet-ingest.md` §6). Only the
+    /// prefix is reserved here; the segments after it are parsed by
+    /// `crate::xet::parse_cas`.
+    Xet {
+        /// Path segments after the leading `xet`.
+        tail: Vec<String>,
+    },
+    /// `POST /api/repos/create`.
+    ReposCreate,
+    /// `DELETE /api/repos/delete`.
+    ReposDelete,
+    /// `POST /api/repos/move`.
+    ReposMove,
+    /// `PUT /api/{t}/{repo}/settings`.
+    Settings {
+        /// Model or dataset.
+        repo_type: RepoType,
+        /// Validated repo id.
+        id: RepoId,
+    },
+    /// `POST /api/{t}/{repo}/preupload/{rev}`.
+    Preupload {
+        /// Model or dataset.
+        repo_type: RepoType,
+        /// Validated repo id.
+        id: RepoId,
+        /// Target revision.
+        revision: Revision,
+    },
+    /// `POST /api/{t}/{repo}/commit/{rev}`.
+    Commit {
+        /// Model or dataset.
+        repo_type: RepoType,
+        /// Validated repo id.
+        id: RepoId,
+        /// Target revision (a branch name in practice).
+        revision: Revision,
+    },
+    /// `POST|DELETE /api/{t}/{repo}/branch/{branch}`.
+    Branch {
+        /// Model or dataset.
+        repo_type: RepoType,
+        /// Validated repo id.
+        id: RepoId,
+        /// Percent-decoded branch name.
+        name: String,
+    },
+    /// `POST /api/{t}/{repo}/tag/{rev}` and `DELETE .../tag/{tag}`: the same
+    /// segment is a revision on create and a tag name on delete.
+    Tag {
+        /// Model or dataset.
+        repo_type: RepoType,
+        /// Validated repo id.
+        id: RepoId,
+        /// Percent-decoded revision or tag name.
+        name: String,
+    },
+    /// An API endpoint without a repo id whose handler lands in a later wave.
     UnsupportedApi {
         /// Endpoint name for the TODO message.
         action: String,
@@ -192,6 +272,19 @@ pub fn parse(path: &str) -> Route {
 
     if segments[0] == "api" {
         return parse_api(&segments);
+    }
+    if segments[0] == "lfs" {
+        return parse_lfs(&segments);
+    }
+
+    // The CAS surface lives at `{public_url}/xet`, outside the repo namespace.
+    if segments[0] == "xet" {
+        return Route::Xet {
+            tail: segments[1..]
+                .iter()
+                .map(|segment| (*segment).to_owned())
+                .collect(),
+        };
     }
 
     let (repo_type, body) = if segments[0] == "datasets" && segments.len() > 1 {
@@ -303,11 +396,17 @@ fn parse_api(segments: &[&str]) -> Route {
             }
         }
         "repos" => {
-            let action = match segments.get(2) {
-                Some(action) => format!("repos/{action}"),
-                None => "repos".to_owned(),
+            return match (segments.get(2), segments.len()) {
+                (Some(&"create"), 3) => Route::ReposCreate,
+                (Some(&"delete"), 3) => Route::ReposDelete,
+                (Some(&"move"), 3) => Route::ReposMove,
+                (Some(action), _) => Route::UnsupportedApi {
+                    action: format!("repos/{action}"),
+                },
+                (None, _) => Route::UnsupportedApi {
+                    action: "repos".to_owned(),
+                },
             };
-            return Route::UnsupportedApi { action };
         }
         _ => return Route::Unknown,
     };
@@ -368,18 +467,76 @@ fn parse_api(segments: &[&str]) -> Route {
             },
             _ => Route::Unknown,
         },
-        action @ ("settings"
-        | "preupload"
-        | "commit"
-        | "branch"
-        | "tag"
-        | "xet-write-token"
-        | "xet-read-token"
-        | "safetensors-metadata"
-        | "lfs") => Route::Unsupported {
+        "settings" if rest.len() == 1 => Route::Settings { repo_type, id },
+        "preupload" => match rest.get(1).and_then(|segment| revision(segment)) {
+            Some(revision) if rest.len() == 2 => Route::Preupload {
+                repo_type,
+                id,
+                revision,
+            },
+            _ => Route::Unknown,
+        },
+        "commit" => match rest.get(1).and_then(|segment| revision(segment)) {
+            Some(revision) if rest.len() == 2 => Route::Commit {
+                repo_type,
+                id,
+                revision,
+            },
+            _ => Route::Unknown,
+        },
+        "branch" => match rest.get(1) {
+            Some(segment) if rest.len() == 2 && !segment.is_empty() => Route::Branch {
+                repo_type,
+                id,
+                name: percent_decode(segment),
+            },
+            _ => Route::Unknown,
+        },
+        "tag" => match rest.get(1) {
+            Some(segment) if rest.len() == 2 && !segment.is_empty() => Route::Tag {
+                repo_type,
+                id,
+                name: percent_decode(segment),
+            },
+            _ => Route::Unknown,
+        },
+        action @ ("xet-write-token" | "xet-read-token") => {
+            match rest.get(1).and_then(|segment| revision(segment)) {
+                Some(revision) if rest.len() == 2 => Route::XetToken {
+                    repo_type,
+                    id,
+                    revision,
+                    write: action == "xet-write-token",
+                },
+                _ => Route::Unknown,
+            }
+        }
+        action @ ("safetensors-metadata" | "lfs") => Route::Unsupported {
             repo_type,
             id,
             action: action.to_owned(),
+        },
+        _ => Route::Unknown,
+    }
+}
+
+/// `PUT /lfs/upload/{oid}` and `POST /lfs/verify/{oid}`.
+///
+/// These are the signed action URLs handed out by the batch API, so they live
+/// outside `/api`: the client treats them as opaque hrefs.
+fn parse_lfs(segments: &[&str]) -> Route {
+    let (Some(action), Some(oid), 3) = (segments.get(1), segments.get(2), segments.len()) else {
+        return Route::Unknown;
+    };
+    if oid.is_empty() {
+        return Route::Unknown;
+    }
+    match *action {
+        "upload" => Route::LfsUpload {
+            oid: percent_decode(oid),
+        },
+        "verify" => Route::LfsVerify {
+            oid: percent_decode(oid),
         },
         _ => Route::Unknown,
     }
@@ -771,50 +928,84 @@ mod tests {
             ),
             (
                 "/api/models/acme/tiny-model/settings",
-                Route::Unsupported {
+                Route::Settings {
                     repo_type: RepoType::Model,
                     id: model("acme/tiny-model"),
-                    action: "settings".to_owned(),
                 },
             ),
             (
                 "/api/models/acme/tiny-model/preupload/main",
-                Route::Unsupported {
+                Route::Preupload {
                     repo_type: RepoType::Model,
                     id: model("acme/tiny-model"),
-                    action: "preupload".to_owned(),
+                    revision: revision("main"),
+                },
+            ),
+            (
+                "/api/models/acme/tiny-model/preupload/refs%2Fpr%2F1",
+                Route::Preupload {
+                    repo_type: RepoType::Model,
+                    id: model("acme/tiny-model"),
+                    revision: revision("refs/pr/1"),
                 },
             ),
             (
                 "/api/models/acme/tiny-model/commit/main",
-                Route::Unsupported {
+                Route::Commit {
                     repo_type: RepoType::Model,
                     id: model("acme/tiny-model"),
-                    action: "commit".to_owned(),
+                    revision: revision("main"),
                 },
             ),
             (
-                "/api/models/acme/tiny-model/branch/dev",
-                Route::Unsupported {
+                "/api/datasets/acme/tiny-data/commit/dev%2Fx",
+                Route::Commit {
+                    repo_type: RepoType::Dataset,
+                    id: model("acme/tiny-data"),
+                    revision: revision("dev/x"),
+                },
+            ),
+            (
+                "/api/models/acme/tiny-model/branch/dev%2Fx",
+                Route::Branch {
                     repo_type: RepoType::Model,
                     id: model("acme/tiny-model"),
-                    action: "branch".to_owned(),
+                    name: "dev/x".to_owned(),
                 },
             ),
             (
                 "/api/models/acme/tiny-model/tag/v1",
-                Route::Unsupported {
+                Route::Tag {
                     repo_type: RepoType::Model,
                     id: model("acme/tiny-model"),
-                    action: "tag".to_owned(),
+                    name: "v1".to_owned(),
                 },
             ),
             (
                 "/api/models/acme/tiny-model/xet-write-token/main",
-                Route::Unsupported {
+                Route::XetToken {
                     repo_type: RepoType::Model,
                     id: model("acme/tiny-model"),
-                    action: "xet-write-token".to_owned(),
+                    revision: revision("main"),
+                    write: true,
+                },
+            ),
+            (
+                "/api/datasets/acme/tiny-data/xet-write-token/None",
+                Route::XetToken {
+                    repo_type: RepoType::Dataset,
+                    id: model("acme/tiny-data"),
+                    revision: revision("None"),
+                    write: true,
+                },
+            ),
+            (
+                "/api/models/acme/tiny-model/xet-read-token/main",
+                Route::XetToken {
+                    repo_type: RepoType::Model,
+                    id: model("acme/tiny-model"),
+                    revision: revision("main"),
+                    write: false,
                 },
             ),
             (
@@ -823,16 +1014,62 @@ mod tests {
                     action: "whoami-v2".to_owned(),
                 },
             ),
+            ("/api/repos/create", Route::ReposCreate),
+            ("/api/repos/delete", Route::ReposDelete),
+            ("/api/repos/move", Route::ReposMove),
             (
-                "/api/repos/create",
-                Route::UnsupportedApi {
-                    action: "repos/create".to_owned(),
+                "/lfs/upload/abc",
+                Route::LfsUpload {
+                    oid: "abc".to_owned(),
+                },
+            ),
+            (
+                "/lfs/verify/abc",
+                Route::LfsVerify {
+                    oid: "abc".to_owned(),
                 },
             ),
         ];
         for (path, expected) in cases {
             assert_eq!(parse(path), expected, "{path}");
         }
+    }
+
+    #[test]
+    fn xet_shapes() {
+        // `/xet` is reserved: it is the CAS surface, never a repo called "xet".
+        assert_eq!(
+            parse("/xet/v1/xorbs/default/abc"),
+            Route::Xet {
+                tail: vec![
+                    "v1".to_owned(),
+                    "xorbs".to_owned(),
+                    "default".to_owned(),
+                    "abc".to_owned(),
+                ],
+            }
+        );
+        assert_eq!(
+            parse("/xet/v1/shards"),
+            Route::Xet {
+                tail: vec!["v1".to_owned(), "shards".to_owned()],
+            }
+        );
+        assert_eq!(parse("/xet"), Route::Xet { tail: Vec::new() });
+        assert!(matches!(parse("/xet/resolve/main/x"), Route::Xet { .. }));
+        // Malformed token routes stay unparsed rather than reaching a handler.
+        assert_eq!(
+            parse("/api/models/acme/tiny-model/xet-write-token"),
+            Route::Unknown
+        );
+        assert_eq!(
+            parse("/api/models/acme/tiny-model/xet-write-token/main/extra"),
+            Route::Unknown
+        );
+        assert_eq!(
+            parse("/api/models/acme/tiny-model/xet-read-token/"),
+            Route::Unknown
+        );
     }
 
     #[test]
@@ -854,6 +1091,13 @@ mod tests {
             "/datasets/acme/tiny-data",
             "/api/models/acme/tiny-model.git",
             "/acme/tiny-model/info/nope",
+            "/lfs/upload",
+            "/lfs/verify",
+            "/lfs/upload/",
+            "/lfs/nope/abc",
+            "/api/models/acme/tiny-model/settings/extra",
+            "/api/models/acme/tiny-model/branch",
+            "/api/models/acme/tiny-model/tag",
         ] {
             assert_eq!(parse(path), Route::Unknown, "{path}");
         }

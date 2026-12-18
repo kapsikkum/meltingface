@@ -254,6 +254,11 @@ where
 pub const STDERR_LIMIT: usize = 16 * 1024;
 
 /// Server policy that must hold for every spawned service.
+///
+/// `credential.helper=` (empty) disables every credential helper, so a push or
+/// fetch served by this process can never read or write credentials in a global
+/// store. Together with the cleared environment and the nulled global/system
+/// config in [`apply_env`], no user credential is ever consulted.
 fn apply_server_config(cmd: &mut Command) {
     cmd.arg("-c")
         .arg("uploadpack.allowFilter=true")
@@ -265,7 +270,9 @@ fn apply_server_config(cmd: &mut Command) {
         .arg("-c")
         .arg("transfer.hideRefs=refs/mirror-staging")
         .arg("-c")
-        .arg("transfer.hideRefs=refs/mirror-import");
+        .arg("transfer.hideRefs=refs/mirror-import")
+        .arg("-c")
+        .arg("credential.helper=");
 }
 
 /// Clear the environment except what `git` needs to run, and validate the
@@ -298,4 +305,25 @@ fn apply_env(cmd: &mut Command, git_protocol: Option<&str>) -> Result<(), HfErro
 /// `GIT_PROTOCOL` must be exactly `version=<one digit>`.
 fn valid_git_protocol(value: &str) -> bool {
     value.len() == 9 && value.starts_with("version=") && value.as_bytes()[8].is_ascii_digit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_policy_never_reads_stored_credentials() {
+        let mut command = Command::new("git");
+        apply_server_config(&mut command);
+        let rendered = format!("{command:?}");
+        assert!(
+            rendered.contains("credential.helper="),
+            "a credential helper could leak into a served request: {rendered}"
+        );
+        assert!(rendered.contains("receive.fsckObjects=true"), "{rendered}");
+        assert!(
+            rendered.contains("uploadpack.allowFilter=true"),
+            "{rendered}"
+        );
+    }
 }

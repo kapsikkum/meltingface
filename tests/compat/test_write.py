@@ -48,7 +48,7 @@ def anon_api(melt):
 
 
 def test_create_repo_and_upload_folder(melt, write_api, cache_dir, tmp_path):
-    repo_id = "compat/write-model"
+    repo_id = "compatadmin/write-model"
     write_api.create_repo(repo_id, repo_type="model", exist_ok=True)
 
     folder = tmp_path / "upload"
@@ -90,7 +90,7 @@ def test_create_repo_and_upload_folder(melt, write_api, cache_dir, tmp_path):
 def test_create_commit_parent_conflict(write_api):
     from huggingface_hub import CommitOperationAdd
 
-    repo_id = "compat/conflict-model"
+    repo_id = "compatadmin/conflict-model"
     write_api.create_repo(repo_id, repo_type="model", exist_ok=True)
 
     first = write_api.create_commit(
@@ -120,11 +120,13 @@ def test_create_commit_parent_conflict(write_api):
             commit_message="stale parent",
             parent_commit=first.oid,  # no longer the branch tip
         )
-    assert excinfo.value.response.status_code == 412
+    # The Hub answers 409 for a stale `parentCommit` (api-compat §8.9); both 409
+    # and 412 surface as HfHubHTTPError client-side, so this pins the wire code.
+    assert excinfo.value.response.status_code == 409
 
 
 def test_create_branch_and_tag(write_api):
-    repo_id = "compat/refs-model"
+    repo_id = "compatadmin/refs-model"
     write_api.create_repo(repo_id, repo_type="model", exist_ok=True)
     from huggingface_hub import CommitOperationAdd
 
@@ -147,7 +149,7 @@ def test_create_branch_and_tag(write_api):
 
 
 def test_delete_file(write_api):
-    repo_id = "compat/delete-model"
+    repo_id = "compatadmin/delete-model"
     write_api.create_repo(repo_id, repo_type="model", exist_ok=True)
     from huggingface_hub import CommitOperationAdd
 
@@ -165,7 +167,7 @@ def test_delete_file(write_api):
 
 
 def test_private_repo_invisible(write_api, anon_api, melt, other_token):
-    repo_id = "compat/private-model"
+    repo_id = "compatadmin/private-model"
     write_api.create_repo(repo_id, repo_type="model", private=True, exist_ok=True)
 
     info = write_api.model_info(repo_id)
@@ -190,5 +192,5 @@ def test_read_scope_token_cannot_write(melt, write_api):
 
     errors = harness.hub_errors()
     with pytest.raises(errors["HfHubHTTPError"]) as excinfo:
-        reader.create_repo("compat/nope-not-allowed", repo_type="model")
+        reader.create_repo("compatother/nope-not-allowed", repo_type="model")
     assert excinfo.value.response.status_code in (401, 403)

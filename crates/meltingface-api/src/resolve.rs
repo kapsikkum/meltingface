@@ -284,6 +284,22 @@ async fn resolve(
                 )));
         }
 
+        // The blob store is shared between repositories: serving any blob whose
+        // oid appears in a tree would leak private objects across repos. Only a
+        // repository that uploaded the object (repo-scoped grant) or references
+        // it may serve it.
+        match state.hub.blob_claimable(&repo.id, oid).await {
+            Ok(true) => {}
+            _ => {
+                return Err(ApiError::new(HfError::EntryNotFound)
+                    .with_commit(commit)
+                    .with_message(format!(
+                        "LFS object {} is not available in this repository",
+                        oid.as_str()
+                    )))
+            }
+        }
+
         let size = pointer.size();
         let plan = match plan_range(size, range) {
             Ok(plan) => plan,

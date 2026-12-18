@@ -127,7 +127,17 @@ async fn info(
     let rev = revision
         .map(Revision::as_str)
         .unwrap_or(repo.default_branch.as_str());
-    let resolved = git.resolve_rev(rev).await.map_err(ApiError::from)?;
+    let resolved = match git.resolve_rev(rev).await {
+        Ok(r) => r,
+        Err(meltingface_core::HfError::RevisionNotFound)
+            if revision.is_none() && git.list_refs().await?.branches.is_empty() =>
+        {
+            let mut info = repo_info_json(&repo, "", &[], false);
+            info["sha"] = serde_json::Value::Null;
+            return Ok(Json(info).into_response());
+        }
+        Err(e) => return Err(e.into()),
+    };
     let entries = git
         .list_tree(&resolved.commit, "", true)
         .await
