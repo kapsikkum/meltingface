@@ -262,8 +262,14 @@ changed, bump `updated_at`.
 - Push integration: a `post-receive` hook is awkward cross-process; instead, after
   `receive-pack` exits, the server diffs refs (snapshot before/after) and indexes new commits
   for LFS pointers, card changes, and `repo_lfs_refs`. Reject pushes to mirror repos.
-- Missing LFS objects on push: mirror Gitea's behaviour (accept, flag in `fsck`); `git lfs push`
-  normally uploads before the git push via the batch API.
+- Missing, wrong-sized, or unclaimed LFS objects reject the whole push **before refs move**.
+  Smart HTTP overrides `core.hooksPath` with a private server-owned directory. The pre-receive
+  hook checks regular-file pointers in all commits newly reachable from the proposed refs,
+  including intermediate commits and merge parents, using Git's quarantine and a read-only
+  SQLite connection. It verifies the on-disk size and requires a durable reference or a live,
+  size-matched upload grant for this repository. Existing history is not rescanned on every
+  push. Deletions need no scan. The check has a time and work budget; split large pushes that
+  hit it. `git lfs push` still uploads through the batch API before `git push`.
 - `git-lfs` client needs `/{repo}.git/info/lfs/...` and `locks` API — implement `/locks/verify`
   returning empty to avoid the warning; full locking is a non-goal.
 

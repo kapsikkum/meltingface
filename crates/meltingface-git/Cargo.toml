@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+hex.workspace = true
 # `gix` is used for object/ref access and tree building. Feature set is kept
 # minimal on purpose: `sha1` provides the hash implementation, `basic` is the
 # commonly tested baseline (revision parsing, blob diff, index).

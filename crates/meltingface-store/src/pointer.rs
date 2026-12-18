@@ -44,13 +44,18 @@ impl LfsPointer {
             return Err(PointerError::TooLong);
         }
         let text = std::str::from_utf8(bytes).map_err(|_| PointerError::NotUtf8)?;
-        let mut lines = text.split('\n');
-        if lines.next() != Some(POINTER_VERSION_LINE) {
+        let (version, body) = text.split_once('\n').ok_or_else(|| {
+            if text == POINTER_VERSION_LINE {
+                PointerError::MissingNewline
+            } else {
+                PointerError::BadVersion
+            }
+        })?;
+        if version != POINTER_VERSION_LINE {
             return Err(PointerError::BadVersion);
         }
-        let body = text
-            .get(POINTER_VERSION_LINE.len() + 1..)
-            .and_then(|body| body.strip_suffix('\n'))
+        let body = body
+            .strip_suffix('\n')
             .ok_or(PointerError::MissingNewline)?;
 
         let mut oid = None;
@@ -263,6 +268,10 @@ mod tests {
                 PointerError::MalformedLine("nokeyvalue".to_owned()),
             ),
             ("not a pointer".to_owned(), PointerError::BadVersion),
+            (
+                POINTER_VERSION_LINE.to_owned(),
+                PointerError::MissingNewline,
+            ),
             (
                 format!("{POINTER_VERSION_LINE}\noid sha256:{hex}\nsize 1"),
                 PointerError::MissingNewline,

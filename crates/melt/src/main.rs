@@ -43,6 +43,9 @@ enum Command {
     Admin(admin::AdminArgs),
     /// Manage upstream mirrors.
     Mirror(mirror_cmd::MirrorArgs),
+    /// Git hook entry points invoked by `git receive-pack` (not for operators).
+    #[command(hide = true)]
+    Hook(HookArgs),
     /// Report unreferenced blobs and Xet staging that are safe to delete (dry run).
     Gc(storage_cmd::GcArgs),
     /// Verify blob hashes, sizes, and reachable LFS pointers.
@@ -51,6 +54,18 @@ enum Command {
     Backup(storage_cmd::BackupArgs),
     /// Restore a snapshot into a fresh data directory.
     Restore(storage_cmd::RestoreArgs),
+}
+
+#[derive(Debug, Args)]
+struct HookArgs {
+    #[command(subcommand)]
+    command: HookCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum HookCommand {
+    /// Validate a push before `receive-pack` updates any reference.
+    PreReceive,
 }
 
 #[derive(Debug, Args)]
@@ -90,7 +105,17 @@ fn parse_repo_id(value: &str) -> Result<RepoId, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli) {
+    let result = if matches!(&cli.command, Command::Hook(_)) {
+        // A hook only runs one check; don't start a worker thread per core.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(anyhow::Error::from)
+            .and_then(|runtime| runtime.block_on(run(cli)))
+    } else {
+        serve_cli(cli)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err:#}");
@@ -100,12 +125,19 @@ fn main() -> ExitCode {
 }
 
 #[tokio::main]
+async fn serve_cli(cli: Cli) -> anyhow::Result<()> {
+    run(cli).await
+}
+
 async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Serve(args) => serve(args).await,
         Command::Import(args) => import(args).await,
         Command::Admin(args) => admin::run(args).await,
         Command::Mirror(args) => mirror_cmd::run(args).await,
+        Command::Hook(args) => match args.command {
+            HookCommand::PreReceive => meltingface_service::push_check::pre_receive().await,
+        },
         Command::Gc(args) => storage_cmd::gc(args).await,
         Command::Fsck(args) => storage_cmd::fsck(args).await,
         Command::Backup(args) => storage_cmd::backup(args).await,
@@ -141,11 +173,12 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         .public_url
         .clone()
         .unwrap_or_else(|| format!("http://{}", config.listen));
-    let state = Arc::new(AppState::new(
-        hub.clone(),
-        public_url,
-        AuthConfig::default(),
-    ));
+    let push_hook = meltingface_service::push_check::PushHook::install(std::env::current_exe()?)
+        .await
+        .context("installing the pre-receive hook")?;
+    let state = Arc::new(
+        AppState::new(hub.clone(), public_url, AuthConfig::default()).with_push_hook(push_hook),
+    );
 
     // Mirror workers and the scheduler run in this process: one node, one data
     // directory (plan §3.5). They are stopped with the HTTP server below.

@@ -101,6 +101,7 @@
             python3
           ];
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          MELT_HOOK_SHELL = pkgs.runtimeShell;
         };
       });
     };

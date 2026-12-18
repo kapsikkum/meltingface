@@ -15,6 +15,7 @@ pub mod jobs;
 pub mod maintenance;
 pub mod mirror;
 mod push;
+pub mod push_check;
 pub mod repo_admin;
 pub mod secret;
 mod storage_path;

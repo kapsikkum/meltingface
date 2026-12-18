@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use meltingface_auth::AuthConfig;
+use meltingface_service::push_check::PushHook;
 use meltingface_service::Hub;
 
 /// Everything a handler needs that is not derived from the request.
@@ -14,6 +15,8 @@ pub struct AppState {
     pub public_url: String,
     /// Credential policy (Basic-vs-Bearer knobs).
     pub auth: AuthConfig,
+    /// Server-owned pre-receive hook. Without one, Git writes are disabled.
+    pub push_hook: Option<Arc<PushHook>>,
 }
 
 impl AppState {
@@ -27,6 +30,13 @@ impl AppState {
             hub,
             public_url,
             auth,
+            push_hook: None,
         }
+    }
+
+    /// Enable Git writes using a verified, server-owned hook directory.
+    pub fn with_push_hook(mut self, hook: PushHook) -> Self {
+        self.push_hook = Some(Arc::new(hook));
+        self
     }
 }

@@ -1,0 +1,275 @@
+//! Server-owned pre-receive hook and repo-scoped LFS validation.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use meltingface_core::HfError;
+use meltingface_db::{Db, Repo};
+use meltingface_git::scan::{self, Baseline, ObjectEnvironment};
+use meltingface_git::smart_http::{PushGuardSpec, PRE_RECEIVE_HOOK};
+use meltingface_store::{FsBlobStore, LfsPointer};
+use tokio::io::AsyncReadExt as _;
+
+use crate::error::db_error;
+use crate::Hub;
+
+const HOOK_EXE_ENV: &str = "MELT_PUSH_HOOK_EXE";
+const SERVER_CWD_ENV: &str = "MELT_PUSH_SERVER_CWD";
+const REPO_ID_ENV: &str = "MELT_PUSH_REPO_ID";
+const DATA_DIR_ENV: &str = "MELT_PUSH_DATA_DIR";
+const DB_URL_ENV: &str = "MELT_PUSH_DB_URL";
+const ZERO: &str = "0000000000000000000000000000000000000000";
+const MAX_UPDATES: usize = 4096;
+const MAX_UPDATE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const SCAN_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(unix)]
+const HOOK_SHELL: &str = match option_env!("MELT_HOOK_SHELL") {
+    Some(shell) => shell,
+    None => "/bin/sh",
+};
+
+/// A private hook directory owned by the serving process, never by a repo.
+pub struct PushHook {
+    dir: PathBuf,
+    executable: PathBuf,
+    server_cwd: PathBuf,
+}
+
+impl PushHook {
+    /// Install and probe the fixed hook. Git otherwise silently skips absent or
+    /// non-executable hooks, including hooks on a noexec mount.
+    #[cfg(unix)]
+    pub async fn install(executable: PathBuf) -> Result<Self, HfError> {
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+
+        let server_cwd = std::env::current_dir()?;
+        let executable = server_cwd.join(executable);
+        let dir = server_cwd
+            .join(std::env::temp_dir())
+            .join(format!("melt-hooks-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let hook = Self {
+            dir,
+            executable,
+            server_cwd,
+        };
+        let path = hook.dir.join(PRE_RECEIVE_HOOK);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&path)?
+            .write_all(
+                format!("#!{HOOK_SHELL}\nexec \"$MELT_PUSH_HOOK_EXE\" hook pre-receive\n")
+                    .as_bytes(),
+            )?;
+        let mut command = tokio::process::Command::new(&path);
+        command
+            .env_clear()
+            .env(HOOK_EXE_ENV, &hook.executable)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        // Probe the actual script, not just its mode bits. The empty input
+        // exercises the CLI entry point without reading any Hub state.
+        let status = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match command.status().await {
+                    // A concurrent fork can briefly retain the script's write
+                    // descriptor, even though it was closed here and is CLOEXEC.
+                    Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    result => break result,
+                }
+            }
+        })
+        .await
+        .map_err(|err| HfError::Internal(err.into()))??;
+        if !status.success() {
+            return Err(HfError::Internal(anyhow::anyhow!(
+                "pre-receive hook probe failed"
+            )));
+        }
+        Ok(hook)
+    }
+
+    #[cfg(not(unix))]
+    pub async fn install(_executable: PathBuf) -> Result<Self, HfError> {
+        Err(HfError::Internal(anyhow::anyhow!(
+            "Git push validation requires Unix"
+        )))
+    }
+
+    /// Pass only trusted repository/storage locators, not request credentials
+    /// or the server's environment/secret keys.
+    pub fn spec(&self, hub: &Hub, repo: &Repo) -> PushGuardSpec {
+        PushGuardSpec {
+            hooks_path: self.dir.clone(),
+            env: vec![
+                (HOOK_EXE_ENV, self.executable.clone().into_os_string()),
+                (SERVER_CWD_ENV, self.server_cwd.clone().into_os_string()),
+                (REPO_ID_ENV, repo.id.clone().into()),
+                (
+                    DATA_DIR_ENV,
+                    self.server_cwd.join(hub.data_dir()).into_os_string(),
+                ),
+                (DB_URL_ENV, hub.cfg.database_url().into()),
+            ],
+        }
+    }
+}
+
+impl Drop for PushHook {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.dir.join(PRE_RECEIVE_HOOK));
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+/// Run in the isolated CLI process started by Git, never in the HTTP process.
+/// Only safe rejection messages may cross the hook's stderr into Git's reply.
+pub async fn pre_receive() -> anyhow::Result<()> {
+    match tokio::time::timeout(SCAN_TIMEOUT, check_push()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(HfError::BadRequest(message))) => Err(anyhow::anyhow!(message)),
+        Ok(Err(_)) => Err(anyhow::anyhow!("Could not validate Git push LFS objects")),
+        Err(_) => Err(anyhow::anyhow!(
+            "Git push LFS validation timed out; try smaller pushes"
+        )),
+    }
+}
+
+async fn check_push() -> Result<(), HfError> {
+    let mut input = Vec::new();
+    tokio::io::stdin()
+        .take((MAX_UPDATE_BYTES + 1) as u64)
+        .read_to_end(&mut input)
+        .await?;
+    let tips = parse_updates(&input)?;
+    if tips.is_empty() {
+        return Ok(()); // probe, no-op or only deletions; no DB required
+    }
+
+    // Git executes pre-receive in the bare repo. Quarantine paths are relative
+    // to that dir if Git did not make them absolute. The DB URL may instead be
+    // relative to the server's working directory; restore it in this process.
+    let repo = std::env::current_dir()?;
+    let objects = ObjectEnvironment::from_receive_pack();
+    std::env::set_current_dir(PathBuf::from(env(SERVER_CWD_ENV)?))?;
+    let pointers = scan::introduced_pointers(&repo, &tips, Baseline::Current, &objects).await?;
+    if pointers.is_empty() {
+        return Ok(());
+    }
+
+    let repo_id = env(REPO_ID_ENV)?
+        .into_string()
+        .map_err(|_| invalid_input())?;
+    let url = env(DB_URL_ENV)?
+        .into_string()
+        .map_err(|_| invalid_input())?;
+    let root = PathBuf::from(env(DATA_DIR_ENV)?);
+    let db = Db::connect_live_read_only(&url).await.map_err(db_error)?;
+    let now = meltingface_db::now();
+    for pointer in &pointers {
+        if !valid_pointer(&db, &root, &repo_id, pointer, now).await? {
+            return Err(HfError::BadRequest(format!(
+                "LFS object {} has not been uploaded for this repository at the declared size ({} bytes), \
+                 or its stored bytes are unavailable. Check the pointer size and run `git lfs push` for this remote.",
+                pointer.oid(), pointer.size(),
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn valid_pointer(
+    db: &Db,
+    root: &Path,
+    repo_id: &str,
+    pointer: &LfsPointer,
+    now: i64,
+) -> Result<bool, HfError> {
+    let Ok(size) = i64::try_from(pointer.size()) else {
+        return Ok(false);
+    };
+    let oid = pointer.oid();
+    // Make a missing object and an object owned by another repo indistinguishable.
+    if !db
+        .push_lfs_claim(repo_id, oid.as_str(), size, now)
+        .await
+        .map_err(db_error)?
+    {
+        return Ok(false);
+    }
+    match tokio::fs::symlink_metadata(FsBlobStore::blob_path(root, oid)).await {
+        Ok(meta) => Ok(meta.is_file() && meta.len() == pointer.size()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn parse_updates(input: &[u8]) -> Result<Vec<String>, HfError> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(records) = input.strip_suffix(b"\n") else {
+        return Err(invalid_input());
+    };
+    let mut tips = Vec::new();
+    for (index, record) in records.split(|byte| *byte == b'\n').enumerate() {
+        if input.len() > MAX_UPDATE_BYTES || index >= MAX_UPDATES {
+            return Err(HfError::BadRequest(
+                "Too many Git ref updates in one push".to_owned(),
+            ));
+        }
+        let mut fields = record.splitn(3, |byte| *byte == b' ');
+        let mut id = || {
+            fields
+                .next()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .filter(|id| scan::object_id(id))
+                .ok_or_else(invalid_input)
+        };
+        let old = id()?;
+        let new = id()?;
+        let reference = fields.next().ok_or_else(invalid_input)?;
+        if reference.is_empty()
+            || reference.iter().any(|b| *b <= b' ' || *b == 0x7f)
+            || (old == ZERO && new == ZERO)
+        {
+            return Err(invalid_input());
+        }
+        if new != ZERO && new != old {
+            tips.push(new.to_owned());
+        }
+    }
+    Ok(tips)
+}
+
+fn env(name: &str) -> Result<std::ffi::OsString, HfError> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(invalid_input)
+}
+
+fn invalid_input() -> HfError {
+    HfError::Internal(anyhow::anyhow!("invalid Git pre-receive input"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ref_updates_and_ignores_deletions() {
+        let id = "a".repeat(40);
+        let input = format!("{ZERO} {id} refs/heads/main\n{id} {ZERO} refs/tags/old\n");
+        assert_eq!(parse_updates(input.as_bytes()).unwrap(), vec![id]);
+        assert!(parse_updates(b"broken\n").is_err());
+        assert!(parse_updates(format!("{ZERO} {ZERO} refs/heads/main\n").as_bytes()).is_err());
+    }
+}

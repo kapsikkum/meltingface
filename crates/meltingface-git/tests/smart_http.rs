@@ -2,14 +2,16 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use meltingface_core::HfError;
+use meltingface_git::smart_http::{PushGuardSpec, PRE_RECEIVE_HOOK};
 use meltingface_git::{advertise_refs_with, service_rpc, GitRepo, RefExpect, Service, Signature};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-async fn serve_one(stream: TcpStream, repo: PathBuf) {
+async fn serve_one(stream: TcpStream, repo: PathBuf, guard: Arc<PushGuardSpec>) {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
     let mut request_line = String::new();
@@ -61,7 +63,9 @@ async fn serve_one(stream: TcpStream, repo: PathBuf) {
     }
     let name = target.rsplit('/').next().expect("service path").to_owned();
     let body = reader.take(length.expect("content-length"));
-    let process = service_rpc(&repo, service(&name), body, gzip, protocol)
+    let service = service(&name);
+    let guard = (service == Service::ReceivePack).then_some(guard.as_ref());
+    let process = service_rpc(&repo, service, body, gzip, protocol, guard)
         .await
         .expect("spawn");
     let meltingface_git::RpcProcess { mut stdout, exit } = process;
@@ -76,13 +80,14 @@ async fn serve_one(stream: TcpStream, repo: PathBuf) {
     write.shutdown().await.expect("shutdown");
 }
 
-async fn start(repo: PathBuf) -> u16 {
+async fn start(repo: PathBuf, guard: PushGuardSpec) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
+    let guard = Arc::new(guard);
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.expect("accept");
-            tokio::spawn(serve_one(stream, repo.clone()));
+            tokio::spawn(serve_one(stream, repo.clone(), Arc::clone(&guard)));
         }
     });
     port
@@ -139,6 +144,8 @@ fn sig() -> Signature {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clone_and_large_push_over_http() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let dir = tempfile::tempdir().expect("tempdir");
     let server_path = dir.path().join("server.git");
     let repo = GitRepo::init_bare(&server_path, "main")
@@ -150,7 +157,29 @@ async fn clone_and_large_push_over_http() {
     b.commit(sig(), sig(), "seed", "main", RefExpect::CurrentTip)
         .await
         .expect("seed");
-    let port = start(server_path.clone()).await;
+    let hooks_path = dir.path().join("hooks");
+    std::fs::create_dir(&hooks_path).expect("hook dir");
+    let hook = hooks_path.join(PRE_RECEIVE_HOOK);
+    let shell = option_env!("MELT_HOOK_SHELL").unwrap_or("/bin/sh");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!{shell}\n\
+             test \"$HOME\" = /nonexistent && test \"$GIT_CONFIG_GLOBAL\" = /dev/null && \
+             test \"$TEST_GUARD\" = active && test -z \"${{CARGO_MANIFEST_DIR+x}}\" && \
+             test -n \"$GIT_OBJECT_DIRECTORY\""
+        ),
+    )
+    .expect("write test hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let port = start(
+        server_path.clone(),
+        PushGuardSpec {
+            hooks_path,
+            env: vec![("TEST_GUARD", "active".into())],
+        },
+    )
+    .await;
     let url = format!("http://127.0.0.1:{port}/server.git");
 
     for (protocol, name) in [("2", "clone-v2"), ("0", "clone-v0")] {
@@ -236,6 +265,9 @@ async fn rpc_error_paths_do_not_hang() {
     let path = dir.path().join("r.git");
     GitRepo::init_bare(&path, "main").await.expect("init");
 
+    let unguarded = service_rpc(&path, Service::ReceivePack, &b""[..], false, None, None).await;
+    assert!(matches!(unguarded, Err(HfError::Internal(_))));
+
     // Bad protocol values never spawn anything.
     for bad in ["version=2 --evil", "version=22", "x", "version=a"] {
         let result = service_rpc(
@@ -244,6 +276,7 @@ async fn rpc_error_paths_do_not_hang() {
             &b""[..],
             false,
             Some(bad.to_owned()),
+            None,
         )
         .await;
         assert!(matches!(result, Err(HfError::BadRequest(_))), "{bad}");
@@ -252,7 +285,7 @@ async fn rpc_error_paths_do_not_hang() {
     // Garbage that git rejects immediately, with far more data than a pipe
     // holds: must finish, with git's complaint in the error.
     let garbage = tokio::io::repeat(b'z').take(64 << 20);
-    let process = service_rpc(&path, Service::UploadPack, garbage, false, None)
+    let process = service_rpc(&path, Service::UploadPack, garbage, false, None, None)
         .await
         .expect("spawn");
     let meltingface_git::RpcProcess { mut stdout, exit } = process;
@@ -272,6 +305,7 @@ async fn rpc_error_paths_do_not_hang() {
         Service::UploadPack,
         &b"this is not gzip at all"[..],
         true,
+        None,
         None,
     )
     .await
@@ -298,6 +332,7 @@ async fn rpc_error_paths_do_not_hang() {
         std::io::Cursor::new(compressed),
         true,
         Some("version=2".to_owned()),
+        None,
     )
     .await
     .expect("spawn");

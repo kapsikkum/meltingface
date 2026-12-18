@@ -26,6 +26,7 @@ mod error;
 mod lfs;
 mod refs;
 mod repo;
+pub mod scan;
 pub mod smart_http;
 mod tree_edit;
 
@@ -33,7 +34,7 @@ pub use commit::{CommitBuilder, CommitOutcome, RefExpect, Signature};
 pub use lfs::{HistoryPointer, HistoryScan, MAX_HISTORY_COMMITS};
 pub use repo::{CommitInfo, EntryKind, FileChange, GitRepo, Refs, ResolvedRev, TreeEntry};
 pub use smart_http::{
-    advertise_refs, advertise_refs_with, service_rpc, RpcExit, RpcProcess, Service,
+    advertise_refs, advertise_refs_with, service_rpc, PushGuardSpec, RpcExit, RpcProcess, Service,
 };
 
 /// Name used for the server identity on reference updates that do not carry

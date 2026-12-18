@@ -5,6 +5,7 @@
   rustPlatform,
   pkg-config,
   makeWrapper,
+  runtimeShell,
   git,
   git-lfs,
   sqlite,
@@ -32,6 +33,9 @@ rustPlatform.buildRustPackage {
   inherit version src;
 
   cargoLock.lockFile = ../Cargo.lock;
+
+  # The generated pre-receive hook must also run on hosts without /bin/sh.
+  env.MELT_HOOK_SHELL = runtimeShell;
 
   nativeBuildInputs = [
     pkg-config
