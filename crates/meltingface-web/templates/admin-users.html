@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Admin: users · meltingface{% endblock %}
+{% block content %}
+<nav class="subnav" aria-label="Admin">
+  <a href="/admin/users" aria-current="page">Users</a>
+  <a href="/admin/mirrors">Mirrors</a>
+</nav>
+
+<div class="page-head">
+  <div>
+    <h1>Users</h1>
+    <p class="lede">Accounts on this hub. Create, disable and promote with <code class="mono">melt admin user</code>.</p>
+  </div>
+</div>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Accounts</h2>
+    <span class="muted">{{ users.len() }} total</span>
+  </div>
+  {% if users.is_empty() %}
+  <p class="empty">No accounts yet.</p>
+  {% else %}
+  <div class="tbl-wrap">
+    <table class="tbl">
+      <thead><tr><th>User</th><th>Joined</th><th>Role</th><th>Status</th></tr></thead>
+      <tbody>
+      {% for user in users %}
+      <tr>
+        <td><a href="/users/{{ user.name }}">{{ user.name }}</a></td>
+        <td class="muted">{{ user.date }}</td>
+        <td>{% if user.admin %}<span class="pill">admin</span>{% else %}<span class="muted">member</span>{% endif %}</td>
+        <td>{% if user.disabled %}<span class="pill pill-warn">disabled</span>{% else %}<span class="muted">active</span>{% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

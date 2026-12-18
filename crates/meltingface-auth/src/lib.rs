@@ -14,7 +14,7 @@ mod reserved;
 mod token;
 
 pub use actor::{Action, Actor, Scope};
-pub use authenticate::{authenticate, authenticate_required, AuthConfig};
+pub use authenticate::{authenticate, authenticate_required, password_actor, AuthConfig};
 pub use authorized::{authorize, authorize_or_hf, can_create_in};
 pub use denied::{AuthDenied, AuthResult};
 pub use password::{hash_password, verify_password, PasswordError};

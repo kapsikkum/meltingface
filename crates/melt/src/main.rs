@@ -153,7 +153,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     )
     .await;
 
-    let app = meltingface_api::router(state)
+    let app = meltingface_web::router(state).await?
         // Propagate an inbound request id (or the one we generate) onto the
         // response; `X-Request-Id` is what `HfHubHTTPError.request_id` shows.
         .layer(PropagateRequestIdLayer::x_request_id())
@@ -168,7 +168,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         data_dir = %config.data_dir.display(),
         "meltingface listening"
     );
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("serving HTTP")?;

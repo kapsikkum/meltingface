@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% import "partials/ui.html" as ui %}
+{% block title %}{{ repo.id }} · {{ commit.sha }} · meltingface{% endblock %}
+{% block content %}
+{% call ui::repo_header(repo) %}
+
+<article class="panel commit">
+  <h1 class="commit-title">{{ commit.title }}</h1>
+  <p class="commit-meta">
+    <code class="mono">{{ sha }}</code>
+    <span>{{ commit.author }}</span>
+    <span class="muted">{{ commit.date }}</span>
+  </p>
+  {% if !message.is_empty() %}<pre class="code commit-message">{{ message }}</pre>{% endif %}
+  <p class="commit-parents">
+    Parent{% if parents.len() != 1 %}s{% endif %}:
+    {% for parent in parents %}<a class="mono" href="{{ parent.url }}">{{ parent.label }}</a>{% endfor %}
+    <a href="{{ snapshot }}">Browse the tree at this commit</a>
+  </p>
+</article>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Changed files</h2>
+    <span class="muted">{{ files.len() }} shown</span>
+  </div>
+  {% if files.is_empty() %}
+  <p class="empty">This commit changes no files (for example, a merge or an empty commit).</p>
+  {% else %}
+  <div class="tbl-wrap">
+    <table class="tbl">
+      <thead><tr><th>Status</th><th>File</th></tr></thead>
+      <tbody>
+      {% for file in files %}
+      <tr>
+        <td><span class="st st-{{ file.status|lowercase }}">{{ file.status }}</span></td>
+        <td class="mono">
+          {% if let Some(url) = file.url %}<a href="{{ url }}">{{ file.path }}</a>{% else %}{{ file.path }}{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if more %}<p class="muted small">Only the first 500 changed files are listed.</p>{% endif %}
+  {% endif %}
+</section>
+{% endblock %}

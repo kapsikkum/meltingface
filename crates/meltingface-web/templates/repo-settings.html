@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% import "partials/ui.html" as ui %}
+{% block title %}{{ repo.id }} · Settings · meltingface{% endblock %}
+{% block content %}
+{% call ui::repo_header(repo) %}
+
+<section class="panel narrow-left">
+  <h2>Visibility</h2>
+  <p class="muted">Private repositories are visible only to their owner, organization members and collaborators.</p>
+  <form class="stack" method="post" action="{{ repo.base }}/settings">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <fieldset class="field">
+      <legend>Who can see this repository</legend>
+      <label class="radio"><input type="radio" name="visibility" value="public"{% if !repo.private %} checked{% endif %}> Public</label>
+      <label class="radio"><input type="radio" name="visibility" value="private"{% if repo.private %} checked{% endif %}> Private</label>
+    </fieldset>
+    <button class="btn btn-primary" type="submit">Save visibility</button>
+  </form>
+</section>
+
+<section class="panel narrow-left">
+  <h2>Other settings</h2>
+  <p class="muted">Gated access lists, collaborators and repository rename or deletion are managed with the admin CLI for now.</p>
+  <pre class="code">melt admin repo --help</pre>
+</section>
+{% endblock %}

@@ -26,6 +26,15 @@ pub fn parse_card(readme: &str) -> CardMeta {
 }
 
 fn frontmatter(readme: &str) -> Option<&str> {
+    split_frontmatter(readme).map(|(yaml, _)| yaml)
+}
+
+/// Remove a leading fenced YAML block before displaying a README.
+pub fn strip_frontmatter(readme: &str) -> &str {
+    split_frontmatter(readme).map_or(readme, |(_, body)| body)
+}
+
+fn split_frontmatter(readme: &str) -> Option<(&str, &str)> {
     let rest = readme.strip_prefix(FRONTMATTER_FENCE)?;
     // The fence must occupy its own line.
     let rest = rest
@@ -36,7 +45,7 @@ fn frontmatter(readme: &str) -> Option<&str> {
     for line in rest.split_inclusive('\n') {
         let bare = line.trim_end_matches(['\r', '\n']);
         if bare == FRONTMATTER_FENCE {
-            return Some(&rest[..offset]);
+            return Some((&rest[..offset], &rest[offset + line.len()..]));
         }
         offset += line.len();
     }
