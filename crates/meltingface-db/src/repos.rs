@@ -219,8 +219,12 @@ pub struct RepoFilter {
     pub search: Option<String>,
     /// Namespace filter (case-insensitive).
     pub author: Option<String>,
+    /// Tags that must all be present (case-insensitive).
+    pub tags: Vec<String>,
     /// Ordering.
     pub sort: RepoSort,
+    /// Reverse the ordering of `sort`.
+    pub ascending: bool,
     /// Page size, clamped to [`MAX_LIMIT`].
     pub limit: i64,
     /// Offset into the result set (opaque `cursor` for HF clients).
@@ -233,7 +237,9 @@ impl Default for RepoFilter {
             repo_type: None,
             search: None,
             author: None,
+            tags: Vec::new(),
             sort: RepoSort::default(),
+            ascending: false,
             limit: DEFAULT_LIMIT,
             offset: 0,
         }
@@ -380,24 +386,36 @@ impl Db {
                 .push_bind(author.clone())
                 .push(")");
         }
+        for tag in &filter.tags {
+            qb.push(" AND EXISTS (SELECT 1 FROM json_each(r.tags) WHERE lower(json_each.value) = lower(")
+                .push_bind(tag.clone())
+                .push("))");
+        }
 
-        match filter.sort {
+        // Each key is (expression, natural-descending?). `ascending` flips every key,
+        // except that bm25 is lower-is-better so its natural direction is ASC.
+        let keys: &[(&str, bool)] = match filter.sort {
             RepoSort::Relevance if searching => {
-                qb.push(" ORDER BY bm25(repos_fts), r.updated_at DESC");
+                &[("bm25(repos_fts)", false), ("r.updated_at", true)]
             }
             RepoSort::Relevance | RepoSort::LastModified | RepoSort::Trending => {
-                qb.push(" ORDER BY r.updated_at DESC, r.id");
+                &[("r.updated_at", true)]
             }
-            RepoSort::Likes => {
-                qb.push(" ORDER BY r.likes DESC, r.updated_at DESC, r.id");
-            }
-            RepoSort::CreatedAt => {
-                qb.push(" ORDER BY r.created_at DESC, r.id");
-            }
-            RepoSort::Downloads => {
-                qb.push(" ORDER BY r.downloads DESC, r.updated_at DESC, r.id");
-            }
+            RepoSort::Likes => &[("r.likes", true), ("r.updated_at", true)],
+            RepoSort::CreatedAt => &[("r.created_at", true)],
+            RepoSort::Downloads => &[("r.downloads", true), ("r.updated_at", true)],
+        };
+        qb.push(" ORDER BY ");
+        for (expr, natural_desc) in keys {
+            let desc = *natural_desc != filter.ascending;
+            qb.push(*expr).push(if desc { " DESC, " } else { " ASC, " });
         }
+        // Tiebreaker flips too, so `ascending` is the exact reverse of the default order.
+        qb.push(if filter.ascending {
+            "r.id DESC"
+        } else {
+            "r.id ASC"
+        });
 
         qb.push(" LIMIT ")
             .push_bind(filter.effective_limit())

@@ -1,0 +1,446 @@
+//! `melt admin`: users, access tokens, and organizations.
+//!
+//! Everything here talks to the data directory's SQLite database directly (WAL
+//! keeps a concurrent `melt serve` safe), so the operator never needs a running
+//! server or an existing admin account.
+//!
+//! Contracts the compat harness relies on:
+//!
+//! * `melt admin user add --data-dir D --username U --password P [--admin]`
+//!   exits non-zero with a message containing "exist" when the account is
+//!   already there, so `start_env` can be run against a warm data dir.
+//! * `melt admin token create --data-dir D --username U --name N --scope read|write`
+//!   prints **only** the token on stdout (the plaintext is shown exactly once).
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use clap::{Args, Subcommand};
+use meltingface_core::{Config, HfError};
+use meltingface_service::users;
+use meltingface_service::Hub;
+
+/// `melt admin ...`
+#[derive(Debug, Args)]
+pub struct AdminArgs {
+    /// The subcommand to run.
+    #[command(subcommand)]
+    command: AdminCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum AdminCommand {
+    /// Manage user accounts.
+    User(UserArgs),
+    /// Manage access tokens.
+    Token(TokenArgs),
+    /// Manage organizations and their members.
+    Org(OrgArgs),
+}
+
+#[derive(Debug, Args)]
+struct UserArgs {
+    /// What to do with users.
+    #[command(subcommand)]
+    command: UserCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum UserCommand {
+    /// Create an account (and its personal namespace).
+    Add(UserAddArgs),
+    /// List accounts.
+    List(UserListArgs),
+}
+
+#[derive(Debug, Args)]
+struct UserAddArgs {
+    /// Data directory of the target server.
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// Account name; also the personal namespace.
+    #[arg(long)]
+    username: String,
+    /// Initial password (hashed with argon2id).
+    #[arg(long)]
+    password: String,
+    /// Optional e-mail address.
+    #[arg(long)]
+    email: Option<String>,
+    /// Grant site administrator rights.
+    #[arg(long)]
+    admin: bool,
+}
+
+#[derive(Debug, Args)]
+struct UserListArgs {
+    /// Data directory of the target server.
+    #[arg(long)]
+    data_dir: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct TokenArgs {
+    /// What to do with tokens.
+    #[command(subcommand)]
+    command: TokenCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum TokenCommand {
+    /// Mint a token and print it (only shown once).
+    Create(TokenCreateArgs),
+    /// List a user's tokens by label.
+    List(TokenListArgs),
+    /// Revoke tokens by label.
+    Revoke(TokenRevokeArgs),
+}
+
+#[derive(Debug, Args)]
+struct TokenCreateArgs {
+    /// Data directory of the target server.
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// Owning account.
+    #[arg(long)]
+    username: String,
+    /// Label for the token, e.g. `cli`.
+    #[arg(long)]
+    name: String,
+    /// Token scope.
+    #[arg(long, value_parser = ["read", "write"])]
+    scope: String,
+}
+
+#[derive(Debug, Args)]
+struct TokenListArgs {
+    /// Data directory of the target server.
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// Owning account.
+    #[arg(long)]
+    username: String,
+}
+
+#[derive(Debug, Args)]
+struct TokenRevokeArgs {
+    /// Data directory of the target server.
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// Owning account.
+    #[arg(long)]
+    username: String,
+    /// Label of the token(s) to delete.
+    #[arg(long)]
+    name: String,
+}
+
+#[derive(Debug, Args)]
+struct OrgArgs {
+    /// What to do with organizations.
+    #[command(subcommand)]
+    command: OrgCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum OrgCommand {
+    /// Create an organization (and its namespace).
+    Create(OrgCreateArgs),
+    /// Add a member or change their role.
+    AddMember(OrgAddMemberArgs),
+}
+
+#[derive(Debug, Args)]
+struct OrgCreateArgs {
+    /// Data directory of the target server.
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// Organization name; also its namespace.
+    #[arg(long)]
+    name: String,
+}
+
+#[derive(Debug, Args)]
+struct OrgAddMemberArgs {
+    /// Data directory of the target server.
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// Organization name.
+    #[arg(long)]
+    org: String,
+    /// Account to add.
+    #[arg(long)]
+    username: String,
+    /// Role inside the organization.
+    #[arg(long, value_parser = ["read", "write", "admin"])]
+    role: String,
+}
+
+/// Run an `admin` subcommand.
+pub async fn run(args: AdminArgs) -> anyhow::Result<()> {
+    match args.command {
+        AdminCommand::User(UserArgs { command }) => match command {
+            UserCommand::Add(args) => add_user(args).await,
+            UserCommand::List(args) => list_users(args).await,
+        },
+        AdminCommand::Token(TokenArgs { command }) => match command {
+            TokenCommand::Create(args) => create_token(args).await,
+            TokenCommand::List(args) => list_tokens(args).await,
+            TokenCommand::Revoke(args) => revoke_token(args).await,
+        },
+        AdminCommand::Org(OrgArgs { command }) => match command {
+            OrgCommand::Create(args) => create_org(args).await,
+            OrgCommand::AddMember(args) => add_org_member(args).await,
+        },
+    }
+}
+
+/// Open the hub for `data_dir`, creating the layout and running migrations.
+async fn open(data_dir: &Path) -> anyhow::Result<Hub> {
+    let mut config =
+        Config::load(None).map_err(|err| anyhow::anyhow!("loading configuration: {err}"))?;
+    config.data_dir = data_dir.to_owned();
+    Hub::open(&config)
+        .await
+        .with_context(|| format!("opening the data directory {}", data_dir.display()))
+}
+
+/// `HfError` → `anyhow`, keeping the client-visible message.
+fn hf(err: HfError) -> anyhow::Error {
+    anyhow::anyhow!(err.message())
+}
+
+async fn add_user(args: UserAddArgs) -> anyhow::Result<()> {
+    let hub = open(&args.data_dir).await?;
+    match users::create_user(
+        &hub,
+        &args.username,
+        args.email.as_deref(),
+        &args.password,
+        args.admin,
+    )
+    .await
+    {
+        Ok(user) => {
+            println!(
+                "created user {}{} (id {})",
+                user.username,
+                if user.is_admin { " [admin]" } else { "" },
+                user.id
+            );
+            Ok(())
+        }
+        // The harness greps for "exist" to tolerate an idempotent re-run.
+        Err(HfError::Conflict(message)) => Err(anyhow::anyhow!("user already exists: {message}")),
+        Err(err) => Err(hf(err)),
+    }
+}
+
+async fn list_users(args: UserListArgs) -> anyhow::Result<()> {
+    let hub = open(&args.data_dir).await?;
+    for user in users::list_users(&hub).await.map_err(hf)? {
+        let flags = if user.disabled {
+            " [disabled]"
+        } else if user.is_admin {
+            " [admin]"
+        } else {
+            ""
+        };
+        println!(
+            "{}\t{} id={}{}",
+            user.username,
+            user.email.as_deref().unwrap_or("-"),
+            user.id,
+            flags
+        );
+    }
+    Ok(())
+}
+
+async fn create_token(args: TokenCreateArgs) -> anyhow::Result<()> {
+    let hub = open(&args.data_dir).await?;
+    let token = users::create_token(&hub, &args.username, &args.name, &args.scope)
+        .await
+        .map_err(hf)?;
+    // Exactly one line, nothing else: the harness parses this as the token.
+    println!("{token}");
+    Ok(())
+}
+
+async fn list_tokens(args: TokenListArgs) -> anyhow::Result<()> {
+    let hub = open(&args.data_dir).await?;
+    for token in users::list_tokens(&hub, &args.username).await.map_err(hf)? {
+        println!(
+            "{}\t{}\tcreated={}\tlast_used={}",
+            token.name,
+            token.scope,
+            token.created_at,
+            token
+                .last_used_at
+                .map(|at| at.to_string())
+                .unwrap_or_else(|| "-".to_owned())
+        );
+    }
+    Ok(())
+}
+
+async fn revoke_token(args: TokenRevokeArgs) -> anyhow::Result<()> {
+    let hub = open(&args.data_dir).await?;
+    let revoked = users::revoke_token(&hub, &args.username, &args.name)
+        .await
+        .map_err(hf)?;
+    if !revoked {
+        // Same spelling as the duplicate-account path: operators grep for it.
+        anyhow::bail!(
+            "no token named {:?} exists for {}",
+            args.name,
+            args.username
+        );
+    }
+    println!("revoked token {:?} of {}", args.name, args.username);
+    Ok(())
+}
+
+async fn create_org(args: OrgCreateArgs) -> anyhow::Result<()> {
+    let hub = open(&args.data_dir).await?;
+    match users::create_org(&hub, &args.name).await {
+        Ok(name) => {
+            println!("created organization {name}");
+            Ok(())
+        }
+        Err(HfError::Conflict(message)) => {
+            Err(anyhow::anyhow!("organization already exists: {message}"))
+        }
+        Err(err) => Err(hf(err)),
+    }
+}
+
+async fn add_org_member(args: OrgAddMemberArgs) -> anyhow::Result<()> {
+    let hub = open(&args.data_dir).await?;
+    users::add_org_member(&hub, &args.org, &args.username, &args.role)
+        .await
+        .map_err(hf)?;
+    println!("{} is {} in {}", args.username, args.role, args.org);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    #[command(name = "melt")]
+    struct TestCli {
+        #[command(subcommand)]
+        command: TestCommand,
+    }
+
+    #[derive(Debug, Subcommand)]
+    enum TestCommand {
+        Admin(AdminArgs),
+    }
+
+    #[test]
+    fn parses_harness_invocations() {
+        let cli = TestCli::try_parse_from([
+            "melt",
+            "admin",
+            "user",
+            "add",
+            "--data-dir",
+            "/srv/melt",
+            "--username",
+            "alice",
+            "--password",
+            "hunter2",
+            "--admin",
+        ])
+        .expect("parse user add");
+        match cli.command {
+            TestCommand::Admin(AdminArgs {
+                command:
+                    AdminCommand::User(UserArgs {
+                        command: UserCommand::Add(args),
+                    }),
+            }) => {
+                assert_eq!(args.data_dir, PathBuf::from("/srv/melt"));
+                assert_eq!(args.username, "alice");
+                assert!(args.admin);
+                assert_eq!(args.email, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = TestCli::try_parse_from([
+            "melt",
+            "admin",
+            "token",
+            "create",
+            "--data-dir",
+            "/srv/melt",
+            "--username",
+            "alice",
+            "--name",
+            "cli",
+            "--scope",
+            "write",
+        ])
+        .expect("parse token create");
+        match cli.command {
+            TestCommand::Admin(AdminArgs {
+                command:
+                    AdminCommand::Token(TokenArgs {
+                        command: TokenCommand::Create(args),
+                    }),
+            }) => {
+                assert_eq!(args.name, "cli");
+                assert_eq!(args.scope, "write");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = TestCli::try_parse_from([
+            "melt",
+            "admin",
+            "org",
+            "add-member",
+            "--data-dir",
+            "/srv/melt",
+            "--org",
+            "acme",
+            "--username",
+            "alice",
+            "--role",
+            "admin",
+        ])
+        .expect("parse org add-member");
+        assert!(matches!(
+            cli.command,
+            TestCommand::Admin(AdminArgs {
+                command: AdminCommand::Org(OrgArgs {
+                    command: OrgCommand::AddMember(_)
+                })
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_scope() {
+        assert!(TestCli::try_parse_from([
+            "melt",
+            "admin",
+            "token",
+            "create",
+            "--data-dir",
+            "/srv/melt",
+            "--username",
+            "alice",
+            "--name",
+            "cli",
+            "--scope",
+            "admin",
+        ])
+        .is_err());
+    }
+}
