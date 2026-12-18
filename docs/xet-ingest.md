@@ -81,7 +81,7 @@ GET {endpoint}/api/{repo_type}s/{repo_id}/xet-write-token/{revision}[?create_pr=
   (`xet:xet_client/src/hub_client/types.rs:8-15`):
 
   ```json
-  {"casUrl":"https://host/xet","exp":1766000000,"accessToken":"..."}
+  {"casUrl":"https://host/xet/11111111-2222-4333-8444-555555555555","exp":1766000000,"accessToken":"..."}
   ```
 
   camelCase, `exp` = unix seconds. A missing/ill-formed body is `ValueError`
@@ -511,9 +511,12 @@ Idempotency:
 
 ## 6. Auth model
 
-* `casUrl = "{public_url}/xet"` — absolute, **no trailing slash**, because the client concatenates
-  `format!("{}/v1/...", endpoint)` (`remote_client.rs:177, 313, 484, 808`).
-  All CAS routes therefore live under `/xet/v1/...` and cannot collide with Hub API paths.
+* `casUrl = "{public_url}/xet/{repo_uuid}"` — absolute, **no trailing slash**, because the client
+  concatenates `format!("{}/v1/...", endpoint)` (`remote_client.rs:177, 313, 484, 808`).
+  `hf_xet` keys its local shard cache and staging directories by the full endpoint
+  (`xet:xet_data/src/processing/configurations.rs`, `compute_cache_path`). A stable URL per UUID
+  lets one client upload identical content to separate repos without reusing the first repo's
+  deduplication metadata in the second.
 * `accessToken`: compact HMAC-signed bearer, format
   `mfx1.<base64url(payload)>.<base64url(HMAC-SHA256(key, "mfx1."+payload))>`; payload
   `{"r":"<repo_uuid>","t":"<revision>","s":"write","e":<unix exp>}`. `hmac` 0.13
@@ -531,12 +534,11 @@ Idempotency:
 * How the token is presented to CAS: `Authorization: Bearer <accessToken>`
   (`xet:xet_client/src/common/http_client.rs:355-362`), plus `X-Xet-Session-Id`
   (`xet:xet_client/src/cas_types/mod.rs:17-20`) which we accept and ignore.
-* Scope binding: since `/xet` is shared by all repos, tenant identity must come from the token, not
-  the URL. Never trust a repo id from the request body. **Xet data is isolated per repository**:
-  a token resolves its repo UUID, and xorbs, shards and staging live under
-  `{data}/xet/repos/{repo_uuid}`, so a shard uploaded to repo B can only reconstruct chunks B
-  itself uploaded. That keeps reconstruction from materializing a private repo A's blob into the
-  shared blob store. Reconstructed oids additionally get a repo-scoped upload grant (see
+* Scope binding: a write token's signed UUID must match the UUID in the CAS URL before lookup
+  or storage access. Unscoped CAS upload paths return `404`. **Xet data is isolated per
+  repository**: xorbs, shards and staging live under `{data}/xet/repos/{repo_uuid}`, so a shard
+  uploaded to repo B can only reconstruct chunks B itself uploaded. Reconstructed oids
+  additionally get a repo-scoped upload grant (see
   `api-compat.md` §8.8) so the commit that follows can only claim them for that repository.
 * Reject `exp` in the past, wrong signature, wrong scope, and `rev` mismatches; respond 401 with the
   Hub error body shape (`api-compat.md:107-120`) so the client surfaces something readable.

@@ -277,7 +277,7 @@ pub fn parse(path: &str) -> Route {
         return parse_lfs(&segments);
     }
 
-    // The CAS surface lives at `{public_url}/xet`, outside the repo namespace.
+    // The CAS surface lives under `/xet`, outside the Hub repo namespace.
     if segments[0] == "xet" {
         return Route::Xet {
             tail: segments[1..]
@@ -1039,9 +1039,10 @@ mod tests {
     fn xet_shapes() {
         // `/xet` is reserved: it is the CAS surface, never a repo called "xet".
         assert_eq!(
-            parse("/xet/v1/xorbs/default/abc"),
+            parse("/xet/11111111-2222-4333-8444-555555555555/v1/xorbs/default/abc"),
             Route::Xet {
                 tail: vec![
+                    "11111111-2222-4333-8444-555555555555".to_owned(),
                     "v1".to_owned(),
                     "xorbs".to_owned(),
                     "default".to_owned(),
@@ -1050,9 +1051,13 @@ mod tests {
             }
         );
         assert_eq!(
-            parse("/xet/v1/shards"),
+            parse("/xet/11111111-2222-4333-8444-555555555555/v1/shards"),
             Route::Xet {
-                tail: vec!["v1".to_owned(), "shards".to_owned()],
+                tail: vec![
+                    "11111111-2222-4333-8444-555555555555".to_owned(),
+                    "v1".to_owned(),
+                    "shards".to_owned(),
+                ],
             }
         );
         assert_eq!(parse("/xet"), Route::Xet { tail: Vec::new() });

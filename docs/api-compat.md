@@ -650,9 +650,12 @@ Server-side rule (meltingface, not visible on the wire): the blob store is share
 repository, so an object existing is **not** evidence that a repository may reference it.
 A blob becomes claimable by a repository only when (a) that repository redeemed a signed
 upload URL for it — the URL's HMAC binds the repository UUID, so a URL minted for repo A can
-never store a blob for repo B — or (b) the repository already references the blob in
-`repo_lfs_refs`. Commits (`lfsFile`), `git push` indexing, `resolve` and the batch download
-half all enforce this; knowing a private repo's sha256 is never enough.
+never store a blob for repo B — (b) the repository already references the blob in
+`repo_lfs_refs`, or (c) the repository ingested it through the Xet CAS: a xorb is stored in
+that repository's own `{data}/xet/repos/<uuid>` tree, and `POST /xet/{repo_uuid}/v1/shards` reconstructs
+the blob and records a repo-scoped upload grant (§10.2). Commits (`lfsFile`), `git push`
+indexing, `resolve` and the batch download half all enforce this; knowing a private repo's
+sha256 is never enough.
 
 ### 8.9 Commit — `POST /api/{t}s/{repo}/commit/{quote(rev, safe='')}?[create_pr=1]`
 
@@ -730,7 +733,7 @@ Rules:
 
 ---
 
-## 10. Xet — how the client decides, and how to guarantee plain HTTP/LFS
+## 10. Xet — how the client decides, how meltingface serves it, and plain HTTP downloads
 
 This is where 2.x changes the contract. Read this section before writing any upload code.
 
@@ -768,9 +771,9 @@ Then `xet_file_data is None`, the resolve URL is used, and `http_get` runs — o
 V2, regardless of `hf_xet`. This covers `hf_hub_download`, `snapshot_download` and
 `hf download`.
 
-### 10.2 Uploads — **Xet is effectively mandatory in 2.x**
+### 10.2 Uploads — Xet is mandatory on 2.x clients, and meltingface serves it
 
-`_commit_api._upload_files` now branches on package availability alone, with **no**
+`_commit_api._upload_files` branches on package availability alone, with **no**
 fallback:
 
 ```python
@@ -793,18 +796,36 @@ if is_xet_available():
   (`_commit_api.py:703`), so preupload cannot steer the client either. Preupload is still
   called before every upload (`hf_api.py:5737`), so the endpoint must work even when the
   client then ignores `uploadMode` and goes to Xet.
-* **Workaround (required for meltingface):** the client must run with
-  `HF_HUB_DISABLE_XET=1`. That makes `is_xet_available()` false, restores the whole
+* **meltingface implements the Xet ingest side**, so an unmodified 2.x upload succeeds:
+  * `GET /api/{t}s/{repo}/xet-write-token/{rev}[?create_pr=1]` returns the `CasJWTInfo`
+    body (`accessToken`, `casUrl`, `exp`) plus `X-Xet-Cas-Url`, `X-Xet-Access-Token` and
+    `X-Xet-Token-Expiration`. The token is HMAC-signed and bound to the repository UUID,
+    the revision (branch or PR only; `None` is accepted for `create_pr=1`) and `write`
+    scope. Mirrors refuse it with `403`; a disabled server answers `404`.
+  * `casUrl` is `{public_url}/xet/{repo_uuid}` so native clients keep separate local shard
+    caches for separate repos. `POST|HEAD {casUrl}/v1/xorbs/{prefix}/{hash}`,
+    `POST {casUrl}/v1/shards` and `POST {casUrl}/v1/telemetry` require a matching write token.
+    Grants, chunk probes and `POST {casUrl}/v2/shards` answer `404` so the client takes the direct v1 path; a
+    `5xx` would be retried, so client-caused rejections are `400`/`401`/`403`/`413`.
+  * Xorbs are stored per repository (`{data}/xet/repos/<uuid>/xorbs`), and shard
+    reconstruction reads only that repository's store, then records a repo-scoped upload
+    grant. The following commit's `lfsFile` is what makes the blob downloadable, so
+    `resolve`/batch-download keep enforcing §8.8.
+  * `MELT_XET_ENABLED` (default on) is the operator switch. When off, `xet-write-token`
+    answers `404` and a 2.x upload aborts; the client has no fallback to take.
+* **LFS fallback (supported, no longer required):** `HF_HUB_DISABLE_XET=1` makes
+  `is_xet_available()` false, restores the whole
   legacy LFS path, disables the `Accept: application/vnd.xet-fileinfo+json` HEAD header,
-  and makes `upload_folder` use the single-commit path. Document it in the README snippet
-  (`HF_ENDPOINT=... HF_HUB_DISABLE_XET=1 hf upload ...`) and set it in the pytest harness.
-  Not installing `hf_xet` is no longer viable: it is pulled in automatically.
-* Xet token endpoints stay unimplemented (404/501):
-  `GET /api/{t}s/{repo}/xet-read-token/{rev}`,
-  `GET /api/{t}s/{repo}/xet-write-token/{rev}`.
+  and makes `upload_folder` use the single-commit path. It is the only way to force LFS on
+  a 2.x client, and the compat gate asserts it explicitly. Not installing `hf_xet` is not
+  viable: 2.x pulls it in automatically.
+* `GET /api/{t}s/{repo}/xet-read-token/{rev}` stays `404`: meltingface never advertises
+  `X-Xet-Hash`, so downloads never switch to Xet and never ask for a read token. The
+  `X-Xet-*` headers appear only on the write-token response, never on `resolve`.
 * V0/V1 behaviour, for the legacy note: V0 let the server pick via `transfer: "xet"` (so
   answering `"basic"` defeated Xet even with `hf_xet` installed, `_commit_api.py:378-434`
-  V0); V1 and V2 decide client-side (`_commit_api.py:396-412` V1/V2).
+  V0); V1 and V2 decide client-side (`_commit_api.py:396-412` V1/V2). On 1.x, `hf-xet` is
+  an optional extra, so the standard LFS path is used unless the extra is installed.
 
 ### 10.3 `upload_folder` in 2.x is a multi-commit streamed pipeline
 
@@ -868,7 +889,9 @@ for V2; V0/V1 additionally need the items marked in §13.
 | `/api/{t}/{repo}/tag/{rev}` and `/tag/{tag}` | POST, DELETE | M3 | `{tag, message?}`; 409 on exists |
 | `/api/{t}/{repo}/preupload/{rev}` | POST | M3 | `files[].{path, uploadMode, shouldIgnore}` — `shouldIgnore` mandatory, `oid` should be omitted; accept `gitIgnore` |
 | `/api/{t}/{repo}/commit/{rev}` | POST (ndjson) | M3 | 5 keys; `parentCommit`; `create_pr=1`; `commitUrl` with `/commit/`, `commitOid`, `pullRequestUrl` matching `/discussions/<n>`; accept many fast-forward commits (V2 pipeline) |
-| `/api/{t}/{repo}/xet-read-token/...`, `xet-write-token/...` | GET | — | **do not implement**; never send `X-Xet-*` headers |
+| `/api/{t}/{repo}/xet-write-token/{rev}[?create_pr=1]` | GET | M3 | JSON `{accessToken, casUrl, exp}` + `X-Xet-Cas-Url` / `X-Xet-Access-Token` / `X-Xet-Token-Expiration`; HMAC token bound to repo UUID + branch/PR + write scope; `403` for mirrors, `404` when disabled |
+| `/api/{t}/{repo}/xet-read-token/{rev}` | GET | — | **404**; downloads never switch to Xet, so a read token is never needed |
+| `/xet/{repo_uuid}/v1/xorbs/{prefix}/{hash}`, `/xet/{repo_uuid}/v1/shards`, `/xet/{repo_uuid}/v1/telemetry` | POST, HEAD | M3 | native Xet CAS ingest: v1 only, repo-scoped URL, token and store; grant/chunk probes and v2 shards answer `404`; never emit `X-Xet-Hash` on `resolve` |
 | `GET /api/models/{repo}/safetensors-metadata/{path}` | GET | optional | only if `get_safetensors_metadata` must work; returns `{parameters, total}` style metadata |
 | `/api/buckets/...`, `/buckets/{id}/resolve/...` | — | non-goal | V2 bucket API (`X-File-Mode`, xet-based); do not implement |
 
@@ -877,8 +900,9 @@ for V2; V0/V1 additionally need the items marked in §13.
 ## 13. 2.x vs 1.x vs 0.x
 
 Everything not listed here is identical across the three lines (URLs, JSON shapes, error
-codes, pagination, LFS wire format). The server can satisfy all three at once except for
-the Xet upload issue.
+codes, pagination, LFS wire format). One server can satisfy all three at once: 0.x/1.x
+uploads use LFS, while 2.x uploads need the Xet ingest surface from §10.2 (or
+`HF_HUB_DISABLE_XET=1` on the client).
 
 | Area | 0.36.2 (`V0`) | 1.33.0 (`V1`) | 2.8.0 (`V2`) |
 |---|---|---|---|
@@ -900,9 +924,10 @@ the Xet upload issue.
 | `EgressLimitReached` code | n/a | n/a | `EgressLimitError` (`utils/_http.py:908-912`) |
 | Buckets API | n/a | n/a | `/api/buckets/...`, `X-File-Mode` (non-goal) |
 
-Practical reading: target V2, keep the three V0-only quirks in mind (`private` payloads,
-mandatory `Content-Length`, `True`/`False` bools, `siblings`), and require
-`HF_HUB_DISABLE_XET=1` for any write path.
+Practical reading: target V2, keep the V0-only quirks in mind (`private` payloads,
+mandatory `Content-Length`, `True`/`False` bools, `siblings`), and serve the native
+Xet ingest surface for 2.x. `HF_HUB_DISABLE_XET=1` is the supported fallback that forces
+LFS, not a requirement for writes.
 
 ---
 
@@ -910,11 +935,13 @@ mandatory `Content-Length`, `True`/`False` bools, `siblings`), and require
 
 Verified above; recorded so the plan can be corrected.
 
-1. **Xet upload is mandatory in 2.x, and the server cannot veto it.** Plan §1 asserts
-   "we serve plain HTTP/LFS; clients fall back automatically". True for download (no
-   `X-Xet-*` headers ⇒ HTTP). False for upload on 1.x and 2.x: the client picks Xet from
-   `is_xet_available()`, and in 2.x `hf-xet` is a hard dependency, so the only way to get
-   LFS is `HF_HUB_DISABLE_XET=1` on the client. Nothing in the API can prevent it.
+1. **Xet upload is mandatory in 2.x; the server must serve it or the client must disable
+   it.** Plan §1 asserts "we serve plain HTTP/LFS; clients fall back automatically". True
+   for download (no `X-Xet-*` headers ⇒ HTTP). False for upload on 1.x and 2.x: the client
+   picks Xet from `is_xet_available()`, and in 2.x `hf-xet` is a hard dependency, so there
+   is no automatic LFS fallback. meltingface therefore implements the Xet ingest surface
+   (§10.2); `HF_HUB_DISABLE_XET=1` remains the supported way to force the legacy LFS path.
+   Nothing in the API can veto the client's choice.
 2. **The 401→`RepositoryNotFoundError` remap does not exist over plain HTTP.** The
    client regex is anchored `^https://` (`utils/_http.py:176-189` V2, unchanged since
    V0). Plan §4.2 says HF returns 401 and "the client maps both", which only holds for

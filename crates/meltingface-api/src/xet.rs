@@ -5,20 +5,20 @@
 //! `meltingface-xet` (formats, validation, reconstruction); this module only
 //! turns HTTP into calls and HTTP statuses.
 //!
-//! `casUrl` handed to the client is `{public_url}/xet` (no trailing slash) and
-//! the client appends `/v1/...`, so this is the whole route table:
+//! `casUrl` is `{public_url}/xet/{repo_uuid}` (no trailing slash). The client
+//! appends `/v1/...` and keys its local shard cache and staging by the full URL.
 //!
 //! | request | answer |
 //! |---|---|
 //! | `GET  /api/{t}/{repo}/xet-write-token/{rev}` | token JSON + `X-Xet-*` headers |
 //! | `GET  /api/{t}/{repo}/xet-read-token/{rev}` | `404` (downloads never use Xet) |
-//! | `GET  /xet/v1/chunks/{prefix}/{hash}` | `404` — disables global dedupe |
-//! | `POST /xet/v1/xorb-grants/{prefix}/{hash}` | `404` — forces direct xorb upload |
-//! | `POST /xet/v1/xorbs/{prefix}/{hash}` | ingest, `{"was_inserted":bool}` |
-//! | `HEAD /xet/v1/xorbs/{prefix}/{hash}` | `200`/`404` |
-//! | `POST /xet/v2/shards` | `404` — the client falls back to v1 |
-//! | `POST /xet/v1/shards` | reconstruct, `{"result":1,"shard_hash":"<hex>"}` |
-//! | `POST /xet/v1/telemetry` | `200 {}` (fire and forget) |
+//! | `GET  {casUrl}/v1/chunks/{prefix}/{hash}` | `404` — disables global dedupe |
+//! | `POST {casUrl}/v1/xorb-grants/{prefix}/{hash}` | `404` — forces direct xorb upload |
+//! | `POST {casUrl}/v1/xorbs/{prefix}/{hash}` | ingest, `{"was_inserted":bool}` |
+//! | `HEAD {casUrl}/v1/xorbs/{prefix}/{hash}` | `200`/`404` |
+//! | `POST {casUrl}/v2/shards` | `404` — the client falls back to v1 |
+//! | `POST {casUrl}/v1/shards` | reconstruct, `{"result":1,"shard_hash":"<hex>"}` |
+//! | `POST {casUrl}/v1/telemetry` | `200 {}` (fire and forget) |
 //!
 //! Two rules from the spec are load bearing:
 //!
@@ -37,6 +37,7 @@ use meltingface_auth::{Action, Actor};
 use meltingface_core::{HfError, RepoId, RepoType, Revision};
 use meltingface_db::{now, Repo};
 use meltingface_service::db_error;
+use meltingface_service::xet::valid_repo_id;
 use meltingface_store::ByteStream;
 use meltingface_xet::format::shard::shard_hash;
 use meltingface_xet::{ingest_shard, MerkleHash, XetError, XetTokenClaims, XetTokens};
@@ -52,7 +53,7 @@ use crate::state::AppState;
 /// two keeps a slow `upload_folder` from needing a refresh mid-batch.
 pub const TOKEN_TTL_SECS: u64 = 2 * 60 * 60;
 
-/// Path suffix appended to the public URL to form `casUrl`.
+/// Reserved CAS path prefix.
 pub const CAS_PATH: &str = "/xet";
 
 /// Whether `path` belongs to the CAS surface (`/xet` and below).
@@ -89,7 +90,7 @@ pub enum CasRequest {
     NotFound,
 }
 
-/// Parse the segments *after* the leading `xet` segment.
+/// Parse the operation segments after `xet/{repo_uuid}`.
 pub fn parse_cas(tail: &[&str]) -> CasRequest {
     match tail {
         ["v1", "xorbs", prefix, hash] => match (prefix_segment(prefix), hash_segment(hash)) {
@@ -119,10 +120,14 @@ fn hash_segment(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// `{public_url}/xet`, the value the client concatenates `/v1/...` onto.
-pub fn cas_url(public_url: &str) -> String {
+/// Stable per-repo CAS URL. hf_xet hashes the full endpoint when choosing its
+/// shard cache and staging directories, so local dedupe stays repo-scoped too.
+pub fn cas_url(public_url: &str, repo_uuid: &str) -> String {
     let base = public_url.trim_end_matches('/');
-    format!("{}{CAS_PATH}", base.strip_suffix(CAS_PATH).unwrap_or(base))
+    format!(
+        "{}{CAS_PATH}/{repo_uuid}",
+        base.strip_suffix(CAS_PATH).unwrap_or(base)
+    )
 }
 
 /// Read the `Authorization: Bearer <token>` value, if present.
@@ -139,15 +144,16 @@ pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     (!token.is_empty()).then_some(token)
 }
 
-/// Verify the request's bearer token as a write token and return its claims.
+/// Verify the request's bearer token as a write token for the URL's repository.
 pub fn verify_write_token(
     tokens: &XetTokens,
     headers: &HeaderMap,
     now: u64,
+    repo_uuid: &str,
 ) -> Result<XetTokenClaims, XetError> {
     let token = bearer_token(headers)
         .ok_or_else(|| XetError::BadToken("missing Bearer token".to_owned()))?;
-    tokens.verify_write(token, now)
+    tokens.verify_write_for_repo(token, now, repo_uuid)
 }
 
 /// Whether a declared body length already exceeds `max` (cheap early rejection).
@@ -234,7 +240,8 @@ pub async fn write_token(
 
     let exp = now().max(0) as u64 + TOKEN_TTL_SECS;
     let claims = XetTokenClaims::write(repo.id.clone(), revision_text, exp);
-    match xet.tokens().response(&claims, &cas_url(&state.public_url)) {
+    let url = cas_url(&state.public_url, &claims.repo_uuid);
+    match xet.tokens().response(&claims, &url) {
         Ok(body) => token_response(&body),
         Err(err) => xet_error_response(&err),
     }
@@ -324,26 +331,35 @@ pub async fn cas(
     tail: &[String],
     body: Body,
 ) -> Response {
-    let segments: Vec<&str> = tail.iter().map(String::as_str).collect();
+    let Some((repo_uuid, operation)) = tail.split_first() else {
+        return json_error(StatusCode::NOT_FOUND, "Not Found");
+    };
+    if !valid_repo_id(repo_uuid) {
+        return json_error(StatusCode::NOT_FOUND, "Not Found");
+    }
+    let segments: Vec<&str> = operation.iter().map(String::as_str).collect();
     match parse_cas(&segments) {
         CasRequest::Xorb { prefix, hash } => {
             if *method == Method::POST {
-                xorb_upload(state, headers, &prefix, &hash, body).await
+                xorb_upload(state, headers, repo_uuid, &prefix, &hash, body).await
             } else if *method == Method::HEAD {
-                xorb_head(state, headers, &prefix, &hash).await
+                xorb_head(state, headers, repo_uuid, &prefix, &hash).await
             } else {
                 method_not_allowed(&[Method::POST, Method::HEAD])
             }
         }
         CasRequest::Shard => {
             if *method == Method::POST {
-                shard_upload(state, headers, body).await
+                shard_upload(state, headers, repo_uuid, body).await
             } else {
                 method_not_allowed(&[Method::POST])
             }
         }
         CasRequest::Telemetry => {
             if *method == Method::POST {
+                if let Err(response) = ingest_context(state, headers, repo_uuid).await {
+                    return response;
+                }
                 // Fire and forget: the client ignores the body entirely
                 // (`xet:xet_client/src/cas_client/telemetry/sink.rs:85-90`).
                 json_response(StatusCode::OK, &json!({}))
@@ -355,15 +371,16 @@ pub async fn cas(
     }
 }
 
-/// `POST /xet/v1/xorbs/{prefix}/{hash}`: store a footerless xorb body.
+/// `POST {casUrl}/v1/xorbs/{prefix}/{hash}`: store a footerless xorb body.
 async fn xorb_upload(
     state: &AppState,
     headers: &HeaderMap,
+    repo_uuid: &str,
     prefix: &str,
     hash: &str,
     body: Body,
 ) -> Response {
-    let (xet, repo) = match ingest_context(state, headers).await {
+    let (xet, repo) = match ingest_context(state, headers, repo_uuid).await {
         Ok(context) => context,
         Err(response) => return response,
     };
@@ -399,12 +416,18 @@ async fn xorb_upload(
     }
 }
 
-/// `HEAD /xet/v1/xorbs/{prefix}/{hash}`: does the server already hold it?
+/// `HEAD {casUrl}/v1/xorbs/{prefix}/{hash}`: does this repo already hold it?
 ///
 /// The 1.8.x uploader never calls this; it exists so the CAS surface answers the
 /// same question the upload does instead of leaking a `404` shaped hole.
-async fn xorb_head(state: &AppState, headers: &HeaderMap, prefix: &str, hash: &str) -> Response {
-    let (xet, repo) = match ingest_context(state, headers).await {
+async fn xorb_head(
+    state: &AppState,
+    headers: &HeaderMap,
+    repo_uuid: &str,
+    prefix: &str,
+    hash: &str,
+) -> Response {
+    let (xet, repo) = match ingest_context(state, headers, repo_uuid).await {
         Ok(context) => context,
         Err(response) => return response,
     };
@@ -427,13 +450,18 @@ async fn xorb_head(state: &AppState, headers: &HeaderMap, prefix: &str, hash: &s
     }
 }
 
-/// `POST /xet/v1/shards`: validate a shard and reconstruct every file it names.
+/// `POST {casUrl}/v1/shards`: validate a shard and reconstruct every file it names.
 ///
 /// Synchronous on purpose (`docs/xet-ingest.md` §4.3): the client's next request
 /// is the commit that references these blobs, and the v1 shard POST has no read
 /// timeout, so finishing here removes any need for cross-handler coordination.
-async fn shard_upload(state: &AppState, headers: &HeaderMap, body: Body) -> Response {
-    let (xet, repo) = match ingest_context(state, headers).await {
+async fn shard_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    repo_uuid: &str,
+    body: Body,
+) -> Response {
+    let (xet, repo) = match ingest_context(state, headers, repo_uuid).await {
         Ok(context) => context,
         Err(response) => return response,
     };
@@ -513,20 +541,19 @@ async fn shard_upload(state: &AppState, headers: &HeaderMap, body: Body) -> Resp
     )
 }
 
-/// Verify the bearer token and resolve the repository it is bound to.
+/// Verify the bearer against the URL's repository before looking up the repo.
 ///
-/// The repository comes from the signed claims, never from the URL or body; the
-/// token must still point at an existing, writable, non-mirror repo. There is no
-/// actor in a CAS request, so this is the whole authorization check (a token is
-/// self-contained, `docs/xet-ingest.md` §6).
+/// Storage selection uses the signed claim, never an unchecked URL or body.
+/// The token must still point at an existing, enabled, non-mirror repo.
 async fn ingest_context<'a>(
     state: &'a AppState,
     headers: &HeaderMap,
+    repo_uuid: &str,
 ) -> Result<(&'a meltingface_service::XetService, Repo), Response> {
     let Some(xet) = state.hub.xet.as_ref() else {
         return Err(json_error(StatusCode::NOT_FOUND, "Not Found"));
     };
-    let claims = verify_write_token(xet.tokens(), headers, now().max(0) as u64)
+    let claims = verify_write_token(xet.tokens(), headers, now().max(0) as u64, repo_uuid)
         .map_err(|err| xet_error_response(&err))?;
 
     let repo = match state.hub.db.repo_by_id(&claims.repo_uuid).await {
@@ -650,14 +677,18 @@ mod tests {
 
     #[test]
     fn builds_the_cas_url_without_a_trailing_slash() {
-        assert_eq!(cas_url("http://host:8080"), "http://host:8080/xet");
+        let repo = "11111111-2222-4333-8444-555555555555";
         assert_eq!(
-            cas_url("https://hf.example.com/"),
-            "https://hf.example.com/xet"
+            cas_url("http://host:8080", repo),
+            format!("http://host:8080/xet/{repo}")
         );
         assert_eq!(
-            cas_url("https://hf.example.com/xet/"),
-            "https://hf.example.com/xet"
+            cas_url("https://hf.example.com/", repo),
+            format!("https://hf.example.com/xet/{repo}")
+        );
+        assert_eq!(
+            cas_url("https://hf.example.com/xet/", repo),
+            format!("https://hf.example.com/xet/{repo}")
         );
     }
 
@@ -690,19 +721,16 @@ mod tests {
         let token = tokens.issue(&claims).expect("issue");
         let headers = headers_with("authorization", &format!("Bearer {token}"));
 
-        let verified = verify_write_token(&tokens, &headers, now).expect("verify");
+        let verified = verify_write_token(&tokens, &headers, now, "repo-a-uuid").expect("verify");
         assert_eq!(verified, claims);
-        // Bind the token to its own repo, then to a different one.
-        tokens
-            .verify_write_for_repo(&token, now, "repo-a-uuid")
-            .expect("own repo");
         assert!(matches!(
-            tokens.verify_write_for_repo(&token, now, "repo-b-uuid"),
+            verify_write_token(&tokens, &headers, now, "repo-b-uuid"),
             Err(XetError::WrongRepo)
         ));
-        // The same token presented as a read/default bearer is still a write
-        // token; only repo binding and expiry can stop it.
-        assert!(tokens.verify_write(&token, now + TOKEN_TTL_SECS).is_err());
+        assert!(matches!(
+            verify_write_token(&tokens, &headers, now + TOKEN_TTL_SECS, "repo-a-uuid"),
+            Err(XetError::TokenExpired)
+        ));
     }
 
     #[test]
@@ -753,7 +781,9 @@ mod tests {
         // Hub token (and a Hub token never reaches the CAS verifier).
         assert!(is_cas_path("/xet"));
         assert!(is_cas_path("/xet/"));
-        assert!(is_cas_path("/xet/v1/shards"));
+        assert!(is_cas_path(
+            "/xet/11111111-2222-4333-8444-555555555555/v1/shards"
+        ));
         assert!(!is_cas_path("/xetfoo"));
         assert!(!is_cas_path("/api/models/acme/x/xet-write-token/main"));
         assert!(!is_cas_path("/acme/model/resolve/main/x"));

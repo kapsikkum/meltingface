@@ -31,7 +31,9 @@ testpaths = ["."]
 # `-p no:huggingface_hub`: the 2.x client ships a pytest plugin whose entry
 # point stays visible when `--with 'huggingface_hub<1'` overlays the project env
 # (0.3x has no such module).  We never want it anyway.
-addopts = "-m \"not m3\" -p no:huggingface_hub -ra"
+# The gate scripts pass an explicit `-m`, which overrides the "not m3" default;
+# strict markers/config keep a typo from silently changing what the gate runs.
+addopts = "-m \"not m3\" -p no:huggingface_hub -ra --strict-markers --strict-config"
 timeout = 300
 timeout_method = "thread"
 markers = [
