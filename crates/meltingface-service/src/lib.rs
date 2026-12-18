@@ -10,8 +10,12 @@ pub mod error;
 pub mod hub;
 mod import;
 mod push;
+pub mod secret;
 pub mod users;
+pub mod xet;
 
 pub use card::parse_card;
 pub use error::{db_error, store_error};
 pub use hub::Hub;
+pub use secret::load_or_create_secret;
+pub use xet::XetService;

@@ -11,6 +11,8 @@ use meltingface_store::{DynBlobStore, FsBlobStore};
 
 use crate::card::{parse_card, MAX_README_BYTES};
 use crate::error::{db_error, store_error};
+use crate::secret::{load_or_create_secret, SECRET_LEN};
+use crate::xet::XetService;
 
 /// Everything the API needs to answer a request, minus HTTP state.
 #[derive(Clone)]
@@ -23,11 +25,19 @@ pub struct Hub {
     pub cfg: Config,
     /// Directory holding `{repo uuid}.git` bare repositories.
     pub repos_root: PathBuf,
+    /// Raw 32-byte server secret from `{data}/secret.key`.
+    ///
+    /// Never used directly: features derive purpose-bound keys from it with
+    /// `meltingface_service::secret::derive_key`.
+    pub secret: [u8; SECRET_LEN],
+    /// Xet CAS ingest, when `MELT_XET_ENABLED` allows it.
+    pub xet: Option<XetService>,
 }
 
 impl Hub {
-    /// Build a hub for `cfg`: create the data directories, open the database
-    /// (applying migrations) and the blob store.
+    /// Build a hub for `cfg`: create the data directories, load (or create) the
+    /// server secret, open the database (applying migrations) and the blob
+    /// store, and prepare the Xet ingest service when it is enabled.
     pub async fn open(cfg: &Config) -> Result<Self, HfError> {
         tokio::fs::create_dir_all(&cfg.data_dir)
             .await
@@ -36,6 +46,14 @@ impl Hub {
         tokio::fs::create_dir_all(&repos_root)
             .await
             .map_err(|err| HfError::Internal(anyhow::anyhow!(err)))?;
+
+        let secret = load_or_create_secret(&cfg.data_dir).map_err(|err| {
+            HfError::Internal(anyhow::anyhow!(
+                "loading server secret from {}: {err}",
+                cfg.data_dir.join(crate::secret::SECRET_FILE).display()
+            ))
+        })?;
+        let xet = XetService::open_if_enabled(cfg, &secret).await?;
 
         let db = Db::connect(&cfg.database_url())
             .await
@@ -53,6 +71,8 @@ impl Hub {
             store,
             cfg: cfg.clone(),
             repos_root,
+            secret,
+            xet,
         })
     }
 

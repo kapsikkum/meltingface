@@ -22,7 +22,7 @@ use crate::resolve;
 use crate::route::{self, Route};
 use crate::state::AppState;
 use crate::whoami;
-use crate::{commits, git_http, lfs, paths_info, refs, tree};
+use crate::{commits, git_http, lfs, paths_info, refs, tree, xet};
 
 /// Build the M1 router. `state` must already have been constructed by the
 /// binary; the router itself is `Clone` and cheap.
@@ -174,6 +174,21 @@ async fn dispatch(
                 lfs::object(&state, &actor, &method, &headers, repo_type, &id, &oid).await
             }
         }
+        Route::XetToken {
+            repo_type,
+            id,
+            revision,
+            write,
+        } => {
+            if let Some(response) = guard(&method, &GET_ONLY) {
+                response
+            } else if write {
+                xet::write_token(&state, &actor, repo_type, &id, &revision, query).await
+            } else {
+                xet::read_token()
+            }
+        }
+        Route::Xet { tail } => xet::cas(&state, &method, &headers, &tail, body).await,
         Route::UnsupportedApi { action } => match action.as_str() {
             // `whoami-v2` is the current shape; `/api/whoami` is the legacy
             // alias and answers the same body.
