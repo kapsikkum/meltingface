@@ -781,7 +781,9 @@ mod tests {
         // Hub token (and a Hub token never reaches the CAS verifier).
         assert!(is_cas_path("/xet"));
         assert!(is_cas_path("/xet/"));
-        assert!(is_cas_path("/xet/11111111-2222-4333-8444-555555555555/v1/shards"));
+        assert!(is_cas_path(
+            "/xet/11111111-2222-4333-8444-555555555555/v1/shards"
+        ));
         assert!(!is_cas_path("/xetfoo"));
         assert!(!is_cas_path("/api/models/acme/x/xet-write-token/main"));
         assert!(!is_cas_path("/acme/model/resolve/main/x"));
