@@ -195,6 +195,7 @@ pub async fn git_mirror_fetch_with(
         .arg(local_bare_path)
         .arg("fetch")
         .arg("--prune")
+        .arg("--no-tags")
         .arg("--force")
         .arg("--no-recurse-submodules")
         .arg(remote_url.as_str());
@@ -208,6 +209,149 @@ pub async fn git_mirror_fetch_with(
         initialized,
         output,
     })
+}
+
+/// Symbolic default branch and commit advertised by the upstream Git service.
+pub async fn upstream_head(
+    remote: &reqwest::Url,
+    options: &GitFetchOptions,
+) -> MirrorResult<(String, String)> {
+    check_remote(remote, options)?;
+    let mut command = base_command(options, Some(remote));
+    command.args(["ls-remote", "--symref", "--", remote.as_str(), "HEAD"]);
+    let output = run(command, "ls-remote", options).await?;
+    let branch = output.lines().find_map(|line| {
+        line.strip_prefix("ref: refs/heads/")?
+            .strip_suffix("\tHEAD")
+    });
+    let sha = output.lines().find_map(|line| {
+        let sha = line.strip_suffix("\tHEAD")?;
+        is_full_sha(sha).then_some(sha)
+    });
+    match (branch, sha) {
+        (Some(branch), Some(sha)) => Ok((branch.to_owned(), sha.to_owned())),
+        _ => Err(MirrorError::Config(
+            "upstream HEAD is not a branch with a commit".into(),
+        )),
+    }
+}
+
+/// Import objects for selected refs from an isolated staging repository.
+///
+/// Each pair is `(staging ref, temporary ref in the served repo)`. The objects
+/// become available without any public ref; the temporary refs are deleted again
+/// in the same call, so an interrupted sync leaves no reachable commit. The
+/// caller publishes separately, after checking visibility and LFS completeness.
+pub async fn import_selected_objects(
+    live: &Path,
+    staging: &Path,
+    refs: &[(String, String)],
+    options: &GitFetchOptions,
+) -> MirrorResult<()> {
+    if refs.is_empty() {
+        return Err(MirrorError::Config(
+            "no mirror refs selected for import".into(),
+        ));
+    }
+    let staging = tokio::fs::canonicalize(staging).await?;
+    let url = reqwest::Url::from_file_path(staging)
+        .map_err(|_| MirrorError::Config("invalid local staging path".into()))?;
+    let local = options.clone().with_file_transport(true);
+    let mut command = base_command(&local, None);
+    command.arg("--git-dir").arg(live).args([
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-auto-maintenance",
+        "--no-recurse-submodules",
+        "--stdin",
+        url.as_str(),
+    ]);
+    let input: String = refs
+        .iter()
+        .map(|(source, target)| format!("+{source}:{target}\n"))
+        .collect();
+    run_with_stdin(command, input, "import selected mirror objects", &local).await?;
+
+    // Drop the temporary refs; the objects stay in the object database and are
+    // made reachable by the publication transaction below.
+    let mut command = base_command(&local, None);
+    command
+        .arg("--git-dir")
+        .arg(live)
+        .args(["update-ref", "--stdin"]);
+    let cleanup: String = refs
+        .iter()
+        .map(|(_, target)| format!("delete {target}\n"))
+        .collect();
+    run_with_stdin(command, cleanup, "clean mirror import refs", &local).await?;
+    Ok(())
+}
+
+/// Publish the selected branch/tag tips and point `HEAD` at `default_ref`.
+///
+/// Branches and tags that are no longer selected are deleted, so narrowing the
+/// mirror's revision list cannot leave stale, incomplete tips behind. `HEAD` is
+/// moved before the transaction: it may legitimately name an unborn branch.
+pub async fn publish_selected_refs(
+    live: &Path,
+    updates: &std::collections::BTreeMap<String, String>,
+    previous: &std::collections::BTreeMap<String, String>,
+    default_ref: &str,
+    default_commit: &str,
+    options: &GitFetchOptions,
+) -> MirrorResult<()> {
+    let public = |name: &str| name.starts_with("refs/heads/") || name.starts_with("refs/tags/");
+    if !updates.contains_key(default_ref)
+        || !is_full_sha(default_commit)
+        || updates.iter().any(|(name, oid)| {
+            !public(name) || name.contains(char::is_whitespace) || !is_full_sha(oid)
+        })
+    {
+        return Err(MirrorError::Config(
+            "invalid mirror publication refs".into(),
+        ));
+    }
+    if default_ref.starts_with("refs/heads/") {
+        validate_branch_name(default_ref.trim_start_matches("refs/heads/"))?;
+        let mut command = base_command(options, None);
+        command
+            .arg("--git-dir")
+            .arg(live)
+            .args(["symbolic-ref", "HEAD", default_ref]);
+        run(command, "point HEAD at the mirror default branch", options).await?;
+    }
+
+    let mut input = String::new();
+    for (name, oid) in updates {
+        input.push_str(&format!("update {name} {oid}\n"));
+    }
+    for name in previous.keys().filter(|name| !updates.contains_key(*name)) {
+        if public(name)
+            || name.starts_with(STAGING_PREFIX)
+            || name.starts_with("refs/mirror-import/")
+        {
+            input.push_str(&format!("delete {name}\n"));
+        }
+    }
+    let mut command = base_command(options, None);
+    command
+        .arg("--git-dir")
+        .arg(live)
+        .args(["update-ref", "--stdin"]);
+    run_with_stdin(command, input, "publish mirror refs", options).await?;
+
+    if !default_ref.starts_with("refs/heads/") {
+        let mut command = base_command(options, None);
+        command.arg("--git-dir").arg(live).args([
+            "update-ref",
+            "--no-deref",
+            "HEAD",
+            default_commit,
+        ]);
+        run(command, "detach HEAD at the mirror default commit", options).await?;
+    }
+    Ok(())
 }
 
 /// Move `refs/mirror-staging/*` onto `refs/heads/*` and `refs/tags/*` in one
@@ -378,6 +522,9 @@ fn base_command(options: &GitFetchOptions, auth_scope: Option<&reqwest::Url>) ->
     }
 
     let mut config: Vec<(String, String)> = options.extra_config.clone();
+    // The HTTP client validates redirect destinations asynchronously. Git's
+    // transport cannot do that, so require a canonical allowlisted Git URL.
+    config.push(("http.followRedirects".to_owned(), "false".to_owned()));
     if let (Some(token), Some(scope)) = (&options.token, auth_scope) {
         config.push((
             format!("http.{}.extraHeader", header_scope(scope)),

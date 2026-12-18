@@ -203,18 +203,40 @@ async fn sync(args: SyncArgs) -> anyhow::Result<()> {
     let view = mirror::find_mirror(&hub, &args.reference, kind)
         .await
         .context("resolving the mirror")?;
-    if args.wait {
-        let options = mirror::MirrorSyncOptions::from_hub(&hub);
-        let outcome = mirror::sync_mirror_now(&hub, view.id, &options)
-            .await
-            .context("running the sync")?;
-        print_outcome(&outcome);
-        return Ok(());
-    }
+    let options = mirror::MirrorSyncOptions::from_hub(&hub);
     let job = jobs::enqueue_sync(&hub.db, view.id)
         .await
         .context("queueing the sync")?;
-    println!("mirror {} sync queued as job {}", view.id, job.id);
+    if !args.wait {
+        println!("mirror {} sync queued as job {}", view.id, job.id);
+        return Ok(());
+    }
+    // `--wait` runs the *queued* job rather than starting a second sync, so the
+    // command cannot leave a duplicate job behind and a concurrent worker either
+    // wins the claim or picks the job up next.
+    let owner = jobs::new_lease_owner();
+    match hub
+        .db
+        .claim_job(
+            Some(mirror::JOB_KIND),
+            Some(job.id),
+            &owner,
+            jobs::LEASE_SECS,
+        )
+        .await
+        .context("claiming the queued job")?
+    {
+        Some(job) => {
+            let outcome = jobs::run_claimed_job(&hub, &job, &options, &owner)
+                .await
+                .context("running the sync")?;
+            print_outcome(&outcome);
+        }
+        None => println!(
+            "mirror {} sync job {} is already claimed by a worker",
+            view.id, job.id
+        ),
+    }
     Ok(())
 }
 
@@ -243,7 +265,10 @@ async fn status(args: StatusArgs) -> anyhow::Result<()> {
         .await
         .context("resolving the mirror")?;
     println!("mirror {} ({})", view.id, view.local_repo);
-    println!("  upstream:   {} ({})", view.upstream_repo, view.upstream_type);
+    println!(
+        "  upstream:   {} ({})",
+        view.upstream_repo, view.upstream_type
+    );
     println!("  endpoint:   {}", view.upstream_endpoint);
     println!("  state:      {}", view.state);
     println!("  schedule:   {}", view.schedule);

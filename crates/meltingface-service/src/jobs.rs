@@ -4,9 +4,17 @@
 //! renew it while they work, and a scheduler tick that enqueues `mirror_sync`
 //! for mirrors whose schedule elapsed and that have no active job.
 //!
-//! Only one process may run the workers (single-node deployment, §1); the lease
-//! still protects against a crashed worker because an expired lease makes the
-//! job claimable again.
+//! Ownership rules (M2 review):
+//!
+//! * A claim grabs the job **and** excludes other workers from the same mirror
+//!   (`claim_job`: no second `running` row for one `mirror_id`).
+//! * Progress writes are also the lease heartbeat (`Db::heartbeat_job`), and
+//!   both completion and failure are fenced by the lease
+//!   (`complete_job_if_leased`, `fail_job_if_leased`). A worker that lost its
+//!   lease can no longer change attempts, backoff or the final state.
+//! * Enqueueing is idempotent per mirror (`enqueue_sync` + the partial unique
+//!   index from `0002_job_ownership.sql`), so `mirror add`, the scheduler and
+//!   `melt mirror sync --wait` cannot stack duplicate jobs.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,13 +26,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::db_error;
 use crate::hub::Hub;
-use crate::mirror::{self, MirrorSyncOptions};
+use crate::mirror::{self, MirrorSyncOptions, SyncOutcome};
 
 /// Lease length of a claimed job in seconds.
 pub const LEASE_SECS: i64 = DEFAULT_LEASE;
-
-/// How often a running job renews its lease.
-pub const LEASE_RENEW: Duration = Duration::from_secs(30);
 
 /// Idle poll interval when the queue is empty.
 pub const IDLE_POLL: Duration = Duration::from_secs(5);
@@ -80,37 +85,66 @@ pub fn is_due(last_sync_at: Option<i64>, schedule_secs: i64, at: i64) -> bool {
 // Queue helpers
 // ---------------------------------------------------------------------------
 
-/// Queue a `mirror_sync` job for `mirror_id`.
+/// The queued or running job of a mirror, if any.
+async fn active_job(db: &Db, mirror_id: i64) -> Result<Option<Job>, DbError> {
+    let job = sqlx::query_as::<_, Job>(
+        "SELECT * FROM jobs
+         WHERE mirror_id = ? AND state IN ('queued', 'running')
+         ORDER BY id LIMIT 1",
+    )
+    .bind(mirror_id)
+    .fetch_optional(db.read_pool())
+    .await?;
+    Ok(job)
+}
+
+/// Queue a `mirror_sync` job for `mirror_id`, reusing an existing active one.
+///
+/// Idempotent: two callers racing (scheduler tick, `mirror add`, the CLI) end up
+/// sharing one job. The partial unique index is the backstop; when the insert
+/// loses that race we return the winner's row.
 pub async fn enqueue_sync(db: &Db, mirror_id: i64) -> Result<Job, DbError> {
+    if let Some(job) = active_job(db, mirror_id).await? {
+        return Ok(job);
+    }
     let payload = serde_json::json!({ "mirror_id": mirror_id }).to_string();
-    db.enqueue_job(mirror::JOB_KIND, &payload, Some(mirror_id), None)
+    match db
+        .enqueue_job(mirror::JOB_KIND, &payload, Some(mirror_id), None)
         .await
+    {
+        Ok(job) => Ok(job),
+        Err(err) => match active_job(db, mirror_id).await? {
+            Some(job) => Ok(job),
+            None => Err(err),
+        },
+    }
 }
 
 /// Whether the mirror already has a queued or running sync job.
 pub async fn mirror_has_active_job(db: &Db, mirror_id: i64) -> Result<bool, DbError> {
-    let row: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM jobs
-         WHERE mirror_id = ? AND state IN ('queued', 'running')",
-    )
-    .bind(mirror_id)
-    .fetch_one(db.read_pool())
-    .await?;
-    Ok(row.0 > 0)
+    Ok(active_job(db, mirror_id).await?.is_some())
 }
 
 /// Recent jobs of a mirror, newest first.
 async fn jobs_for_mirror(db: &Db, mirror_id: i64, limit: i64) -> Result<Vec<Job>, DbError> {
     // `SELECT *` keeps this in step with the `jobs` table without duplicating
     // the column list the db crate owns.
-    let jobs = sqlx::query_as::<_, Job>(
-        "SELECT * FROM jobs WHERE mirror_id = ? ORDER BY id DESC LIMIT ?",
-    )
-    .bind(mirror_id)
-    .bind(limit.max(1))
-    .fetch_all(db.read_pool())
-    .await?;
+    let jobs =
+        sqlx::query_as::<_, Job>("SELECT * FROM jobs WHERE mirror_id = ? ORDER BY id DESC LIMIT ?")
+            .bind(mirror_id)
+            .bind(limit.max(1))
+            .fetch_all(db.read_pool())
+            .await?;
     Ok(jobs)
+}
+
+/// Fresh fencing token for a claimed job.
+///
+/// The token is written by [`Db::claim_job`] and must be presented to every
+/// heartbeat/completion/failure, which is what stops a stale worker from
+/// touching a job another worker reclaimed.
+pub fn new_lease_owner() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -148,7 +182,7 @@ pub async fn scheduler_pass(hub: &Hub) -> Result<SchedulerReport, DbError> {
         ) {
             continue;
         }
-        if mirror_has_active_job(&hub.db, mirror.id).await? {
+        if active_job(&hub.db, mirror.id).await?.is_some() {
             report.busy += 1;
             continue;
         }
@@ -234,6 +268,80 @@ pub async fn job_views_for_mirror(
 }
 
 // ---------------------------------------------------------------------------
+// Running a claimed job
+// ---------------------------------------------------------------------------
+
+/// Run a claimed `mirror_sync` job and record the outcome under its lease.
+///
+/// Shared by the worker pool and `melt mirror sync --wait`, so both paths have
+/// identical fencing: a stale worker can neither complete nor fail the job.
+pub async fn run_claimed_job(
+    hub: &Hub,
+    job: &Job,
+    options: &MirrorSyncOptions,
+    lease_owner: &str,
+) -> Result<SyncOutcome, HfError> {
+    let result = mirror::run_mirror_sync(hub, job, options, lease_owner).await;
+    match &result {
+        Ok(outcome) => match hub.db.complete_job_if_leased(job.id, lease_owner).await {
+            Ok(Some(_)) => tracing::info!(
+                job = job.id,
+                mirror = outcome.mirror_id,
+                skipped = outcome.skipped,
+                downloaded = outcome.objects_downloaded,
+                bytes = outcome.bytes_downloaded,
+                "mirror sync finished"
+            ),
+            Ok(None) => tracing::warn!(
+                job = job.id,
+                "lease lost before the job could be marked done"
+            ),
+            Err(err) => tracing::warn!(job = job.id, error = %err, "could not mark the job done"),
+        },
+        Err(err) => {
+            let message = err.to_string();
+            tracing::warn!(job = job.id, error = %message, "mirror sync failed");
+            match hub
+                .db
+                .fail_job_if_leased(job.id, lease_owner, &message)
+                .await
+            {
+                Ok(Some(retried)) => {
+                    tracing::info!(
+                        job = retried.id,
+                        state = %retried.state,
+                        attempts = retried.attempts,
+                        "job failure recorded"
+                    );
+                    // Only a terminal failure parks the mirror; a queued retry
+                    // keeps it in the scheduler's rotation.
+                    if retried.state == "failed" {
+                        if let Some(mirror_id) = job.mirror_id {
+                            if let Err(err) = hub.db.set_mirror_state(mirror_id, "error").await {
+                                tracing::warn!(
+                                    mirror = mirror_id,
+                                    error = %err,
+                                    "could not flag the mirror as failed"
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    tracing::warn!(job = job.id, "lease lost before the failure was recorded")
+                }
+                Err(err) => tracing::warn!(
+                    job = job.id,
+                    error = %err,
+                    "could not record the job failure"
+                ),
+            }
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
 // Workers
 // ---------------------------------------------------------------------------
 
@@ -244,8 +352,14 @@ pub struct BackgroundTasks {
 }
 
 impl BackgroundTasks {
-    /// Start `workers` job workers plus the scheduler.
-    pub fn spawn(hub: Arc<Hub>, workers: usize, options: MirrorSyncOptions) -> Self {
+    /// Recover expired leases once, then start `workers` job workers plus the
+    /// scheduler.
+    pub async fn spawn(hub: Arc<Hub>, workers: usize, options: MirrorSyncOptions) -> Self {
+        // Startup recovery belongs to the process, not to each worker: running
+        // it N times only multiplies the same UPDATE.
+        if let Err(err) = hub.db.requeue_expired_jobs().await {
+            tracing::warn!(error = %err, "could not re-queue expired jobs");
+        }
         let cancel = CancellationToken::new();
         let options = Arc::new(options);
         let mut handles = Vec::with_capacity(workers.max(1) + 1);
@@ -280,22 +394,14 @@ async fn worker_loop(
     cancel: CancellationToken,
     index: usize,
 ) {
-    // Startup recovery: a previous process may have died holding leases.
-    if let Err(err) = hub.db.requeue_expired_jobs().await {
-        tracing::warn!(
-            worker = index,
-            error = %err,
-            "could not re-queue expired jobs"
-        );
-    }
-
     loop {
         if cancel.is_cancelled() {
             return;
         }
+        let owner = new_lease_owner();
         match hub
             .db
-            .claim_next_job(Some(mirror::JOB_KIND), LEASE_SECS)
+            .claim_job(Some(mirror::JOB_KIND), None, &owner, LEASE_SECS)
             .await
         {
             Ok(Some(job)) => {
@@ -306,58 +412,7 @@ async fn worker_loop(
                     mirror = ?job.mirror_id,
                     "job claimed"
                 );
-                let lease = tokio::spawn(renew_lease_loop(
-                    hub.db.clone(),
-                    job.id,
-                    cancel.clone(),
-                ));
-                let result = mirror::run_mirror_sync(&hub, &job, &options).await;
-                lease.abort();
-                match result {
-                    Ok(outcome) => {
-                        if let Err(err) = hub.db.complete_job(job.id).await {
-                            tracing::warn!(job = job.id, error = %err, "could not mark the job done");
-                        }
-                        tracing::info!(
-                            job = job.id,
-                            mirror = outcome.mirror_id,
-                            skipped = outcome.skipped,
-                            downloaded = outcome.objects_downloaded,
-                            bytes = outcome.bytes_downloaded,
-                            "mirror sync finished"
-                        );
-                    }
-                    Err(err) => {
-                        let message = err.to_string();
-                        tracing::warn!(job = job.id, error = %message, "mirror sync failed");
-                        match hub.db.fail_job(job.id, &message).await {
-                            Ok(Some(retried)) => tracing::info!(
-                                job = retried.id,
-                                state = %retried.state,
-                                attempts = retried.attempts,
-                                "job failure recorded"
-                            ),
-                            Ok(None) => tracing::warn!(
-                                job = job.id,
-                                "lease lost before the failure was recorded"
-                            ),
-                            Err(err) => tracing::warn!(
-                                job = job.id,
-                                error = %err,
-                                "could not record the job failure"
-                            ),
-                        }
-                        if let Some(mirror_id) = job.mirror_id {
-                            if let Err(err) = hub.db.set_mirror_state(mirror_id, "error").await {
-                                tracing::warn!(
-                                    mirror = mirror_id,
-                                    error = %err,
-                                    "could not flag the mirror as failed"
-                                );
-                            }
-                        }
-                    }
-                }
+                let _ = run_claimed_job(&hub, &job, &options, &owner).await;
             }
             Ok(None) => {
                 tokio::select! {
@@ -372,24 +427,6 @@ async fn worker_loop(
                     _ = tokio::time::sleep(IDLE_POLL) => {}
                 }
             }
-        }
-    }
-}
-
-/// Keep a claimed job's lease alive while its sync runs.
-async fn renew_lease_loop(db: Db, job_id: i64, cancel: CancellationToken) {
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => return,
-            _ = tokio::time::sleep(LEASE_RENEW) => {}
-        }
-        match db.renew_job_lease(job_id, LEASE_SECS).await {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::warn!(job = job_id, "lease lost; another worker owns the job");
-                return;
-            }
-            Err(err) => tracing::warn!(job = job_id, error = %err, "could not renew the lease"),
         }
     }
 }

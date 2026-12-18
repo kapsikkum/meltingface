@@ -174,6 +174,71 @@ git clone https://hf.example.com/gpt2
 Disable Xet where the server has not implemented it yet:
 `export HF_HUB_DISABLE_XET=1`.
 
+## Mirroring upstream repositories
+
+`melt mirror` runs against the data directory directly, like `melt import`; only
+`melt serve` runs the sync workers and the scheduler. Plan roughly 2 workers per
+server (`melt serve` starts two), with `mirror_concurrency` downloads each.
+
+Upstream tokens are referenced by **environment variable name**, never stored:
+the name goes in the database, the value is read from the environment of the
+sync process. Put it in `environmentFile` (`HF_TOKEN=hf_...`) and pass
+`--token-env HF_TOKEN`.
+
+```sh
+# Mirror the default branch of a public model, resync every 6 hours.
+sudo -u meltingface melt mirror add --data-dir /var/lib/meltingface \
+  hf-internal-testing/tiny-random-bert
+
+# A gated/private upstream plus an explicit local name; the token is read from
+# HF_TOKEN in the service environment, and the local repo is created private.
+sudo -u meltingface melt mirror add --data-dir /var/lib/meltingface \
+  --type model --as acme/bert --token-env HF_TOKEN \
+  --include '*.safetensors' --include '*.json' --schedule 12h \
+  meta-llama/some-gated-model
+
+# Several branches and one tag, published together.
+sudo -u meltingface melt mirror add --data-dir /var/lib/meltingface \
+  --revision main --revision refs/tags/v1.0 acme/multi-ref
+
+melt mirror list   --data-dir /var/lib/meltingface
+melt mirror status --data-dir /var/lib/meltingface 3
+# Queue a resync (a no-op when one is already queued or running):
+melt mirror sync   --data-dir /var/lib/meltingface acme/bert
+# ...or run the queued sync in this process (no server, useful for a first
+# mirror on a big link), which claims the same job a worker would:
+melt mirror sync   --data-dir /var/lib/meltingface --wait acme/bert
+melt mirror remove --data-dir /var/lib/meltingface acme/bert
+```
+
+Behaviour worth knowing before pointing this at a large repo:
+
+- The upstream default branch is discovered with `git ls-remote --symref`, so
+  upstreams that use `master`, `trunk`, or any other name work. Only the
+  revisions listed with `--revision` (default: the upstream HEAD branch) are
+  published; `--revision '*'` publishes every branch.
+- Git objects are fetched into an isolated staging repository under
+  `dataDir/tmp/mirror-staging/` and only selected branch/tag tips are imported.
+  A publish is a single `update-ref` transaction, and it only runs after every
+  LFS object referenced by the selected tips is on disk. Clients therefore never
+  see a commit whose files 404, and an interrupted or failed sync leaves all
+  previously published refs untouched.
+- Filters only decide **which LFS objects are downloaded**; they never rewrite
+  commits, so commit shas stay identical to upstream. Excluded files exist in
+  the tree and answer `EntryNotFound` on `resolve`.
+- Private or gated upstreams create private/gated local repos, and visibility is
+  raised *before* the first publish. Narrowing access later is an operator
+  decision on the local repo; a sync never makes a repo more visible.
+- Pushes to mirrored repositories are rejected (`403`); mirror them writable by
+  importing instead.
+- Disk space is checked from the pointer sizes before the first byte is
+  downloaded (`storage_reserve_bytes` keeps a reserve). Failed jobs retry with
+  exponential backoff and resume from the blob store; a mirror whose job used up
+  its attempts is parked in `error` and is resynced with `melt mirror sync`.
+- Historical commits older than the mirrored tips are not fetched, and neither
+  are LFS objects referenced only by them (default policy, see the milestone
+  plan). `git clone --filter=blob:none` still works for the mirrored tips.
+
 ## Backups and restore
 
 State lives in `dataDir`:

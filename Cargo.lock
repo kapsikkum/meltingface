@@ -2587,17 +2587,26 @@ name = "meltingface-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "futures",
+ "hex",
  "meltingface-auth",
  "meltingface-core",
  "meltingface-db",
  "meltingface-git",
+ "meltingface-mirror",
  "meltingface-store",
+ "secrecy",
  "serde_json",
  "serde_norway",
+ "sha2 0.11.3",
+ "sqlx",
  "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]

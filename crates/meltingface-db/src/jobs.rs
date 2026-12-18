@@ -10,7 +10,7 @@ use crate::Result;
 
 /// Columns selected for every job query.
 pub(crate) const JOB_COLUMNS: &str = "id, kind, payload, state, attempts, max_attempts, progress,
-    error, created_at, started_at, finished_at, lease_until, run_after, mirror_id";
+    error, created_at, started_at, finished_at, lease_until, lease_owner, run_after, mirror_id";
 
 /// Default lease length in seconds.
 pub const DEFAULT_LEASE: i64 = 120;
@@ -81,6 +81,9 @@ pub struct Job {
     pub finished_at: Option<i64>,
     /// Unix seconds; expiry makes a running job claimable again.
     pub lease_until: Option<i64>,
+    /// Random token of the worker holding the lease. Every fenced update checks
+    /// it, so a worker that lost its lease cannot overwrite the new owner.
+    pub lease_owner: Option<String>,
     /// Unix seconds; backoff gate.
     pub run_after: i64,
     /// Related mirror, when the job belongs to one.
@@ -134,6 +137,22 @@ impl Db {
     /// budget is failed by [`Db::requeue_expired_jobs`] instead). The claim is atomic: the `UPDATE` both selects and
     /// stamps the row, so concurrent workers never get the same job.
     pub async fn claim_next_job(&self, kind: Option<&str>, lease_secs: i64) -> Result<Option<Job>> {
+        self.claim_job(kind, None, "", lease_secs).await
+    }
+
+    /// Claim one specific job, or the next matching job when `id` is absent.
+    ///
+    /// `owner` is the caller's fencing token: pass the same value to
+    /// [`Db::heartbeat_job`], [`Db::complete_job_if_leased`] and
+    /// [`Db::fail_job_if_leased`]. An empty owner stores `NULL` and makes the
+    /// job only usable through the unfenced helpers.
+    pub async fn claim_job(
+        &self,
+        kind: Option<&str>,
+        id: Option<i64>,
+        owner: &str,
+        lease_secs: i64,
+    ) -> Result<Option<Job>> {
         let at = now();
         let lease_until = at + lease_secs.max(1);
         let sql = format!(
@@ -142,14 +161,20 @@ impl Db {
                    attempts = attempts + 1,
                    started_at = ?1,
                    lease_until = ?2,
+                   lease_owner = NULLIF(?5, ''),
                    error = NULL
                WHERE id = (
-                   SELECT id FROM jobs
-                   WHERE ((state = 'queued' AND run_after <= ?1)
-                          OR (state = 'running' AND lease_until IS NOT NULL
-                              AND lease_until < ?1 AND attempts < max_attempts))
-                     AND (?3 IS NULL OR kind = ?3)
-                   ORDER BY run_after, id
+                    SELECT candidate.id FROM jobs AS candidate
+                    WHERE ((candidate.state = 'queued' AND candidate.run_after <= ?1)
+                           OR (candidate.state = 'running' AND candidate.lease_until IS NOT NULL
+                               AND candidate.lease_until <= ?1 AND candidate.attempts < candidate.max_attempts))
+                      AND (?3 IS NULL OR candidate.kind = ?3)
+                      AND (?4 IS NULL OR candidate.id = ?4)
+                      AND (candidate.mirror_id IS NULL OR NOT EXISTS (
+                           SELECT 1 FROM jobs AS other WHERE other.mirror_id = candidate.mirror_id
+                           AND other.id <> candidate.id AND other.state = 'running'
+                      ))
+                    ORDER BY candidate.run_after, candidate.id
                    LIMIT 1
                )
                RETURNING {JOB_COLUMNS}"#
@@ -158,6 +183,8 @@ impl Db {
             .bind(at)
             .bind(lease_until)
             .bind(kind)
+            .bind(id)
+            .bind(owner)
             .fetch_optional(self.write_pool())
             .await?;
         Ok(job)
@@ -195,12 +222,101 @@ impl Db {
         Ok(())
     }
 
+    /// Extend the lease and replace the progress blob, but only while the
+    /// caller still owns the lease.
+    ///
+    /// This is the heartbeat *and* the progress write in one statement: a
+    /// worker whose lease expired — or that was superseded by another worker —
+    /// gets `false` and must stop touching the row.
+    pub async fn heartbeat_job(
+        &self,
+        id: i64,
+        owner: &str,
+        lease_secs: i64,
+        progress: &str,
+    ) -> Result<bool> {
+        let at = now();
+        let rows = sqlx::query(
+            "UPDATE jobs SET lease_until = ?, progress = ?
+             WHERE id = ? AND state = 'running' AND lease_owner = ?
+               AND lease_until IS NOT NULL AND lease_until >= ?",
+        )
+        .bind(at + lease_secs.max(1))
+        .bind(progress)
+        .bind(id)
+        .bind(owner)
+        .bind(at)
+        .execute(self.write_pool())
+        .await?
+        .rows_affected();
+        Ok(rows > 0)
+    }
+
+    /// Mark a running job done, but only if its lease is still valid and owned.
+    pub async fn complete_job_if_leased(&self, id: i64, owner: &str) -> Result<Option<Job>> {
+        let at = now();
+        let sql = format!(
+            r#"UPDATE jobs
+               SET state = 'done', finished_at = ?1, lease_until = NULL,
+                   lease_owner = NULL, error = NULL
+               WHERE id = ?2 AND state = 'running'
+                 AND lease_owner = ?3
+                 AND lease_until IS NOT NULL AND lease_until >= ?1
+               RETURNING {JOB_COLUMNS}"#
+        );
+        let job = sqlx::query_as::<_, Job>(&sql)
+            .bind(at)
+            .bind(id)
+            .bind(owner)
+            .fetch_optional(self.write_pool())
+            .await?;
+        Ok(job)
+    }
+
+    /// Record a failure of a running job whose lease is still valid.
+    ///
+    /// Same retry/backoff rules as [`Db::fail_job`], with the lease check added
+    /// so a stale worker cannot overwrite the attempts of the worker that
+    /// reclaimed the job.
+    pub async fn fail_job_if_leased(
+        &self,
+        id: i64,
+        owner: &str,
+        error: &str,
+    ) -> Result<Option<Job>> {
+        let at = now();
+        let sql = format!(
+            r#"UPDATE jobs
+               SET error = ?2,
+                   lease_until = NULL,
+                   lease_owner = NULL,
+                   state = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
+                   finished_at = CASE WHEN attempts >= max_attempts THEN ?1 ELSE NULL END,
+                   run_after = CASE WHEN attempts >= max_attempts
+                                    THEN run_after
+                                    ELSE ?1 + (5 * (1 << MIN(attempts, 8))) END
+               WHERE id = ?3 AND state = 'running'
+                 AND lease_owner = ?4
+                 AND lease_until IS NOT NULL AND lease_until >= ?1
+               RETURNING {JOB_COLUMNS}"#
+        );
+        let job = sqlx::query_as::<_, Job>(&sql)
+            .bind(at)
+            .bind(error)
+            .bind(id)
+            .bind(owner)
+            .fetch_optional(self.write_pool())
+            .await?;
+        Ok(job)
+    }
+
     /// Mark a running job done; `None` when it is not running (finished, or
     /// its lease was lost and the job re-queued).
     pub async fn complete_job(&self, id: i64) -> Result<Option<Job>> {
         let sql = format!(
             r#"UPDATE jobs
-               SET state = 'done', finished_at = ?1, lease_until = NULL, error = NULL
+               SET state = 'done', finished_at = ?1, lease_until = NULL,
+                   lease_owner = NULL, error = NULL
                WHERE id = ?2 AND state = 'running'
                RETURNING {JOB_COLUMNS}"#
         );
@@ -222,6 +338,7 @@ impl Db {
             r#"UPDATE jobs
                SET error = ?2,
                    lease_until = NULL,
+                   lease_owner = NULL,
                    state = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
                    finished_at = CASE WHEN attempts >= max_attempts THEN ?1 ELSE NULL END,
                    run_after = CASE WHEN attempts >= max_attempts
@@ -249,8 +366,9 @@ impl Db {
                  finished_at = CASE WHEN attempts >= max_attempts THEN ?1 ELSE NULL END,
                  error = CASE WHEN attempts >= max_attempts
                               THEN COALESCE(error, 'lease expired') ELSE error END,
-                 lease_until = NULL
-             WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until < ?1",
+                 lease_until = NULL,
+                 lease_owner = NULL
+              WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until <= ?1",
         )
         .bind(at)
         .execute(self.write_pool())

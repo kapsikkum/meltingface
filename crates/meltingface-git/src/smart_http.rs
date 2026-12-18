@@ -258,7 +258,14 @@ fn apply_server_config(cmd: &mut Command) {
     cmd.arg("-c")
         .arg("uploadpack.allowFilter=true")
         .arg("-c")
-        .arg("receive.fsckObjects=true");
+        .arg("receive.fsckObjects=true")
+        // Mirror bookkeeping refs must never be advertised. The sync engine no
+        // longer writes them into a served repository; this is the defence for
+        // repositories created by older builds and for crashed imports.
+        .arg("-c")
+        .arg("transfer.hideRefs=refs/mirror-staging")
+        .arg("-c")
+        .arg("transfer.hideRefs=refs/mirror-import");
 }
 
 /// Clear the environment except what `git` needs to run, and validate the

@@ -439,11 +439,19 @@ pub(crate) fn resolve_rev_sync(repo: &gix::Repository, rev: &str) -> Result<Reso
     }
 
     if rev.starts_with("refs/") {
-        if let Some(commit) = refs::ref_commit(repo, rev)? {
-            return Ok(ResolvedRev {
-                commit: commit.to_string(),
-                ref_name: Some(rev.to_owned()),
-            });
+        // Only namespaces a client can legitimately ask for. Internal refs
+        // (`refs/mirror-staging/*`, `refs/mirror-import/*`) stay invisible even
+        // if a crashed import left them behind.
+        let public = rev.starts_with("refs/heads/")
+            || rev.starts_with("refs/tags/")
+            || rev.starts_with("refs/pr/");
+        if public {
+            if let Some(commit) = refs::ref_commit(repo, rev)? {
+                return Ok(ResolvedRev {
+                    commit: commit.to_string(),
+                    ref_name: Some(rev.to_owned()),
+                });
+            }
         }
     }
 

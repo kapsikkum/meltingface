@@ -45,8 +45,9 @@ pub use download::{
 pub use error::{MirrorError, MirrorResult};
 pub use filter::MirrorFilter;
 pub use git::{
-    git_mirror_fetch, git_mirror_fetch_with, promote_staging, promote_staging_with, rev_parse,
-    GitFetchOptions, GitFetchReport, PromoteReport, DEFAULT_REFSPECS, STAGING_PREFIX,
+    git_mirror_fetch, git_mirror_fetch_with, import_selected_objects, promote_staging,
+    promote_staging_with, publish_selected_refs, rev_parse, upstream_head, GitFetchOptions,
+    GitFetchReport, PromoteReport, DEFAULT_REFSPECS, STAGING_HEADS, STAGING_PREFIX, STAGING_TAGS,
 };
 pub use net::{is_forbidden_ip, Origin};
 pub use plan::{plan_sync, SyncPlan, WantedObject};

@@ -137,7 +137,11 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         .public_url
         .clone()
         .unwrap_or_else(|| format!("http://{}", config.listen));
-    let state = Arc::new(AppState::new(hub.clone(), public_url, AuthConfig::default()));
+    let state = Arc::new(AppState::new(
+        hub.clone(),
+        public_url,
+        AuthConfig::default(),
+    ));
 
     // Mirror workers and the scheduler run in this process: one node, one data
     // directory (plan §3.5). They are stopped with the HTTP server below.
@@ -146,7 +150,8 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         hub,
         meltingface_service::jobs::DEFAULT_WORKERS,
         mirror_options,
-    );
+    )
+    .await;
 
     let app = meltingface_api::router(state)
         // Propagate an inbound request id (or the one we generate) onto the
