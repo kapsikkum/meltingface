@@ -3,9 +3,11 @@
 mod account;
 mod browse;
 mod cards;
+mod discovery;
 mod repos;
 mod routes;
 mod views;
+mod watches;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -188,6 +190,7 @@ async fn dispatch(
         Page::RevokeToken => account::revoke_token(&state, ctx, request).await,
         Page::AdminUsers => account::admin_users(&state, ctx).await,
         Page::AdminMirrors => account::admin_mirrors(&state, ctx).await,
+        Page::AdminWatches => watches::page(&state, ctx, request).await,
         Page::Repo(kind, id, tab) => repos::page(&state, ctx, *kind, id, tab, request).await,
         Page::Static => Err(WebError::not_found()),
     }

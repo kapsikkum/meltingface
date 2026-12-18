@@ -17,6 +17,14 @@
     <option value="dataset"{% if filters.kind == "dataset" %} selected{% endif %}>Datasets</option>
   </select>
   <input type="text" name="tag" value="{{ filters.tag }}" placeholder="Tag" aria-label="Tag filter">
+  {% if !endpoints.is_empty() %}
+  <select class="upstream-select" name="upstream" aria-label="Search scope">
+    <option value="">Local only</option>
+    {% for endpoint in endpoints %}
+    <option value="{{ endpoint.value }}"{% if endpoint.selected %} selected{% endif %}>Local + {{ endpoint.value }}</option>
+    {% endfor %}
+  </select>
+  {% endif %}
   <button class="btn btn-primary" type="submit">Search</button>
 </form>
 
@@ -26,7 +34,7 @@
 
 <section class="panel">
   <div class="panel-head">
-    <h2>{% if filters.q.is_empty() && filters.tag.is_empty() %}All repositories{% else %}Results{% endif %}</h2>
+    <h2>{% if filters.q.is_empty() && filters.tag.is_empty() %}All local repositories{% else %}Local results{% endif %}</h2>
     <span class="muted">{{ repos.len() }} on this page</span>
   </div>
   {% if repos.is_empty() %}
@@ -39,4 +47,31 @@
 </section>
 
 {% call ui::pager_nav(pager) %}
+
+{% if !remote.is_empty() %}
+<section class="panel">
+  <div class="panel-head"><h2>Remote results</h2></div>
+  <p class="muted watch-path">From {{ filters.upstream }}. These are upstream listings, not local copies.</p>
+  {% for group in remote %}
+  <h3>{{ group.kind }}</h3>
+  {% if let Some(warning) = group.warning %}
+  <p class="empty">{{ warning }}</p>
+  {% else if group.rows.is_empty() %}
+  <p class="empty">No public upstream results matched.</p>
+  {% else %}
+  <div class="repo-list repo-list-ruled">
+    {% for row in group.rows %}
+    <article class="repo-card">
+      <div class="repo-card-title">
+        <span class="repo-card-name watch-path">{{ row.repo }}</span>
+        <span class="pill pill-muted">remote</span>
+      </div>
+      <a href="{{ row.plan }}" aria-label="Plan mirror for {{ row.repo }}">Plan mirror</a>
+    </article>
+    {% endfor %}
+  </div>
+  {% endif %}
+  {% endfor %}
+</section>
+{% endif %}
 {% endblock %}

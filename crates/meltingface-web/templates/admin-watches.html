@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Admin: Watches · meltingface{% endblock %}
+{% block content %}
+<nav class="subnav" aria-label="Admin">
+  <a href="/admin/users">Users</a>
+  <a href="/admin/mirrors">Mirrors</a>
+  <a href="/admin/watches" aria-current="page">Watches</a>
+</nav>
+
+<div class="page-head">
+  <div>
+    <h1>Mirror watches</h1>
+    <p class="lede">Compare the upstream default branch with your last published commit. Checking does not change the mirror or its sync schedule.</p>
+  </div>
+</div>
+
+{% if let Some(check) = result %}
+<section class="panel">
+  <div class="panel-head"><h2 class="watch-path">{{ check.mirror.name }} <span class="repo-kind">{{ check.mirror.kind }}</span></h2></div>
+  <dl>
+    <dt>Published SHA</dt>
+    <dd class="watch-path">{% if let Some(sha) = check.mirror.published_sha %}<code class="mono">{{ sha }}</code>{% else %}Not published{% endif %}</dd>
+    <dt>Upstream SHA</dt>
+    <dd class="watch-path">{% if let Some(sha) = check.upstream_sha %}<code class="mono">{{ sha }}</code>{% else %}Unavailable{% endif %}</dd>
+  </dl>
+  <p>{{ check.status }}</p>
+  {% for group in check.groups %}
+  <h3>{{ group.label }} ({{ group.count }})</h3>
+  {% if !group.paths.is_empty() %}
+  <ul>{% for path in group.paths %}<li class="watch-path"><code class="mono">{{ path }}</code></li>{% endfor %}</ul>
+  {% if group.count > group.paths.len() %}<p class="muted">Showing the first {{ group.paths.len() }} paths.</p>{% endif %}
+  {% endif %}
+  {% endfor %}
+</section>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head"><h2>Configured mirrors</h2></div>
+  {% if mirrors.is_empty() %}
+  <p class="empty">No mirrors configured. <a href="/admin/mirrors">Manage mirrors</a>.</p>
+  {% else %}
+  <div class="tbl-wrap">
+    <table class="tbl">
+      <thead><tr><th scope="col">Upstream repository</th><th scope="col">Last sync</th><th scope="col">Published SHA</th><th scope="col">Compare</th></tr></thead>
+      <tbody>
+      {% for mirror in mirrors %}
+      <tr>
+        <td class="watch-path">{{ mirror.name }} <span class="repo-kind">{{ mirror.kind }}</span></td>
+        <td>{{ mirror.synced_at }}</td>
+        <td class="watch-path">{% if let Some(sha) = mirror.published_sha %}<code class="mono">{{ sha }}</code>{% else %}Not published{% endif %}</td>
+        <td>
+          <form method="post" action="/admin/watches">
+            <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+            <input type="hidden" name="mirror_id" value="{{ mirror.id }}">
+            <button class="btn btn-small" type="submit" aria-label="Check upstream for {{ mirror.name }}">Check upstream</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

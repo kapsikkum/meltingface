@@ -320,6 +320,8 @@ pre.code code { background: none; padding: 0; }
   margin-bottom: 1rem;
 }
 .search-bar input[type="search"] { flex: 1 1 20rem; }
+.upstream-select { min-width: 0; max-width: 100%; }
+.watch-path { overflow-wrap: anywhere; }
 .filter-note { color: var(--muted); font-size: .875rem; }
 
 input[type="text"], input[type="search"], input[type="password"], select {

@@ -17,6 +17,7 @@ pub(crate) enum Page {
     New,
     AdminUsers,
     AdminMirrors,
+    AdminWatches,
     Profile(String),
     Static,
     Repo(RepoType, RepoId, RepoPage),
@@ -41,6 +42,7 @@ pub(crate) fn page(method: &Method, path: &str) -> Option<Page> {
             Page::Login | Page::New | Page::Tokens | Page::Repo(_, _, RepoPage::Settings),
             &Method::POST,
         ) => Some(page),
+        (Page::AdminWatches, &Method::POST) => Some(page),
         (Page::Logout | Page::RevokeToken, _) => None,
         (_, &Method::GET | &Method::HEAD) => Some(page),
         _ => None,
@@ -60,6 +62,7 @@ fn parse(path: &str) -> Option<Page> {
         ["new"] => Page::New,
         ["admin"] | ["admin", "users"] => Page::AdminUsers,
         ["admin", "mirrors"] => Page::AdminMirrors,
+        ["admin", "watches"] => Page::AdminWatches,
         ["users" | "organizations", name] if !name.is_empty() => {
             Page::Profile(percent_decode(name))
         }

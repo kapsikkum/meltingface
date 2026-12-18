@@ -28,6 +28,7 @@ pub mod download;
 pub mod error;
 pub mod filter;
 pub mod git;
+mod metadata;
 pub mod net;
 pub mod plan;
 pub mod upstream;

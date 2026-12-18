@@ -52,7 +52,7 @@ const MAX_ERROR_BODY: usize = 2048;
 /// Upstream Hub client.
 #[derive(Clone, Debug)]
 pub struct UpstreamClient {
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
     cfg: UpstreamConfig,
 }
 
@@ -110,7 +110,7 @@ impl UpstreamClient {
     /// Every segment is percent-encoded by the `url` crate, so a revision such
     /// as `refs/pr/1` becomes `refs%2Fpr%2F1`, exactly like the upstream
     /// clients send it.
-    fn url_for(&self, segments: &[String]) -> MirrorResult<Url> {
+    pub(crate) fn url_for(&self, segments: &[String]) -> MirrorResult<Url> {
         let mut url = self.cfg.base_url.clone();
         {
             let mut path = url.path_segments_mut().map_err(|_| {

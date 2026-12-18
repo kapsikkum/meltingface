@@ -1,11 +1,13 @@
 use askama::Template;
 use axum::extract::Request;
+use axum::http::Method;
 use axum::response::Response;
 use meltingface_core::RepoType;
 use meltingface_db::{Repo, RepoFilter, RepoSort, RepoViewer};
 use meltingface_service::db_error;
 use serde::Deserialize;
 
+use crate::discovery::{self, RemoteGroup};
 use crate::routes::{repo_url, segment};
 use crate::views::{date, query, render, Context, WebError};
 use crate::WebState;
@@ -138,15 +140,24 @@ struct SearchQuery {
     tag: String,
     #[serde(default)]
     page: u32,
+    #[serde(default)]
+    upstream: String,
 }
 
 #[derive(Template)]
 #[template(path = "search.html")]
-struct Search {
+struct Search<'a> {
     ctx: Context,
     filters: SearchQuery,
     repos: Vec<RepoRow>,
     pager: Pager,
+    endpoints: Vec<Endpoint<'a>>,
+    remote: Vec<RemoteGroup>,
+}
+
+struct Endpoint<'a> {
+    value: &'a str,
+    selected: bool,
 }
 
 pub(crate) async fn search(
@@ -159,6 +170,20 @@ pub(crate) async fn search(
     filters.tag = filters.tag.trim().chars().take(128).collect();
     let kind = RepoType::parse(&filters.kind);
     filters.kind = kind.map(|k| k.as_str()).unwrap_or_default().to_owned();
+    if !filters.upstream.is_empty() {
+        ctx.require_admin()?;
+    }
+    let endpoints = if ctx.actor.is_admin() {
+        meltingface_service::discovery::configured_endpoints(&state.app.hub)
+            .into_iter()
+            .map(|value| Endpoint {
+                value,
+                selected: value == filters.upstream.as_str(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let page = filters.page.clamp(1, 10_000);
     let mut repos = listings(
         state,
@@ -188,11 +213,18 @@ pub(crate) async fn search(
         repos.len() > PER_PAGE,
     );
     repos.truncate(PER_PAGE);
+    let remote = if filters.upstream.is_empty() || request.method() == Method::HEAD {
+        Vec::new()
+    } else {
+        discovery::search(state, &filters.upstream, kind, &filters.q, &filters.tag).await?
+    };
     render(Search {
         ctx: ctx.titled("Search"),
         filters,
         repos,
         pager,
+        endpoints,
+        remote,
     })
 }
 
