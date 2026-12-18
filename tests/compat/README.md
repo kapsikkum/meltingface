@@ -41,7 +41,7 @@ The full matrix (`tests/compat/run.sh` with no slice env) runs:
 | read | 2.x (`>=2,<3`) | plain HTTP downloads (no `X-Xet-*`) |
 | write | 0.x | LFS |
 | write | 1.x | LFS |
-| write | 2.x | **native Xet CAS** (`/xet/v1/xorbs`, `/xet/v1/shards`) |
+| write | 2.x | **native Xet CAS** (`/xet/{repo_uuid}/v1/xorbs`, `/xet/{repo_uuid}/v1/shards`) |
 | write | 2.x | **explicit LFS fallback** (`HF_HUB_DISABLE_XET=1`) |
 
 Write legs include the authenticated `git push` → `snapshot_download`
@@ -49,7 +49,8 @@ regression (`test_push.py`) and prove the transport actually used: the 2.x
 native leg requires new xorbs and shards in the server's `{data}/xet/repos`
 store, while the LFS legs require it to stay untouched. The transport
 regression also uploads identical bytes to two repos in the same client
-session; a shard referencing a xorb available only to the first repo fails.
+session. Moving a CAS token to another repo's URL fails, and replaying a
+source shard with the target's own token fails until its xorbs are uploaded there.
 
 CI calls `run.sh` once per leg instead of the full matrix:
 

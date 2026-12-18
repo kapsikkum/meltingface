@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import random
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 import requests
@@ -196,6 +197,20 @@ def test_read_scope_token_cannot_write(melt, write_api, other_token):
     assert excinfo.value.response.status_code in (401, 403)
 
 
+def xet_write_token(melt, repo_id, hub_headers):
+    token_url = melt.url(f"/api/models/{repo_id}/xet-write-token/main")
+    response = requests.get(token_url, headers=hub_headers, timeout=10)
+    assert response.status_code == 200, "Xet write-token request failed"
+
+    token = response.json()
+    cas_url = response.headers["X-Xet-Cas-Url"]
+    repo_uuid = UUID(cas_url.rsplit("/", 1)[-1])
+    assert cas_url == token["casUrl"] == f"{melt.endpoint}/xet/{repo_uuid}"
+    assert response.headers["X-Xet-Access-Token"] == token["accessToken"]
+    assert response.headers["X-Xet-Token-Expiration"] == str(token["exp"])
+    return cas_url, {"Authorization": f"Bearer {token['accessToken']}"}
+
+
 def test_same_payload_upload_to_distinct_repos(
     melt, write_api, admin_token, cache_dir, tmp_path
 ):
@@ -212,15 +227,8 @@ def test_same_payload_upload_to_distinct_repos(
     repo_id = "compatadmin/transport-model"
     write_api.create_repo(repo_id, repo_type="model", exist_ok=True)
 
-    headers = {"Authorization": "Bearer {}".format(admin_token)}
-    token_url = melt.url(
-        "/api/models/{}/xet-write-token/main".format(repo_id)
-    )
-    token_resp = requests.get(token_url, headers=headers, timeout=10)
-    assert token_resp.status_code == 200, "Xet write-token request failed"
-    assert token_resp.headers.get("X-Xet-Cas-Url") == melt.endpoint + "/xet"
-    assert token_resp.headers.get("X-Xet-Access-Token")
-    assert token_resp.headers.get("X-Xet-Token-Expiration")
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    target_cas, target_headers = xet_write_token(melt, repo_id, headers)
 
     read_resp = requests.get(
         melt.url("/api/models/{}/xet-read-token/main".format(repo_id)),
@@ -235,7 +243,28 @@ def test_same_payload_upload_to_distinct_repos(
     local = tmp_path / "transport.bin"
     local.write_bytes(payload)
     source_repo = "compatadmin/transport-source"
-    write_api.create_repo(source_repo, repo_type="model")
+    write_api.create_repo(source_repo, repo_type="model", private=True)
+    source_cas, source_headers = xet_write_token(melt, source_repo, headers)
+    assert source_cas != target_cas
+
+    # A valid CAS token cannot be moved to a different repo's URL, even when
+    # the caller is authorized to mint a write token for both repos.
+    xorb_path = f"/v1/xorbs/default/{'a' * 64}"
+    for method, endpoint in (
+        ("HEAD", xorb_path),
+        ("POST", xorb_path),
+        ("POST", "/v1/shards"),
+        ("POST", "/v1/telemetry"),
+    ):
+        response = requests.request(
+            method, target_cas + endpoint, headers=source_headers, timeout=10
+        )
+        assert response.status_code == 401
+    unscoped = requests.post(
+        melt.url("/xet/v1/shards"), headers=source_headers, timeout=10
+    )
+    assert unscoped.status_code == 404
+
     before = harness.xet_files(melt)
     source_commit = write_api.upload_file(
         path_or_fileobj=local,
@@ -246,7 +275,39 @@ def test_same_payload_upload_to_distinct_repos(
     assert source_commit.oid
     harness.assert_upload_transport(melt, before)
 
-    before = harness.xet_files(melt)
+    source_receipts = harness.xet_files(melt)
+    source_xorbs, source_shards = (new - old for old, new in zip(before, source_receipts))
+    cas_root = melt.data_dir / "xet" / "repos"
+    source_store = cas_root / source_cas.rsplit("/", 1)[-1]
+    target_store = cas_root / target_cas.rsplit("/", 1)[-1]
+    # In the mandatory native leg the transport assertion above requires both
+    # receipt sets. LFS legs have neither and still exercise token binding.
+    if source_xorbs:
+        assert all(
+            path.is_relative_to(source_store) for path in source_xorbs | source_shards
+        )
+        xorb_path = f"/v1/xorbs/default/{min(source_xorbs).stem}"
+        for cas, auth, status in (
+            (source_cas, source_headers, 200),
+            (source_cas, target_headers, 401),
+            (target_cas, target_headers, 404),
+        ):
+            response = requests.head(cas + xorb_path, headers=auth, timeout=10)
+            assert response.status_code == status
+
+        # The target's own token must not let it claim chunks by hash alone.
+        # Replay the real source shard before uploading any bytes to the target.
+        for shard in source_shards:
+            response = requests.post(
+                target_cas + "/v1/shards",
+                headers=target_headers,
+                data=shard.read_bytes(),
+                timeout=10,
+            )
+            assert response.status_code == 400
+            assert "referenced by the shard is not stored" in response.json()["error"]
+        assert harness.xet_files(melt) == source_receipts
+
     commit = write_api.upload_file(
         path_or_fileobj=local,
         path_in_repo="transport.bin",
@@ -254,7 +315,9 @@ def test_same_payload_upload_to_distinct_repos(
         commit_message="compat upload transport",
     )
     assert commit.oid
-    harness.assert_upload_transport(melt, before)
+    harness.assert_upload_transport(melt, source_receipts)
+    for old, new in zip(source_receipts, harness.xet_files(melt)):
+        assert all(path.is_relative_to(target_store) for path in new - old)
 
     info = write_api.model_info(repo_id, files_metadata=True)
     siblings = {harness.sibling_name(s): s for s in info.siblings}

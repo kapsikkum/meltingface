@@ -652,7 +652,7 @@ A blob becomes claimable by a repository only when (a) that repository redeemed 
 upload URL for it — the URL's HMAC binds the repository UUID, so a URL minted for repo A can
 never store a blob for repo B — (b) the repository already references the blob in
 `repo_lfs_refs`, or (c) the repository ingested it through the Xet CAS: a xorb is stored in
-that repository's own `{data}/xet/repos/<uuid>` tree, and `POST /xet/v1/shards` reconstructs
+that repository's own `{data}/xet/repos/<uuid>` tree, and `POST /xet/{repo_uuid}/v1/shards` reconstructs
 the blob and records a repo-scoped upload grant (§10.2). Commits (`lfsFile`), `git push`
 indexing, `resolve` and the batch download half all enforce this; knowing a private repo's
 sha256 is never enough.
@@ -802,9 +802,10 @@ if is_xet_available():
     `X-Xet-Token-Expiration`. The token is HMAC-signed and bound to the repository UUID,
     the revision (branch or PR only; `None` is accepted for `create_pr=1`) and `write`
     scope. Mirrors refuse it with `403`; a disabled server answers `404`.
-  * The CAS routes are `POST|HEAD /xet/v1/xorbs/{prefix}/{hash}`,
-    `POST /xet/v1/shards` and `POST /xet/v1/telemetry`. Grants, chunk probes and
-    `POST /xet/v2/shards` answer `404` so the 1.8.x client takes the direct v1 path; a
+  * `casUrl` is `{public_url}/xet/{repo_uuid}` so native clients keep separate local shard
+    caches for separate repos. `POST|HEAD {casUrl}/v1/xorbs/{prefix}/{hash}`,
+    `POST {casUrl}/v1/shards` and `POST {casUrl}/v1/telemetry` require a matching write token.
+    Grants, chunk probes and `POST {casUrl}/v2/shards` answer `404` so the client takes the direct v1 path; a
     `5xx` would be retried, so client-caused rejections are `400`/`401`/`403`/`413`.
   * Xorbs are stored per repository (`{data}/xet/repos/<uuid>/xorbs`), and shard
     reconstruction reads only that repository's store, then records a repo-scoped upload
@@ -890,7 +891,7 @@ for V2; V0/V1 additionally need the items marked in §13.
 | `/api/{t}/{repo}/commit/{rev}` | POST (ndjson) | M3 | 5 keys; `parentCommit`; `create_pr=1`; `commitUrl` with `/commit/`, `commitOid`, `pullRequestUrl` matching `/discussions/<n>`; accept many fast-forward commits (V2 pipeline) |
 | `/api/{t}/{repo}/xet-write-token/{rev}[?create_pr=1]` | GET | M3 | JSON `{accessToken, casUrl, exp}` + `X-Xet-Cas-Url` / `X-Xet-Access-Token` / `X-Xet-Token-Expiration`; HMAC token bound to repo UUID + branch/PR + write scope; `403` for mirrors, `404` when disabled |
 | `/api/{t}/{repo}/xet-read-token/{rev}` | GET | — | **404**; downloads never switch to Xet, so a read token is never needed |
-| `/xet/v1/xorbs/{prefix}/{hash}`, `/xet/v1/shards`, `/xet/v1/telemetry` | POST, HEAD | M3 | native Xet CAS ingest: v1 only, repo-scoped stores, grant/chunk probes and `/xet/v2/shards` answer `404`; never emit `X-Xet-Hash` on `resolve` |
+| `/xet/{repo_uuid}/v1/xorbs/{prefix}/{hash}`, `/xet/{repo_uuid}/v1/shards`, `/xet/{repo_uuid}/v1/telemetry` | POST, HEAD | M3 | native Xet CAS ingest: v1 only, repo-scoped URL, token and store; grant/chunk probes and v2 shards answer `404`; never emit `X-Xet-Hash` on `resolve` |
 | `GET /api/models/{repo}/safetensors-metadata/{path}` | GET | optional | only if `get_safetensors_metadata` must work; returns `{parameters, total}` style metadata |
 | `/api/buckets/...`, `/buckets/{id}/resolve/...` | — | non-goal | V2 bucket API (`X-File-Mode`, xet-based); do not implement |
 
