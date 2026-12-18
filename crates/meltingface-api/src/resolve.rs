@@ -17,6 +17,7 @@ use http::{HeaderMap, Method, StatusCode};
 use meltingface_auth::{Action, Actor};
 use meltingface_core::{HfError, RepoId, RepoType, Revision};
 use meltingface_git::EntryKind;
+use meltingface_store::StoreError;
 use tokio_util::io::ReaderStream;
 
 use crate::error::{header_value, ApiError, X_REPO_COMMIT};
@@ -270,38 +271,39 @@ async fn resolve(
 
     if let Some(pointer) = &entry.lfs {
         let oid = pointer.oid();
-        if !state
-            .hub
-            .store
-            .exists(oid)
-            .await
-            .map_err(|err| ApiError::new(HfError::Internal(anyhow::anyhow!(err))))?
-        {
-            return Err(ApiError::new(HfError::EntryNotFound)
-                .with_commit(commit)
-                .with_message(format!(
-                    "LFS object {} is not mirrored on this server",
-                    oid.as_str()
-                )));
-        }
-
         // The blob store is shared between repositories: serving any blob whose
         // oid appears in a tree would leak private objects across repos. Only a
         // repository that uploaded the object (repo-scoped grant) or references
         // it may serve it.
-        match state.hub.blob_claimable(&repo.id, oid).await {
-            Ok(true) => {}
-            _ => {
-                return Err(ApiError::new(HfError::EntryNotFound)
-                    .with_commit(commit)
-                    .with_message(format!(
-                        "LFS object {} is not available in this repository",
-                        oid.as_str()
-                    )))
-            }
+        if !state
+            .hub
+            .blob_claimable(&repo.id, oid)
+            .await
+            .map_err(|err| ApiError::new(err).with_commit(commit.clone()))?
+        {
+            return Err(ApiError::new(HfError::EntryNotFound)
+                .with_commit(commit)
+                .with_message(format!(
+                    "LFS object {oid} is not available in this repository"
+                )));
         }
 
         let size = pointer.size();
+        let store_failure = |err| match err {
+            StoreError::NotFound(_) => ApiError::new(HfError::EntryNotFound)
+                .with_commit(commit.clone())
+                .with_message(format!("LFS object {oid} is not mirrored on this server")),
+            err => {
+                ApiError::new(HfError::Internal(anyhow::anyhow!(err))).with_commit(commit.clone())
+            }
+        };
+        let stored = state.hub.store.size(oid).await.map_err(store_failure)?;
+        if stored != size {
+            return Err(store_failure(StoreError::SizeMismatch {
+                expected: size,
+                actual: stored,
+            }));
+        }
         let plan = match plan_range(size, range) {
             Ok(plan) => plan,
             Err(RangeUnsatisfiable) => return Ok(range_not_satisfiable(&commit, size)),
@@ -336,7 +338,7 @@ async fn resolve(
                 .store
                 .open_range(oid, plan.start(), Some(plan.length()))
                 .await
-                .map_err(|err| ApiError::new(HfError::Internal(anyhow::anyhow!(err))))?;
+                .map_err(store_failure)?;
             Body::from_stream(ReaderStream::with_capacity(reader, STREAM_BUFFER))
         };
         return Ok(respond(plan.status(), response_headers, body));

@@ -9,12 +9,17 @@ async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true
 hex.workspace = true
+object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+reqwest = { version = "0.13.5", default-features = false }
 serde.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-uuid.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url = "2.5.9"
 
 [dev-dependencies]
+axum.workspace = true
 proptest.workspace = true
-tempfile.workspace = true

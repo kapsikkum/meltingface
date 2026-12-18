@@ -55,12 +55,12 @@ use meltingface_mirror::{
     MirrorError, MirrorFilter, RepoInfo, RetryPolicy, SyncPlan, UpstreamClient, UpstreamConfig,
     STAGING_HEADS, STAGING_PREFIX, STAGING_TAGS,
 };
-use meltingface_store::{LfsPointer, Oid};
+use meltingface_store::{LfsPointer, Oid, StoreError};
 use secrecy::SecretString;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::error::db_error;
+use crate::error::{db_error, store_error};
 use crate::hub::Hub;
 
 /// Job kind of a mirror sync.
@@ -873,14 +873,16 @@ async fn sync_mirror(
     // published. This is the completeness gate, not a best-effort check.
     let mut missing_objects = Vec::new();
     for object in &plan.wanted {
-        if !hub.blob_exists(&object.oid).await? {
-            missing_objects.push(object.oid.to_string());
+        match hub.store.size(&object.oid).await {
+            Ok(size) if size == object.size => {}
+            Ok(_) | Err(StoreError::NotFound(_)) => missing_objects.push(object.oid.to_string()),
+            Err(err) => return Err(store_error(err)),
         }
     }
     if !missing_objects.is_empty() {
         missing_objects.sort();
         return Err(HfError::Internal(anyhow::anyhow!(
-            "refusing to publish mirror {}: {} LFS object(s) still missing: {}",
+            "refusing to publish mirror {}: {} LFS object(s) missing or wrong-sized: {}",
             mirror.id,
             missing_objects.len(),
             missing_objects.join(", ")
@@ -1040,13 +1042,17 @@ async fn staged_download_plan(
             }
             continue;
         }
-        if hub.blob_exists(pointer.oid()).await? {
-            if hub.blob_size(pointer.oid()).await? != size {
-                return Err(HfError::Conflict(
-                    "A local LFS object has a different size than the selected pointer.".into(),
-                ));
+        match hub.store.size(pointer.oid()).await {
+            Ok(stored) if stored == size => {
+                present.insert(pointer.oid().clone());
             }
-            present.insert(pointer.oid().clone());
+            Ok(_) => {
+                return Err(HfError::Conflict(
+                    "A stored LFS object has a different size than the selected pointer.".into(),
+                ))
+            }
+            Err(StoreError::NotFound(_)) => {}
+            Err(err) => return Err(store_error(err)),
         }
     }
     let pointers = pointers
@@ -1076,8 +1082,10 @@ async fn local_tree_complete(hub: &Hub, repo_path: &Path, rev: &str) -> Result<b
     match git.lfs_pointers_at(rev).await {
         Ok(pointers) => {
             for (_, pointer) in pointers {
-                if !hub.blob_exists(pointer.oid()).await? {
-                    return Ok(false);
+                match hub.store.size(pointer.oid()).await {
+                    Ok(stored) if stored == pointer.size() => {}
+                    Ok(_) | Err(StoreError::NotFound(_)) => return Ok(false),
+                    Err(err) => return Err(store_error(err)),
                 }
             }
             Ok(true)

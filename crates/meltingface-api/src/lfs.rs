@@ -376,7 +376,10 @@ async fn download_entries(
                     outcome: BatchOutcome::Download { href, size },
                 });
             }
-            Err(_) => entries.push(failure(object, 404, "Object does not exist")),
+            Err(StoreError::NotFound(_)) => {
+                entries.push(failure(object, 404, "Object does not exist"))
+            }
+            Err(_) => entries.push(failure(object, 503, "Object store unavailable")),
         }
     }
     Ok(entries)
@@ -406,30 +409,41 @@ async fn upload_entries(state: &AppState, repo: &Repo, objects: &[BatchObject]) 
             continue;
         }
         match state.hub.blob_claimable(&repo.id, &oid).await {
-            Ok(true) => {
-                let size = state.hub.store.size(&oid).await.unwrap_or(declared);
-                entries.push(BatchEntry {
-                    oid: object.oid.clone(),
-                    outcome: BatchOutcome::Present { size },
-                });
-            }
-            Ok(false) => {
-                let (upload_href, verify_href) = upload_urls(state, repo, &oid, declared);
-                entries.push(BatchEntry {
-                    oid: object.oid.clone(),
-                    outcome: BatchOutcome::Upload {
-                        upload_href,
-                        verify_href,
-                        size: declared,
-                        expires_in: UPLOAD_URL_LIFETIME_SECS,
-                    },
-                });
-            }
+            Ok(true) => match state.hub.store.size(&oid).await {
+                Ok(size) if size == declared => {
+                    entries.push(BatchEntry {
+                        oid: object.oid.clone(),
+                        outcome: BatchOutcome::Present { size },
+                    });
+                    continue;
+                }
+                Ok(_) => {
+                    entries.push(failure(object, 422, "Object does not match declared size"));
+                    continue;
+                }
+                Err(StoreError::NotFound(_)) => {}
+                Err(_) => {
+                    entries.push(failure(object, 503, "Object store unavailable"));
+                    continue;
+                }
+            },
+            Ok(false) => {}
             Err(err) => {
                 tracing::error!(oid = %oid, error = %err, "could not check the blob store");
                 entries.push(failure(object, 500, "Object store unavailable"));
+                continue;
             }
         }
+        let (upload_href, verify_href) = upload_urls(state, repo, &oid, declared);
+        entries.push(BatchEntry {
+            oid: object.oid.clone(),
+            outcome: BatchOutcome::Upload {
+                upload_href,
+                verify_href,
+                size: declared,
+                expires_in: UPLOAD_URL_LIFETIME_SECS,
+            },
+        });
     }
     entries
 }
@@ -636,7 +650,8 @@ pub async fn verify(state: &AppState, oid: &str, query: Option<&str>, body: Body
             StatusCode::NOT_FOUND,
             "the stored object does not match the declared size",
         ),
-        Err(_) => lfs_error(StatusCode::NOT_FOUND, "Object does not exist"),
+        Err(StoreError::NotFound(_)) => lfs_error(StatusCode::NOT_FOUND, "Object does not exist"),
+        Err(_) => lfs_error(StatusCode::SERVICE_UNAVAILABLE, "Object store unavailable"),
     }
 }
 
@@ -731,7 +746,10 @@ pub async fn object(
 
     let size = match state.hub.store.size(&oid).await {
         Ok(size) => size,
-        Err(_) => return lfs_error(StatusCode::NOT_FOUND, "Object does not exist"),
+        Err(StoreError::NotFound(_)) => {
+            return lfs_error(StatusCode::NOT_FOUND, "Object does not exist")
+        }
+        Err(_) => return lfs_error(StatusCode::SERVICE_UNAVAILABLE, "Object store unavailable"),
     };
 
     let range = headers
@@ -771,7 +789,12 @@ pub async fn object(
             .await
         {
             Ok(reader) => Body::from_stream(ReaderStream::with_capacity(reader, STREAM_BUFFER)),
-            Err(_) => return lfs_error(StatusCode::NOT_FOUND, "Object does not exist"),
+            Err(StoreError::NotFound(_)) => {
+                return lfs_error(StatusCode::NOT_FOUND, "Object does not exist")
+            }
+            Err(_) => {
+                return lfs_error(StatusCode::SERVICE_UNAVAILABLE, "Object store unavailable")
+            }
         }
     };
 

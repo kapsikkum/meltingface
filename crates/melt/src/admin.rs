@@ -215,8 +215,9 @@ pub async fn run(args: AdminArgs) -> anyhow::Result<()> {
 
 /// Open the hub for `data_dir`, creating the layout and running migrations.
 async fn open(data_dir: &Path) -> anyhow::Result<Hub> {
-    let mut config =
-        Config::load(None).map_err(|err| anyhow::anyhow!("loading configuration: {err}"))?;
+    let path = std::env::var_os("MELT_CONFIG").map(PathBuf::from);
+    let mut config = Config::load(path.as_deref())
+        .map_err(|err| anyhow::anyhow!("loading configuration: {err}"))?;
     config.data_dir = data_dir.to_owned();
     Hub::open(&config)
         .await

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use meltingface_api::AppState;
 use meltingface_auth::AuthConfig;
-use meltingface_core::{Config, RepoId, RepoType};
+use meltingface_core::{Config, RepoId, RepoType, S3Config};
 use meltingface_service::{push_check::PushHook, users, Hub};
 use sha2::{Digest, Sha256};
 
@@ -49,9 +49,21 @@ impl Server {
     }
 
     async fn start_with_import(source: Option<&Path>) -> Self {
+        Self::start_with_backend(source, None).await
+    }
+
+    async fn start_with_backend(source: Option<&Path>, s3_addr: Option<SocketAddr>) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = Config {
             data_dir: dir.path().join("data"),
+            lfs_s3: s3_addr.map(|addr| S3Config {
+                bucket: "melt-test".to_owned(),
+                region: "us-east-1".to_owned(),
+                prefix: format!("push/{}", dir.path().file_name().unwrap().to_str().unwrap()),
+                endpoint: Some(format!("http://{addr}")),
+                allow_http: true,
+                virtual_hosted_style: false,
+            }),
             ..Config::default()
         };
         let hub = Arc::new(Hub::open(&config).await.expect("open hub"));
@@ -77,7 +89,7 @@ impl Server {
             .expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let base = format!("http://{addr}");
-        let hook = PushHook::install(PathBuf::from(env!("CARGO_BIN_EXE_melt")))
+        let hook = PushHook::install(PathBuf::from(env!("CARGO_BIN_EXE_melt")), hub.store.clone())
             .await
             .expect("install push hook");
         let state = Arc::new(
@@ -468,7 +480,32 @@ async fn intermediate_commits_are_validated_too() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_blob_uploaded_by_another_repository_cannot_be_claimed() {
-    let server = Server::start().await;
+    exercise_repo_isolation(Server::start().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable loopback S3-compatible service; see docs/storage.md"]
+async fn s3_push_upload_download_and_repo_isolation() {
+    let addr: SocketAddr = std::env::var("MELTFACE_TEST_S3_ADDR")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(addr.ip().is_loopback());
+    assert!(std::env::var("AWS_ACCESS_KEY_ID").is_ok_and(|s| s == "melt-test-key"));
+    assert!(std::env::var("AWS_SECRET_ACCESS_KEY").is_ok_and(|s| s == "melt-test-secret"));
+    assert!(std::env::var_os("AWS_SESSION_TOKEN").is_none());
+    let server = Server::start_with_backend(None, Some(addr)).await;
+    assert!(server.hub.data_dir().join(".lfs-s3").is_file());
+    assert!(!server.hub.data_dir().join("blobs").exists());
+    let mut wrong = server.hub.cfg.clone();
+    wrong.lfs_s3.as_mut().unwrap().prefix.push_str("-other");
+    assert!(Hub::open(&wrong).await.is_err());
+    wrong.lfs_s3 = None;
+    assert!(Hub::open(&wrong).await.is_err());
+    exercise_repo_isolation(server).await;
+}
+
+async fn exercise_repo_isolation(server: Server) {
     let first = server.create_repo("acme/first").await;
     let second = server.create_repo("acme/second").await;
 
@@ -504,6 +541,58 @@ async fn a_blob_uploaded_by_another_repository_cannot_be_claimed() {
         .repo_references_lfs_oid(&second.uuid, &oid)
         .await
         .expect("ref lookup"));
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let resolve = format!("{}/acme/second/resolve/main/weights.bin", server.base);
+    let response = client
+        .head(&resolve)
+        .bearer_auth(&server.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()["content-length"].to_str().unwrap(),
+        payload.len().to_string()
+    );
+    assert_eq!(
+        response.headers()["etag"].to_str().unwrap(),
+        format!("\"{oid}\"")
+    );
+    let response = client
+        .get(&resolve)
+        .bearer_auth(&server.token)
+        .header("Range", "bytes=-19")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 206);
+    assert_eq!(
+        response.bytes().await.unwrap().as_ref(),
+        &payload[payload.len() - 19..]
+    );
+    let response = client
+        .get(&resolve)
+        .bearer_auth(&server.token)
+        .header("Range", "bytes=999999-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 416);
+    let download = format!("{}/acme/second.git/lfs/objects/{oid}", server.base);
+    let response = client
+        .get(download)
+        .bearer_auth(&server.token)
+        .header("Range", "bytes=2-5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 206);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), &payload[2..6]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

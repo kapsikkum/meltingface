@@ -14,11 +14,11 @@ use std::process::Stdio;
 use meltingface_core::{HfError, RepoId, RepoType};
 use meltingface_db::{NewRepo, Repo};
 use meltingface_git::GitRepo;
-use meltingface_store::{ByteStream, Oid};
+use meltingface_store::{ByteStream, Oid, StoreError};
 use tokio::process::Command;
 use tokio_util::io::ReaderStream;
 
-use crate::error::db_error;
+use crate::error::{db_error, store_error};
 use crate::hub::Hub;
 
 /// Read/write buffer for LFS ingest and resolve streaming.
@@ -117,8 +117,17 @@ impl Hub {
 
         let mut missing = Vec::new();
         for (oid, (size, path)) in &live {
-            if !self.blob_exists(oid).await? {
-                missing.push(format!("{oid} ({path}, {size} bytes)"));
+            match self.store.size(oid).await {
+                Ok(stored) if stored == *size => {}
+                Ok(stored) => {
+                    return Err(HfError::BadRequest(format!(
+                        "LFS object {oid} ({path}) has {stored} stored bytes, expected {size}"
+                    )))
+                }
+                Err(StoreError::NotFound(_)) => {
+                    missing.push(format!("{oid} ({path}, {size} bytes)"))
+                }
+                Err(err) => return Err(store_error(err)),
             }
         }
         if !missing.is_empty() {

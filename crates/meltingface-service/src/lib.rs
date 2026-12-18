@@ -19,6 +19,7 @@ mod push;
 pub mod push_check;
 pub mod repo_admin;
 pub mod secret;
+pub mod storage_backend;
 mod storage_path;
 pub mod users;
 pub mod watches;

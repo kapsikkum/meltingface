@@ -63,6 +63,7 @@ pub async fn backup_data_dir(source: &Path, destination: &Path) -> Result<Backup
 
 async fn backup(source: &Path, destination: &Path) -> anyhow::Result<BackupManifest> {
     let (source, destination) = check_locations(source, destination)?;
+    crate::storage_backend::require_local(&source, None)?;
     let db = source.join(DB_FILE);
     paths::offline_database(&db)?;
     let secret = read_secret(&source.join(SECRET_FILE))?;
@@ -124,6 +125,7 @@ async fn restore(
     verify_blobs: bool,
 ) -> anyhow::Result<RestoreReport> {
     let (source, destination) = check_locations(source, destination)?;
+    crate::storage_backend::require_local(&source, None)?;
     let manifest_path = source.join(MANIFEST_NAME);
     anyhow::ensure!(
         paths::regular(&manifest_path)?.len() <= 64 * 1024,

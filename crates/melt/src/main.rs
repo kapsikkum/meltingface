@@ -86,6 +86,9 @@ struct ServeArgs {
 
 #[derive(Debug, Args)]
 struct ImportArgs {
+    /// Server TOML, including LFS backend configuration.
+    #[arg(long, env = "MELT_CONFIG")]
+    config: Option<PathBuf>,
     /// Data directory of the target server.
     #[arg(long)]
     data_dir: PathBuf,
@@ -173,9 +176,12 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         .public_url
         .clone()
         .unwrap_or_else(|| format!("http://{}", config.listen));
-    let push_hook = meltingface_service::push_check::PushHook::install(std::env::current_exe()?)
-        .await
-        .context("installing the pre-receive hook")?;
+    let push_hook = meltingface_service::push_check::PushHook::install(
+        std::env::current_exe()?,
+        hub.store.clone(),
+    )
+    .await
+    .context("installing the pre-receive hook")?;
     let state = Arc::new(
         AppState::new(hub.clone(), public_url, AuthConfig::default()).with_push_hook(push_hook),
     );
@@ -234,8 +240,8 @@ async fn import(args: ImportArgs) -> anyhow::Result<()> {
 
     // Import talks to the SQLite database directly (WAL keeps a concurrently
     // running `melt serve` safe); it never needs the HTTP listener.
-    let mut config =
-        Config::load(None).map_err(|err| anyhow::anyhow!("loading configuration: {err}"))?;
+    let mut config = Config::load(args.config.as_deref())
+        .map_err(|err| anyhow::anyhow!("loading configuration: {err}"))?;
     config.data_dir = args.data_dir.clone();
     let hub = Hub::open(&config)
         .await

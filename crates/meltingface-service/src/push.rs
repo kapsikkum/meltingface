@@ -126,7 +126,7 @@ impl Hub {
             let Ok(size) = i64::try_from(pointer.size()) else {
                 continue;
             };
-            if !valid_pointer(&self.db, self.data_dir(), &repo.id, &pointer, now).await? {
+            if !valid_pointer(&self.db, self.store.as_ref(), &repo.id, &pointer, now).await? {
                 tracing::warn!(repo = %repo.id, %oid, "pushed LFS object no longer claimable");
                 continue;
             }

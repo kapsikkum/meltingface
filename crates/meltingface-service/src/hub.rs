@@ -1,13 +1,12 @@
 //! The [`Hub`]: database, blob store, configuration, and bare git repos.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use meltingface_auth::{authorize_or_hf, can_create_in, is_reserved, Action, Actor};
 use meltingface_core::{Config, HfError, RepoId, RepoType};
 use meltingface_db::{CardMeta, Db, DbError, NewRepo, Repo};
 use meltingface_git::{EntryKind, GitRepo};
-use meltingface_store::{DynBlobStore, FsBlobStore};
+use meltingface_store::DynBlobStore;
 
 use crate::card::{parse_card, MAX_README_BYTES};
 use crate::error::{db_error, store_error};
@@ -44,6 +43,7 @@ impl Hub {
         tokio::fs::create_dir_all(&cfg.data_dir)
             .await
             .map_err(|err| HfError::Internal(anyhow::anyhow!(err)))?;
+        let store = crate::storage_backend::open(cfg).await?;
         let repos_root = cfg.data_dir.join("repos");
         tokio::fs::create_dir_all(&repos_root)
             .await
@@ -62,13 +62,6 @@ impl Hub {
         let db = Db::connect(&cfg.database_url())
             .await
             .map_err(|err| HfError::Internal(anyhow::anyhow!("opening database: {err}")))?;
-        // `FsBlobStore` roots at the data dir: it writes `blobs/sha256/...` and
-        // stages uploads in `tmp/`, exactly as plan §3.2 describes.
-        let store: DynBlobStore = Arc::new(
-            FsBlobStore::new(cfg.data_dir.clone())
-                .await
-                .map_err(|err| HfError::Internal(anyhow::anyhow!("opening blob store: {err}")))?,
-        );
         Ok(Self {
             db,
             store,
@@ -332,7 +325,7 @@ impl Hub {
             .map_err(db_error)
     }
 
-    /// Path of the blob store root (diagnostics and the CLI).
+    /// Local root for Git, staging, database and Xet files.
     pub fn data_dir(&self) -> &Path {
         &self.cfg.data_dir
     }

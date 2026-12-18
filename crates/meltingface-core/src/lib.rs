@@ -8,6 +8,6 @@ pub mod config;
 pub mod error;
 pub mod repo;
 
-pub use config::Config;
+pub use config::{Config, S3Config};
 pub use error::HfError;
 pub use repo::{InvalidRepoId, RepoId, RepoType, Revision};

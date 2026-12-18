@@ -163,9 +163,14 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
         .unwrap()
         .lfs
         .unwrap();
-    let file = upstream.store.path(abc.oid());
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(file, b"abc").unwrap();
+    upstream
+        .store
+        .put_stream(
+            Some((abc.oid().clone(), 3)),
+            meltingface_store::read_stream(&b"abc"[..], 3),
+        )
+        .await
+        .unwrap();
     upstream.db.upsert_lfs_object(ABC, 3).await.unwrap();
     upstream.db.mark_lfs_ref(&source.id, ABC).await.unwrap();
 
@@ -242,9 +247,13 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
         .await
         .unwrap(),
     );
-    let cache_path = hub.store.path(cached.oid());
-    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    std::fs::write(&cache_path, b"hello").unwrap();
+    hub.store
+        .put_stream(
+            Some((cached.oid().clone(), 5)),
+            meltingface_store::read_stream(&b"hello"[..], 5),
+        )
+        .await
+        .unwrap();
     users::create_user(&hub, "root-user", None, PASSWORD, true)
         .await
         .unwrap();

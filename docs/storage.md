@@ -1,5 +1,10 @@
 # Storage integrity and offline recovery
 
+The offline tools in this guide support **local LFS storage only**. The server
+can instead use a private S3-compatible bucket for LFS bytes. In that mode,
+`fsck`, `gc`, `backup`, and `restore` fail before issuing a local-only report or
+creating an incomplete snapshot. See [S3 LFS storage](#s3-lfs-storage).
+
 Stop the HTTP service, mirror workers, and any `melt import`, `melt mirror`,
 admin, or direct Git/SQLite writers before running these commands. Keep writers
 stopped until the command finishes. Use the same database and data directory
@@ -16,6 +21,94 @@ sidecars. The checks reject symlinks and unsupported Git layouts (including
 object alternates). Use real directory paths, not symlink aliases. Neither the
 path checks nor `--offline` replace quiescing writers; do not run with another
 process able to substitute paths during the scan.
+
+## S3 LFS storage
+
+Local LFS storage is the default. For S3, provision a private bucket and a
+prefix dedicated to this instance. Enable a bucket lifecycle rule to **abort
+incomplete multipart uploads** after a period longer than your longest expected
+upload (for example seven days). Do not expire live objects in this prefix.
+The app attempts abort on errors and cancellation, but cannot do so after a
+crash or when an initiation response is lost. Use HTTPS in production.
+
+Put only non-secret settings in the service's TOML:
+
+```toml
+[lfs_s3]
+bucket = "model-artifacts"
+region = "us-east-1"
+prefix = "meltingface-prod"
+endpoint = "https://s3.example.internal"
+# Omit endpoint for AWS S3. Set virtual_hosted_style = true if your
+# endpoint requires bucket-as-host addressing and include the bucket name
+# in the endpoint hostname in that case. Path style is the default.
+```
+
+Use an environment injection mechanism for `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY` and, if needed, `AWS_SESSION_TOKEN`. Do not put these
+values in TOML, `services.meltingface.settings`, deployment arguments, or Git.
+For NixOS, inject them with `services.meltingface.environmentFile` from your
+secret manager outside the Nix store. The process reads explicit credentials,
+not credential files or IAM metadata. Restart to rotate credentials. The
+non-secret config can also be injected with `MELT_LFS_S3__BUCKET`,
+`MELT_LFS_S3__REGION`, `MELT_LFS_S3__PREFIX`, `MELT_LFS_S3__ENDPOINT`, etc.
+When running `import`, `mirror` or `admin` against this data directory, pass the
+same `MELT_CONFIG` and credential environment to the CLI.
+
+The identity needs object `GetObject` and `PutObject` (including multipart),
+`AbortMultipartUpload`, and bucket listing that permits missing-key HEADs to
+return `404`, not `403`. Scope object permissions to the dedicated prefix.
+The production server does not need `DeleteObject`; the disposable parity
+fixture exercises deletion explicitly. The endpoint must support path- or
+host-style SigV4, conditional `PutObject` (`If-None-Match: *`), ranged GETs,
+and atomic multipart completion. The hub serves downloads itself; it never
+returns bucket URLs or S3 credentials to clients. Repo authorization and
+logical LFS references work the same way as for local storage.
+
+Use a fresh data directory: enabling S3 does not migrate local blobs. Keep
+`.lfs-s3` with the data directory; it binds the data to the selected S3
+namespace and makes offline tools fail closed even when the server config is
+missing. Do not delete it to switch storage backends. Git repositories, SQLite,
+Xet CAS/metadata and all upload and mirror staging stay local. LFS uploads
+are staged locally and checked against the declared SHA-256 and size before
+S3 writes begin. Allow disk for concurrent staging, including both the mirror
+download and verified staging file. SDK requests are retried with a bounded
+budget; after a download has started, clients can resume via HTTP ranges.
+
+Do not use the local backup drill for remote storage. For a separate operator
+recovery workflow, stop all writers and pair a protected copy of the local
+state (including `.lfs-s3`, database, Git, Xet and signing key) with a protected
+snapshot of the dedicated bucket prefix. A coordinated S3 backup, restore and
+integrity verifier is not provided by `melt`; validate your operator workflow
+before using S3 for production data. Keep the prefix private and do not modify
+or upload objects behind the server's back. Dedupe trusts objects already
+published by a verified writer and checks their stored size, not their full
+hash on each reuse. The deployment model remains single-server.
+
+### Local S3 parity fixture
+
+Run from the repository root. Use a disposable local service and dummy keys
+only. The tests refuse endpoints that do not point at loopback.
+
+```sh
+docker run --rm -d --name melt-s3-fixture -p 127.0.0.1:19090:9000 \
+  -e MINIO_ROOT_USER=melt-test-key -e MINIO_ROOT_PASSWORD=melt-test-secret \
+  quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z server /data
+export MELTFACE_TEST_S3_ADDR=127.0.0.1:19090
+export AWS_ACCESS_KEY_ID=melt-test-key AWS_SECRET_ACCESS_KEY=melt-test-secret
+export AWS_DEFAULT_REGION=us-east-1
+unset AWS_SESSION_TOKEN
+curl --fail --retry 10 --retry-connrefused http://127.0.0.1:19090/minio/health/ready
+aws --endpoint-url http://127.0.0.1:19090 s3api create-bucket --bucket melt-test
+nix develop -c cargo test --locked -p meltingface-store --test backend_parity
+nix develop -c cargo test --locked -p meltingface-store --test backend_parity s3_parity -- --ignored --exact
+nix develop -c cargo test --locked -p melt --test push_guard s3_push_upload_download_and_repo_isolation -- --ignored --exact
+docker stop melt-s3-fixture
+unset MELTFACE_TEST_S3_ADDR AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION
+```
+
+Run those exports in a disposable shell so they cannot replace production
+credentials. Container data is discarded when the fixture stops.
 
 ## Inspect storage
 

@@ -9,16 +9,23 @@ use meltingface_core::HfError;
 use meltingface_db::{Db, Repo};
 use meltingface_git::scan::{self, Baseline, ObjectEnvironment};
 use meltingface_git::smart_http::{PushGuardSpec, PRE_RECEIVE_HOOK};
-use meltingface_store::{FsBlobStore, LfsPointer};
+use meltingface_store::{BlobStore, DynBlobStore, LfsPointer, Oid, StoreError};
 use tokio::io::AsyncReadExt as _;
+#[cfg(unix)]
+use tokio::{
+    io::AsyncWriteExt as _,
+    net::{UnixListener, UnixStream},
+    task::JoinHandle,
+};
 
-use crate::error::db_error;
+use crate::error::{db_error, store_error};
 use crate::Hub;
 
 const HOOK_EXE_ENV: &str = "MELT_PUSH_HOOK_EXE";
 const SERVER_CWD_ENV: &str = "MELT_PUSH_SERVER_CWD";
 const REPO_ID_ENV: &str = "MELT_PUSH_REPO_ID";
-const DATA_DIR_ENV: &str = "MELT_PUSH_DATA_DIR";
+const SOCKET_ENV: &str = "MELT_PUSH_STORE_SOCKET";
+const SOCKET: &str = "blob-meta";
 const DB_URL_ENV: &str = "MELT_PUSH_DB_URL";
 const ZERO: &str = "0000000000000000000000000000000000000000";
 const MAX_UPDATES: usize = 4096;
@@ -35,13 +42,15 @@ pub struct PushHook {
     dir: PathBuf,
     executable: PathBuf,
     server_cwd: PathBuf,
+    #[cfg(unix)]
+    metadata_task: JoinHandle<()>,
 }
 
 impl PushHook {
     /// Install and probe the fixed hook. Git otherwise silently skips absent or
     /// non-executable hooks, including hooks on a noexec mount.
     #[cfg(unix)]
-    pub async fn install(executable: PathBuf) -> Result<Self, HfError> {
+    pub async fn install(executable: PathBuf, store: DynBlobStore) -> Result<Self, HfError> {
         use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
         let server_cwd = std::env::current_dir()?;
@@ -50,10 +59,18 @@ impl PushHook {
             .join(std::env::temp_dir())
             .join(format!("melt-hooks-{}", uuid::Uuid::new_v4()));
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let listener = match UnixListener::bind(dir.join(SOCKET)) {
+            Ok(listener) => listener,
+            Err(err) => {
+                let _ = std::fs::remove_dir(&dir);
+                return Err(err.into());
+            }
+        };
         let hook = Self {
             dir,
             executable,
             server_cwd,
+            metadata_task: tokio::spawn(serve_metadata(listener, store)),
         };
         let path = hook.dir.join(PRE_RECEIVE_HOOK);
         std::fs::OpenOptions::new()
@@ -98,7 +115,7 @@ impl PushHook {
     }
 
     #[cfg(not(unix))]
-    pub async fn install(_executable: PathBuf) -> Result<Self, HfError> {
+    pub async fn install(_executable: PathBuf, _store: DynBlobStore) -> Result<Self, HfError> {
         Err(HfError::Internal(anyhow::anyhow!(
             "Git push validation requires Unix"
         )))
@@ -113,10 +130,7 @@ impl PushHook {
                 (HOOK_EXE_ENV, self.executable.clone().into_os_string()),
                 (SERVER_CWD_ENV, self.server_cwd.clone().into_os_string()),
                 (REPO_ID_ENV, repo.id.clone().into()),
-                (
-                    DATA_DIR_ENV,
-                    self.server_cwd.join(hub.data_dir()).into_os_string(),
-                ),
+                (SOCKET_ENV, self.dir.join(SOCKET).into_os_string()),
                 (DB_URL_ENV, hub.cfg.database_url().into()),
             ],
         }
@@ -125,6 +139,9 @@ impl PushHook {
 
 impl Drop for PushHook {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        self.metadata_task.abort();
+        let _ = std::fs::remove_file(self.dir.join(SOCKET));
         let _ = std::fs::remove_file(self.dir.join(PRE_RECEIVE_HOOK));
         let _ = std::fs::remove_dir(&self.dir);
     }
@@ -171,11 +188,13 @@ async fn check_push() -> Result<(), HfError> {
     let url = env(DB_URL_ENV)?
         .into_string()
         .map_err(|_| invalid_input())?;
-    let root = PathBuf::from(env(DATA_DIR_ENV)?);
+    let socket = PathBuf::from(env(SOCKET_ENV)?);
     let db = Db::connect_live_read_only(&url).await.map_err(db_error)?;
     let now = meltingface_db::now();
     for pointer in &pointers {
-        if !valid_pointer(&db, &root, &repo_id, pointer, now).await? {
+        if !has_claim(&db, &repo_id, pointer, now).await?
+            || hook_size(&socket, pointer.oid()).await? != Some(pointer.size())
+        {
             return Err(HfError::BadRequest(format!(
                 "LFS object {} has not been uploaded for this repository at the declared size ({} bytes), \
                  or its stored bytes are unavailable. Check the pointer size and run `git lfs push` for this remote.",
@@ -188,7 +207,19 @@ async fn check_push() -> Result<(), HfError> {
 
 pub(crate) async fn valid_pointer(
     db: &Db,
-    root: &Path,
+    store: &dyn BlobStore,
+    repo_id: &str,
+    pointer: &LfsPointer,
+    now: i64,
+) -> Result<bool, HfError> {
+    if !has_claim(db, repo_id, pointer, now).await? {
+        return Ok(false);
+    }
+    Ok(blob_size(store, pointer.oid()).await? == Some(pointer.size()))
+}
+
+async fn has_claim(
+    db: &Db,
     repo_id: &str,
     pointer: &LfsPointer,
     now: i64,
@@ -198,18 +229,75 @@ pub(crate) async fn valid_pointer(
     };
     let oid = pointer.oid();
     // Make a missing object and an object owned by another repo indistinguishable.
-    if !db
-        .push_lfs_claim(repo_id, oid.as_str(), size, now)
+    db.push_lfs_claim(repo_id, oid.as_str(), size, now)
         .await
-        .map_err(db_error)?
-    {
-        return Ok(false);
+        .map_err(db_error)
+}
+
+async fn blob_size(store: &dyn BlobStore, oid: &Oid) -> Result<Option<u64>, HfError> {
+    match store.size(oid).await {
+        Ok(size) => Ok(Some(size)),
+        Err(StoreError::NotFound(_)) => Ok(None),
+        Err(err) => Err(store_error(err)),
     }
-    match tokio::fs::symlink_metadata(FsBlobStore::blob_path(root, oid)).await {
-        Ok(meta) => Ok(meta.is_file() && meta.len() == pointer.size()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err.into()),
+}
+
+// The socket is in the private 0700 hook directory. Only the hook's local
+// process can ask for metadata, and it checks its repo/size claim first.
+// One fixed-size request and reply per connection; no paths or secrets.
+#[cfg(unix)]
+async fn serve_metadata(listener: UnixListener, store: DynBlobStore) {
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
+    while let Ok(permit) = permits.clone().acquire_owned().await {
+        let Ok((mut client, _)) = listener.accept().await else {
+            break;
+        };
+        let store = store.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = tokio::time::timeout(SCAN_TIMEOUT, async {
+                let mut request = [0_u8; 64];
+                client.read_exact(&mut request).await?;
+                let oid = std::str::from_utf8(&request)
+                    .ok()
+                    .and_then(|s| Oid::from_hex(s).ok());
+                let mut reply = [0_u8; 9];
+                match oid {
+                    Some(oid) => match blob_size(store.as_ref(), &oid).await {
+                        Ok(Some(size)) => {
+                            reply[0] = 1;
+                            reply[1..].copy_from_slice(&size.to_be_bytes());
+                        }
+                        Ok(None) => {}
+                        Err(_) => reply[0] = 2,
+                    },
+                    None => reply[0] = 2,
+                }
+                client.write_all(&reply).await
+            })
+            .await;
+        });
     }
+}
+
+#[cfg(unix)]
+async fn hook_size(socket: &Path, oid: &Oid) -> Result<Option<u64>, HfError> {
+    let mut client = UnixStream::connect(socket).await?;
+    client.write_all(oid.as_str().as_bytes()).await?;
+    let mut status = [0_u8; 1];
+    let mut len = [0_u8; 8];
+    client.read_exact(&mut status).await?;
+    client.read_exact(&mut len).await?;
+    match status[0] {
+        0 => Ok(None),
+        1 => Ok(Some(u64::from_be_bytes(len))),
+        _ => Err(invalid_input()),
+    }
+}
+
+#[cfg(not(unix))]
+async fn hook_size(_socket: &Path, _oid: &Oid) -> Result<Option<u64>, HfError> {
+    Err(invalid_input())
 }
 
 fn parse_updates(input: &[u8]) -> Result<Vec<String>, HfError> {

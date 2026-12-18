@@ -29,6 +29,48 @@ fn path(path: &Path) -> &str {
 }
 
 #[test]
+fn offline_commands_refuse_remote_config_and_marked_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let dest = temp.path().join("destination");
+    let cfg = temp.path().join("s3.toml");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join(".lfs-s3"), b"fixture marker").unwrap();
+    fs::write(
+        &cfg,
+        "[lfs_s3]\nbucket = 'melt-test'\nregion = 'us-east-1'\n",
+    )
+    .unwrap();
+    let dir = path(&root);
+    let to = path(&dest);
+    for args in [
+        vec!["fsck", "--data-dir", dir, "--json"],
+        vec!["gc", "--offline", "--data-dir", dir, "--json"],
+        vec!["backup", "--data-dir", dir, "--to", to, "--json"],
+        vec!["restore", "--from", dir, "--data-dir", to, "--json"],
+    ] {
+        let out = melt(&args);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("does not support S3 LFS stores"));
+        assert!(!dest.exists());
+    }
+    fs::remove_file(root.join(".lfs-s3")).unwrap();
+    let cfg = path(&cfg);
+    for args in [
+        vec!["fsck", "--config", cfg, "--data-dir", dir],
+        vec!["gc", "--config", cfg, "--offline", "--data-dir", dir],
+        vec!["backup", "--config", cfg, "--data-dir", dir, "--to", to],
+        vec!["restore", "--config", cfg, "--from", dir, "--data-dir", to],
+    ] {
+        let out = melt(&args);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("does not support S3 LFS stores"));
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
 fn offline_backup_and_restore_cli_preserve_database_secrets_and_hashes() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
