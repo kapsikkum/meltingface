@@ -110,9 +110,15 @@ impl Hub {
             let name = id.namespace().ok_or_else(|| {
                 HfError::BadRequest("Repository must have an owner namespace.".into())
             })?;
-            let namespace = self.db.resolve_namespace(name).await.map_err(db_error)?
+            let namespace = self
+                .db
+                .resolve_namespace(name)
+                .await
+                .map_err(db_error)?
                 .ok_or_else(|| HfError::BadRequest("Owner namespace does not exist.".into()))?;
-            can_create_in(&self.db, actor, &namespace).await.map_err(|err| err.into_hf_error())?;
+            can_create_in(&self.db, actor, &namespace)
+                .await
+                .map_err(|err| err.into_hf_error())?;
         } else if let Some(namespace) = id.namespace() {
             self.ensure_namespace(namespace).await?;
         }
@@ -141,9 +147,17 @@ impl Hub {
 
     /// Change who can discover and access a repository. Write permission alone
     /// does not grant control over visibility.
-    pub async fn set_visibility(&self, actor: &Actor, repo: &Repo, private: bool) -> Result<Repo, HfError> {
+    pub async fn set_visibility(
+        &self,
+        actor: &Actor,
+        repo: &Repo,
+        private: bool,
+    ) -> Result<Repo, HfError> {
         self.authorize(actor, repo, Action::Admin).await?;
-        self.db.update_repo_settings(&repo.id, Some(private), None, None).await.map_err(db_error)
+        self.db
+            .update_repo_settings(&repo.id, Some(private), None, None)
+            .await
+            .map_err(db_error)
     }
 
     /// Create `name` as an organization namespace when it is not claimed yet.

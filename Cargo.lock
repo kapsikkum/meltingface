@@ -2788,6 +2788,7 @@ dependencies = [
  "pulldown-cmark",
  "rust-embed",
  "serde",
+ "serde_json",
  "subtle",
  "tempfile",
  "time",

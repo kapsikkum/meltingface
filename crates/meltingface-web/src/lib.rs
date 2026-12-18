@@ -19,7 +19,9 @@ use axum::Router;
 use meltingface_api::{app::ResolveSessionActor, route::Route, AppState};
 use rust_embed::RustEmbed;
 use tower::ServiceExt;
-use tower_sessions::{cookie::SameSite, service::Expiry, ExpiredDeletion, Session, SessionManagerLayer};
+use tower_sessions::{
+    cookie::SameSite, session::Expiry, ExpiredDeletion, Session, SessionManagerLayer,
+};
 use tower_sessions_sqlx_store::SqliteStore;
 
 use crate::account::{session_actor, LoginLimits};
@@ -69,17 +71,25 @@ pub async fn router(app: Arc<AppState>) -> anyhow::Result<Router> {
         .with_secure(app.public_url.to_ascii_lowercase().starts_with("https://"))
         .with_same_site(SameSite::Lax)
         .with_expiry(Expiry::OnInactivity(time::Duration::hours(24)));
-    let state = WebState { app: Arc::clone(&app), login: Arc::new(LoginLimits::default()) };
+    let state = WebState {
+        app: Arc::clone(&app),
+        login: Arc::new(LoginLimits::default()),
+    };
     let api = meltingface_api::router(app);
     let ui = Router::new()
         .fallback(dispatch)
         .layer(DefaultBodyLimit::max(FORM_LIMIT))
         .layer(sessions.clone())
         .with_state(state.clone());
-    let resolve_with_session = api.clone()
+    let resolve_with_session = api
+        .clone()
         .layer(middleware::from_fn_with_state(state, resolve_identity))
         .layer(sessions);
-    Ok(Router::new().fallback(select_lane).with_state(Lanes { ui, api, resolve_with_session }))
+    Ok(Router::new().fallback(select_lane).with_state(Lanes {
+        ui,
+        api,
+        resolve_with_session,
+    }))
 }
 
 async fn select_lane(State(lanes): State<Lanes>, mut request: Request) -> Response {
@@ -90,7 +100,11 @@ async fn select_lane(State(lanes): State<Lanes>, mut request: Request) -> Respon
             static_asset(path)
         } else {
             request.extensions_mut().insert(Arc::new(page));
-            let mut response = lanes.ui.oneshot(request).await.unwrap_or_else(|err| match err {});
+            let mut response = lanes
+                .ui
+                .oneshot(request)
+                .await
+                .unwrap_or_else(|err| match err {});
             page_headers(&mut response);
             response
         };
@@ -102,31 +116,61 @@ async fn select_lane(State(lanes): State<Lanes>, mut request: Request) -> Respon
 
     // Leave token-authenticated and cookieless API/Git traffic untouched.
     let cookie_download = !request.headers().contains_key(header::AUTHORIZATION)
-        && request.headers().get_all(header::COOKIE).iter().any(|value| {
-            value.to_str().is_ok_and(|v| v.split(';').any(|s| s.trim_start().starts_with("melt_session=")))
-        })
+        && request
+            .headers()
+            .get_all(header::COOKIE)
+            .iter()
+            .any(|value| {
+                value.to_str().is_ok_and(|v| {
+                    v.split(';')
+                        .any(|s| s.trim_start().starts_with("melt_session="))
+                })
+            })
         && (head || request.method() == Method::GET)
         && path.split('/').take(5).any(|part| part == "resolve")
         && matches!(meltingface_api::route::parse(path), Route::Resolve { .. });
-    let router = if cookie_download { lanes.resolve_with_session } else { lanes.api };
-    router.oneshot(request).await.unwrap_or_else(|err| match err {})
+    let router = if cookie_download {
+        lanes.resolve_with_session
+    } else {
+        lanes.api
+    };
+    router
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|err| match err {})
 }
 
 async fn resolve_identity(
-    State(state): State<WebState>, session: Session, mut request: Request, next: Next,
+    State(state): State<WebState>,
+    session: Session,
+    mut request: Request,
+    next: Next,
 ) -> Result<Response, WebError> {
     let actor = session_actor(&state, &session).await?;
     if !actor.is_anonymous() {
         request.extensions_mut().insert(ResolveSessionActor(actor));
     }
     let mut response = next.run(request).await;
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    response.headers_mut().append(header::VARY, HeaderValue::from_static("Cookie"));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Cookie"));
     Ok(response)
 }
 
-async fn dispatch(State(state): State<WebState>, session: Session, request: Request) -> Result<Response, WebError> {
-    let page = request.extensions().get::<Arc<Page>>().cloned().ok_or_else(WebError::not_found)?;
+async fn dispatch(
+    State(state): State<WebState>,
+    session: Session,
+    request: Request,
+) -> Result<Response, WebError> {
+    let page = request
+        .extensions()
+        .get::<Arc<Page>>()
+        .cloned()
+        .ok_or_else(WebError::not_found)?;
     let actor = session_actor(&state, &session).await?;
     let ctx = Context::new(actor, &session).await?;
     let post = request.method() == Method::POST;
@@ -151,9 +195,18 @@ async fn dispatch(State(state): State<WebState>, session: Session, request: Requ
 
 fn page_headers(response: &mut Response) {
     let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
         "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     ));
@@ -171,10 +224,16 @@ fn static_asset(path: &str) -> Response {
         "favicon.svg" => "image/svg+xml",
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    let Some(file) = Assets::get(name) else { return StatusCode::NOT_FOUND.into_response() };
-    ([
-        (header::CONTENT_TYPE, mime),
-        (header::CACHE_CONTROL, "public, max-age=3600"),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-    ], file.data.into_owned()).into_response()
+    let Some(file) = Assets::get(name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        file.data.into_owned(),
+    )
+        .into_response()
 }

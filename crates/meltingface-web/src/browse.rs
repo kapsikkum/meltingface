@@ -29,31 +29,62 @@ impl From<Repo> for RepoRow {
     fn from(repo: Repo) -> Self {
         let url = repo_url(&repo);
         let description = repo.card_json().and_then(|card| {
-            card["description"].as_str().filter(|s| !s.is_empty()).map(|s| {
-                let mut chars = s.chars();
-                let mut text: String = chars.by_ref().take(160).collect();
-                if chars.next().is_some() { text.push('…'); }
-                text
-            })
+            card["description"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let mut chars = s.chars();
+                    let mut text: String = chars.by_ref().take(160).collect();
+                    if chars.next().is_some() {
+                        text.push('…');
+                    }
+                    text
+                })
         });
-        let badges = repo.pipeline_tag.iter().chain(repo.library_name.iter())
-            .chain(repo.tag_list().iter()).take(3).cloned().collect();
+        let badges = repo
+            .pipeline_tag
+            .iter()
+            .chain(repo.library_name.iter())
+            .chain(repo.tag_list().iter())
+            .take(3)
+            .cloned()
+            .collect();
         Self {
-            url, description, badges,
+            url,
+            description,
+            badges,
             updated: date(repo.updated_at),
-            name: repo.name, owner: repo.namespace, kind: repo.repo_type,
-            private: repo.private, gated: repo.gated, disabled: repo.disabled,
+            name: repo.name,
+            owner: repo.namespace,
+            kind: repo.repo_type,
+            private: repo.private,
+            gated: repo.gated,
+            disabled: repo.disabled,
         }
     }
 }
 
 fn viewer(ctx: &Context) -> RepoViewer {
-    ctx.actor.id().map_or_else(RepoViewer::anonymous, |id| RepoViewer::user(id, ctx.actor.is_admin()))
+    ctx.actor.id().map_or_else(RepoViewer::anonymous, |id| {
+        RepoViewer::user(id, ctx.actor.is_admin())
+    })
 }
 
-async fn listings(state: &WebState, ctx: &Context, filter: RepoFilter) -> Result<Vec<RepoRow>, WebError> {
-    Ok(state.app.hub.db.list_repos(viewer(ctx), &filter).await.map_err(db_error)?
-        .into_iter().map(RepoRow::from).collect())
+async fn listings(
+    state: &WebState,
+    ctx: &Context,
+    filter: RepoFilter,
+) -> Result<Vec<RepoRow>, WebError> {
+    Ok(state
+        .app
+        .hub
+        .db
+        .list_repos(viewer(ctx), &filter)
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .map(RepoRow::from)
+        .collect())
 }
 
 #[derive(Template)]
@@ -66,15 +97,35 @@ struct Home {
 }
 
 pub(crate) async fn home(state: &WebState, ctx: Context) -> Result<Response, WebError> {
-    let recent = |kind| listings(state, &ctx, RepoFilter {
-        repo_type: Some(kind), sort: RepoSort::LastModified, limit: 6, ..RepoFilter::default()
-    });
-    let trending = listings(state, &ctx, RepoFilter {
-        sort: RepoSort::Trending, limit: 6, ..RepoFilter::default()
-    });
+    let recent = |kind| {
+        listings(
+            state,
+            &ctx,
+            RepoFilter {
+                repo_type: Some(kind),
+                sort: RepoSort::LastModified,
+                limit: 6,
+                ..RepoFilter::default()
+            },
+        )
+    };
+    let trending = listings(
+        state,
+        &ctx,
+        RepoFilter {
+            sort: RepoSort::Trending,
+            limit: 6,
+            ..RepoFilter::default()
+        },
+    );
     let (models, datasets, trending) =
         tokio::try_join!(recent(RepoType::Model), recent(RepoType::Dataset), trending)?;
-    render(Home { ctx: ctx.titled("Repository hub"), trending, models, datasets })
+    render(Home {
+        ctx: ctx.titled("Repository hub"),
+        trending,
+        models,
+        datasets,
+    })
 }
 
 #[derive(Default, Deserialize)]
@@ -98,26 +149,51 @@ struct Search {
     pager: Pager,
 }
 
-pub(crate) async fn search(state: &WebState, ctx: Context, request: Request) -> Result<Response, WebError> {
+pub(crate) async fn search(
+    state: &WebState,
+    ctx: Context,
+    request: Request,
+) -> Result<Response, WebError> {
     let mut filters: SearchQuery = query(&request)?;
     filters.q = filters.q.trim().chars().take(160).collect();
     filters.tag = filters.tag.trim().chars().take(128).collect();
     let kind = RepoType::parse(&filters.kind);
     filters.kind = kind.map(|k| k.as_str()).unwrap_or_default().to_owned();
     let page = filters.page.clamp(1, 10_000);
-    let mut repos = listings(state, &ctx, RepoFilter {
-        repo_type: kind,
-        search: Some(filters.q.clone()),
-        tags: (!filters.tag.is_empty()).then(|| filters.tag.clone()).into_iter().collect(),
-        sort: RepoSort::Relevance,
-        limit: PER_PAGE as i64 + 1,
-        offset: (i64::from(page) - 1) * PER_PAGE as i64,
-        ..RepoFilter::default()
-    }).await?;
-    let pager = Pager::new(&format!("/search?q={}&kind={}&tag={}",
-        segment(&filters.q), segment(&filters.kind), segment(&filters.tag)), page, repos.len() > PER_PAGE);
+    let mut repos = listings(
+        state,
+        &ctx,
+        RepoFilter {
+            repo_type: kind,
+            search: Some(filters.q.clone()),
+            tags: (!filters.tag.is_empty())
+                .then(|| filters.tag.clone())
+                .into_iter()
+                .collect(),
+            sort: RepoSort::Relevance,
+            limit: PER_PAGE as i64 + 1,
+            offset: (i64::from(page) - 1) * PER_PAGE as i64,
+            ..RepoFilter::default()
+        },
+    )
+    .await?;
+    let pager = Pager::new(
+        &format!(
+            "/search?q={}&kind={}&tag={}",
+            segment(&filters.q),
+            segment(&filters.kind),
+            segment(&filters.tag)
+        ),
+        page,
+        repos.len() > PER_PAGE,
+    );
     repos.truncate(PER_PAGE);
-    render(Search { ctx: ctx.titled("Search"), filters, repos, pager })
+    render(Search {
+        ctx: ctx.titled("Search"),
+        filters,
+        repos,
+        pager,
+    })
 }
 
 #[derive(Default, Deserialize)]
@@ -138,23 +214,56 @@ struct Profile {
     pager: Pager,
 }
 
-pub(crate) async fn profile(state: &WebState, ctx: Context, name: &str, request: Request) -> Result<Response, WebError> {
-    let namespace = state.app.hub.db.resolve_namespace(name).await.map_err(db_error)?.ok_or_else(WebError::not_found)?;
+pub(crate) async fn profile(
+    state: &WebState,
+    ctx: Context,
+    name: &str,
+    request: Request,
+) -> Result<Response, WebError> {
+    let namespace = state
+        .app
+        .hub
+        .db
+        .resolve_namespace(name)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(WebError::not_found)?;
     let page = query::<PageQuery>(&request)?.page.clamp(1, 10_000);
-    let mut repos = listings(state, &ctx, RepoFilter {
-        author: Some(namespace.name.clone()),
-        sort: RepoSort::LastModified,
-        limit: PER_PAGE as i64 + 1,
-        offset: (i64::from(page) - 1) * PER_PAGE as i64,
-        ..RepoFilter::default()
-    }).await?;
-    let pager = Pager::new(&format!("/users/{}", segment(&namespace.name)), page, repos.len() > PER_PAGE);
+    let mut repos = listings(
+        state,
+        &ctx,
+        RepoFilter {
+            author: Some(namespace.name.clone()),
+            sort: RepoSort::LastModified,
+            limit: PER_PAGE as i64 + 1,
+            offset: (i64::from(page) - 1) * PER_PAGE as i64,
+            ..RepoFilter::default()
+        },
+    )
+    .await?;
+    let pager = Pager::new(
+        &format!("/users/{}", segment(&namespace.name)),
+        page,
+        repos.len() > PER_PAGE,
+    );
     repos.truncate(PER_PAGE);
     render(Profile {
         ctx: ctx.titled(&namespace.name),
-        badge: namespace.name.chars().take(2).flat_map(char::to_uppercase).collect(),
-        label: if namespace.is_org() { "Organization" } else { "User" },
-        since: date(namespace.created_at), name: namespace.name, repos, pager,
+        badge: namespace
+            .name
+            .chars()
+            .take(2)
+            .flat_map(char::to_uppercase)
+            .collect(),
+        label: if namespace.is_org() {
+            "Organization"
+        } else {
+            "User"
+        },
+        since: date(namespace.created_at),
+        name: namespace.name,
+        repos,
+        pager,
     })
 }
 
@@ -168,6 +277,10 @@ impl Pager {
     pub fn new(url: &str, page: u32, has_more: bool) -> Self {
         let delimiter = if url.contains('?') { '&' } else { '?' };
         let link = |page| format!("{url}{delimiter}page={page}");
-        Self { page, next: has_more.then(|| link(page + 1)), prev: (page > 1).then(|| link(page - 1)) }
+        Self {
+            page,
+            next: has_more.then(|| link(page + 1)),
+            prev: (page > 1).then(|| link(page - 1)),
+        }
     }
 }

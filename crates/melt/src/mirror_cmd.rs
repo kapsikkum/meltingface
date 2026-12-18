@@ -20,7 +20,7 @@ pub struct MirrorArgs {
 #[derive(Debug, Subcommand)]
 enum MirrorCommand {
     /// Register an upstream mirror and queue the first sync.
-    Add(AddArgs),
+    Add(Box<AddArgs>),
     /// List configured mirrors.
     List(ListArgs),
     /// Queue a sync (or run it inline with `--wait`).
@@ -120,7 +120,7 @@ struct StatusArgs {
 /// Run one `melt mirror` subcommand.
 pub async fn run(args: MirrorArgs) -> anyhow::Result<()> {
     match args.command {
-        MirrorCommand::Add(args) => add(args).await,
+        MirrorCommand::Add(args) => add(*args).await,
         MirrorCommand::List(args) => list(args).await,
         MirrorCommand::Sync(args) => sync(args).await,
         MirrorCommand::Remove(args) => remove(args).await,
@@ -177,8 +177,8 @@ async fn list(args: ListArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     println!(
-        "{:<4} {:<9} {:<30} {:<38} {:<7} {:<11} {}",
-        "id", "state", "upstream", "local", "sched", "last sync", "last sha"
+        "{:<4} {:<9} {:<30} {:<38} {:<7} {:<11} last sha",
+        "id", "state", "upstream", "local", "sched", "last sync"
     );
     for view in mirrors {
         println!(

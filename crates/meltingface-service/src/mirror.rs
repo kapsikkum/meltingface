@@ -1710,9 +1710,11 @@ mod tests {
         let endpoint = format!("http://{addr}");
         *state.base.lock().expect("base lock") = endpoint.clone();
 
-        let mut config = Config::default();
-        config.data_dir = temp.path().join("data");
-        config.upstream_allowlist = vec![endpoint.clone()];
+        let config = Config {
+            data_dir: temp.path().join("data"),
+            upstream_allowlist: vec![endpoint.clone()],
+            ..Config::default()
+        };
         let hub = Hub::open(&config).await.expect("hub");
 
         let repo_id = RepoId::parse("acme/tiny").expect("repo id");
@@ -1824,9 +1826,11 @@ mod tests {
         let endpoint = format!("http://{addr}");
         *state.base.lock().expect("base lock") = endpoint.clone();
 
-        let mut config = Config::default();
-        config.data_dir = temp.path().join("data");
-        config.upstream_allowlist = vec![endpoint.clone()];
+        let config = Config {
+            data_dir: temp.path().join("data"),
+            upstream_allowlist: vec![endpoint.clone()],
+            ..Config::default()
+        };
         let hub = Hub::open(&config).await.expect("hub");
         let repo_id = RepoId::parse("acme/tiny").expect("repo id");
         let repo = hub

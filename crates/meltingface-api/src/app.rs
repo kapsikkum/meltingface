@@ -73,7 +73,9 @@ async fn dispatch(
                 response
             } else {
                 let actor = match session_actor.as_ref() {
-                    Some(session) if !headers.contains_key(http::header::AUTHORIZATION) => &session.0.0,
+                    Some(session) if !headers.contains_key(http::header::AUTHORIZATION) => {
+                        &session.0 .0
+                    }
                     _ => &actor,
                 };
                 resolve::handle(
