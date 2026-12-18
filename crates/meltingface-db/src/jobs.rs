@@ -368,10 +368,21 @@ impl Db {
         Ok(job)
     }
 
-    /// Return every job with an expired lease to the queue (startup recovery).
+    /// Return every job with an expired lease to the queue.
     /// Jobs that already used their whole attempt budget become `failed`.
     pub async fn requeue_expired_jobs(&self) -> Result<u64> {
         let at = now();
+        let mut tx = self.write_pool().begin().await?;
+        sqlx::query(
+            "UPDATE mirrors SET state = 'error' WHERE state <> 'paused' AND id IN (
+                SELECT job.mirror_id FROM jobs job WHERE job.state = 'running'
+                AND job.attempts >= job.max_attempts AND job.lease_until <= ?
+                AND NOT EXISTS (SELECT 1 FROM jobs newer WHERE newer.mirror_id = job.mirror_id AND newer.id > job.id)
+             )",
+        )
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
         let rows = sqlx::query(
             "UPDATE jobs
              SET state = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
@@ -383,9 +394,10 @@ impl Db {
               WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until <= ?1",
         )
         .bind(at)
-        .execute(self.write_pool())
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+        tx.commit().await?;
         Ok(rows)
     }
 

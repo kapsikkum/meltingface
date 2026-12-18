@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use meltingface_auth::{can_create_in, generate_token, password_actor, Actor, Scope};
 use meltingface_core::{HfError, RepoId, RepoType};
-use meltingface_db::{Mirror, Token, User};
+use meltingface_db::{Token, User};
 use meltingface_service::{db_error, users};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
@@ -391,46 +391,5 @@ pub(crate) async fn admin_users(state: &WebState, ctx: Context) -> Result<Respon
     render(AdminUsers {
         ctx: ctx.titled("Admin: Users"),
         users,
-    })
-}
-
-#[derive(Template)]
-#[template(path = "admin-mirrors.html")]
-struct AdminMirrors {
-    ctx: Context,
-    mirrors: Vec<MirrorRow>,
-    queued: i64,
-}
-
-struct MirrorRow {
-    repo: String,
-    kind: String,
-    state: String,
-    synced: String,
-}
-
-impl From<Mirror> for MirrorRow {
-    fn from(mirror: Mirror) -> Self {
-        Self {
-            repo: mirror.upstream_repo,
-            kind: mirror.upstream_type,
-            state: mirror.state,
-            synced: mirror
-                .last_sync_at
-                .map(date)
-                .unwrap_or_else(|| "Never".into()),
-        }
-    }
-}
-
-pub(crate) async fn admin_mirrors(state: &WebState, ctx: Context) -> Result<Response, WebError> {
-    ctx.require_admin()?;
-    let db = &state.app.hub.db;
-    let (mirrors, queued) =
-        tokio::try_join!(db.list_mirrors(), db.queued_job_count(None)).map_err(db_error)?;
-    render(AdminMirrors {
-        ctx: ctx.titled("Admin: Mirrors"),
-        mirrors: mirrors.into_iter().map(MirrorRow::from).collect(),
-        queued,
     })
 }

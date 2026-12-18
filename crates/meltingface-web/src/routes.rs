@@ -17,6 +17,13 @@ pub(crate) enum Page {
     New,
     AdminUsers,
     AdminMirrors,
+    AdminMirrorStatus,
+    AdminMirrorNew,
+    AdminMirrorPreview,
+    AdminMirrorSelect,
+    AdminMirrorEnqueue,
+    AdminMirrorRetry,
+    AdminWatches,
     Profile(String),
     Static,
     Repo(RepoType, RepoId, RepoPage),
@@ -36,12 +43,29 @@ pub(crate) enum RepoPage {
 pub(crate) fn page(method: &Method, path: &str) -> Option<Page> {
     let page = parse(path)?;
     match (&page, method) {
-        (Page::Logout | Page::RevokeToken, &Method::POST)
+        (
+            Page::Logout
+            | Page::RevokeToken
+            | Page::AdminMirrorPreview
+            | Page::AdminMirrorSelect
+            | Page::AdminMirrorEnqueue
+            | Page::AdminMirrorRetry,
+            &Method::POST,
+        )
         | (
             Page::Login | Page::New | Page::Tokens | Page::Repo(_, _, RepoPage::Settings),
             &Method::POST,
         ) => Some(page),
-        (Page::Logout | Page::RevokeToken, _) => None,
+        (Page::AdminWatches, &Method::POST) => Some(page),
+        (
+            Page::Logout
+            | Page::RevokeToken
+            | Page::AdminMirrorPreview
+            | Page::AdminMirrorSelect
+            | Page::AdminMirrorEnqueue
+            | Page::AdminMirrorRetry,
+            _,
+        ) => None,
         (_, &Method::GET | &Method::HEAD) => Some(page),
         _ => None,
     }
@@ -60,6 +84,13 @@ fn parse(path: &str) -> Option<Page> {
         ["new"] => Page::New,
         ["admin"] | ["admin", "users"] => Page::AdminUsers,
         ["admin", "mirrors"] => Page::AdminMirrors,
+        ["admin", "mirrors", "status"] => Page::AdminMirrorStatus,
+        ["admin", "mirrors", "new"] => Page::AdminMirrorNew,
+        ["admin", "mirrors", "preview"] => Page::AdminMirrorPreview,
+        ["admin", "mirrors", "select"] => Page::AdminMirrorSelect,
+        ["admin", "mirrors", "enqueue"] => Page::AdminMirrorEnqueue,
+        ["admin", "mirrors", "retry"] => Page::AdminMirrorRetry,
+        ["admin", "watches"] => Page::AdminWatches,
         ["users" | "organizations", name] if !name.is_empty() => {
             Page::Profile(percent_decode(name))
         }

@@ -1,0 +1,123 @@
+{% extends "base.html" %}
+{% block title %}Plan a mirror · meltingface{% endblock %}
+{% block content %}
+<nav class="subnav" aria-label="Admin">
+  <a href="/admin/users">Users</a>
+  <a href="/admin/mirrors">Mirrors</a>
+  <a href="/admin/mirrors/new" aria-current="page">Plan a mirror</a>
+</nav>
+<div class="page-head">
+  <div>
+    <h1>Plan a mirror</h1>
+    <p class="lede">Pin upstream revisions and review what needs downloading before you queue a sync.</p>
+  </div>
+</div>
+
+{% if endpoints.is_empty() %}
+<p class="panel empty">No upstream endpoints are configured.</p>
+{% else %}
+<section class="panel mirror-planner">
+  <div class="panel-head"><h2>Source and selection</h2></div>
+  <form class="stack mirror-form" method="post" action="/admin/mirrors/preview">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <div class="mirror-fields">
+      <label class="field"><span>Upstream repository</span>
+        <input type="text" name="repo" placeholder="namespace/name" value="{{ fields.repo }}" maxlength="193" required>
+      </label>
+      <label class="field"><span>Repository type</span>
+        <select name="type">
+          <option value="model" {% if kind.as_str() == "model" %}selected{% endif %}>Model</option>
+          <option value="dataset" {% if kind.as_str() == "dataset" %}selected{% endif %}>Dataset</option>
+        </select>
+      </label>
+      <label class="field"><span>Configured endpoint</span>
+        <select name="endpoint" required>
+          {% for url in endpoints %}<option value="{{ url }}" {% if url.as_str() == endpoint.as_str() %}selected{% endif %}>{{ url }}</option>{% endfor %}
+        </select>
+      </label>
+      <label class="field"><span>Local repository (optional)</span>
+        <input type="text" name="local" placeholder="Same as upstream" value="{{ fields.local }}" maxlength="193">
+      </label>
+      <label class="field"><span>Revisions (one per line)</span>
+        <textarea name="revisions" rows="2" placeholder="Default branch only">{{ fields.revisions }}</textarea>
+      </label>
+      <label class="field"><span>Include LFS paths (one glob per line)</span>
+        <textarea name="include" rows="2" placeholder="All LFS paths">{{ fields.include }}</textarea>
+      </label>
+      <label class="field"><span>Exclude LFS paths (one glob per line)</span>
+        <textarea name="exclude" rows="2" placeholder="None">{{ fields.exclude }}</textarea>
+      </label>
+    </div>
+    <p class="muted">The default branch is always mirrored. Use full ref names to distinguish branches and tags, or <code>*</code> for all branches. Excludes win. Files stored in Git always come with the commit.</p>
+    <button class="btn btn-primary" type="submit">Preview mirror</button>
+    {% if preview.is_some() %}<p class="muted">Previewing from this form resets individual path exclusions.</p>{% endif %}
+  </form>
+</section>
+{% endif %}
+
+{% if let Some(view) = preview %}
+<section class="panel mirror-planner" id="mirror-preview">
+  <div class="panel-head">
+    <h2>Preview for <span class="mono">{{ view.local }}</span></h2>
+    {% if view.plan.gated %}<span class="pill">Private · gated</span>
+    {% elif view.plan.private %}<span class="pill">Private</span>
+    {% else %}<span class="pill">Public</span>{% endif %}
+  </div>
+  <dl class="mirror-stats mirror-fields">
+    <div><dt>Total LFS bytes (deduped)</dt><dd>{{ view.plan.total_bytes }} B</dd></div>
+    <div><dt>Missing LFS bytes</dt><dd>{{ view.plan.missing_bytes }} B · {{ view.plan.missing_objects }} objects</dd></div>
+    <div><dt>Local LFS hits</dt><dd>{{ view.plan.local_objects }} objects</dd></div>
+    <div><dt>Temporary LFS copies</dt><dd>{{ view.plan.temporary_bytes }} B</dd></div>
+    <div><dt>Free disk</dt><dd>{{ view.plan.free_bytes }} B</dd></div>
+    <div><dt>Disk reserve</dt><dd>{{ view.plan.reserve_bytes }} B</dd></div>
+  </dl>
+  <div class="mirror-form stack">
+    <p class="muted">LFS totals do not include Git history or metadata. Excluding a path skips its download; it does not hide content already on disk. Free space is checked again before queuing and before LFS downloads.</p>
+    {% if view.plan.fits() %}
+    <form method="post" action="/admin/mirrors/enqueue">
+      <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+      <input type="hidden" name="draft" value="{{ view.token }}">
+      <button type="submit" class="btn btn-primary">Queue sync</button>
+    </form>
+    {% else %}<p role="status"><strong>Not enough disk space.</strong> Exclude more LFS content or free up space, then preview again.</p>{% endif %}
+  </div>
+  <div class="panel-head"><h3>Pinned refs</h3></div>
+  <div class="tbl-wrap">
+    <table class="tbl mirror-table">
+      <thead><tr><th scope="col">Ref</th><th scope="col">Target SHA</th></tr></thead>
+      <tbody>
+      {% for tip in view.plan.refs %}
+      <tr><td class="mono">{{ tip.name }}</td><td><code>{{ tip.target }}</code>
+        {% if tip.commit != tip.target %}<div class="muted">Commit <code>{{ tip.commit }}</code></div>{% endif %}
+      </td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="panel-head"><h3>Files at pinned refs</h3></div>
+  {% if view.files.is_empty() %}<p class="empty">No regular files at these refs.</p>
+  {% else %}
+  <form id="mirror-selection" method="post" action="/admin/mirrors/select#mirror-preview">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <input type="hidden" name="draft" value="{{ view.token }}">
+  </form>
+  <div class="tbl-wrap">
+    <table class="tbl mirror-table">
+      <thead><tr><th scope="col">Path and ref</th><th scope="col" class="num">Size</th><th scope="col">Status</th><th scope="col">LFS selection</th></tr></thead>
+      <tbody>
+      {% for file in view.files %}
+      <tr>
+        <td><code>{{ file.path }}</code><div class="muted">{{ file.reference }}</div></td>
+        <td class="num">{{ file.size }}</td><td>{{ file.status }}</td>
+        <td>{% if let Some(action) = file.toggle %}
+          <button type="submit" class="btn btn-small" form="mirror-selection" name="path" value="{{ file.code }}" aria-label="{{ action }} {{ file.path }}">{{ action }}</button>
+        {% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}

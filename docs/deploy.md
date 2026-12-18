@@ -180,7 +180,33 @@ Disable Xet where the server has not implemented it yet:
 `melt serve` runs the sync workers and the scheduler. Plan roughly 2 workers per
 server (`melt serve` starts two), with `mirror_concurrency` downloads each.
 
-Upstream tokens are referenced by **environment variable name**, never stored:
+In the browser, sign in as an admin and open **Admin → Mirrors → Plan a mirror**.
+Choose a configured endpoint, then preview the actual ref targets, files, and
+deduplicated LFS disk usage. The disk check includes room for temporary LFS
+copies and the configured reserve, but does not estimate Git history size.
+Exclude individual LFS paths or use globs. The planner checks refs, visibility,
+selection, and storage again before queuing the first sync.
+
+The first job only publishes the approved refs. The dashboard shows verified
+LFS download progress and the last published default-branch SHA. Both browser
+retry and `melt mirror sync` preserve the pins until the first sync succeeds.
+If the upstream moved permanently, start a new preview and use a different
+local repository name; the planner does not replace existing registrations.
+After the first successful publication, scheduled syncs follow upstream changes.
+
+Browser mirrors use server-configured credentials only. Set the token value in
+the service's `environmentFile` and map its variable to the **exact** entry in
+`upstream_allowlist` in the server TOML. An endpoint without a mapping is
+anonymous. The browser cannot supply a token or environment variable name.
+
+```toml
+upstream_allowlist = ["https://huggingface.co"]
+
+[upstream_token_env]
+"https://huggingface.co" = "HF_TOKEN"
+```
+
+For CLI-created mirrors, tokens are referenced by **environment variable name**, never stored:
 the name goes in the database, the value is read from the environment of the
 sync process. Put it in `environmentFile` (`HF_TOKEN=hf_...`) and pass
 `--token-env HF_TOKEN`.

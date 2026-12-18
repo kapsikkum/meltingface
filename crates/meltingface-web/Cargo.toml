@@ -30,4 +30,6 @@ tower-sessions-sqlx-store = { version = "0.15", features = ["sqlite"] }
 tracing.workspace = true
 
 [dev-dependencies]
+reqwest = { version = "0.12.28", default-features = false }
+sqlx = { version = "0.8.6", default-features = false, features = ["sqlite"] }
 tempfile.workspace = true

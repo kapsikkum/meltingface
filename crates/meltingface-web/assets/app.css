@@ -320,9 +320,11 @@ pre.code code { background: none; padding: 0; }
   margin-bottom: 1rem;
 }
 .search-bar input[type="search"] { flex: 1 1 20rem; }
+.upstream-select { min-width: 0; max-width: 100%; }
+.watch-path { overflow-wrap: anywhere; }
 .filter-note { color: var(--muted); font-size: .875rem; }
 
-input[type="text"], input[type="search"], input[type="password"], select {
+input[type="text"], input[type="search"], input[type="password"], select, textarea {
   font: inherit;
   font-size: .9375rem;
   color: var(--text);
@@ -332,7 +334,7 @@ input[type="text"], input[type="search"], input[type="password"], select {
   padding: .35rem .5rem;
   min-width: 0;
 }
-input:focus, select:focus { border-color: var(--accent); outline: none; }
+input:focus, select:focus, textarea:focus { border-color: var(--accent); outline: none; }
 
 .narrow { max-width: 30rem; }
 .stack { display: grid; gap: .9rem; }
@@ -352,6 +354,17 @@ fieldset.field { border: 0; padding: 0; margin: 0; }
 .tbl th { font-size: .78rem; text-transform: none; letter-spacing: .01em; color: var(--muted); font-weight: 600; }
 .tbl tr:last-child td { border-bottom: 0; }
 .tbl td.num, .tbl th.num { text-align: right; }
+
+.mirror-planner + .mirror-planner { margin-top: 1rem; }
+.mirror-form, .mirror-stats { padding: .9rem 1rem; margin: 0; }
+.mirror-form p, .mirror-stats dd { margin: 0; }
+.mirror-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .75rem 1rem; }
+.mirror-fields textarea { resize: vertical; }
+.mirror-stats dt { color: var(--muted); font-size: .875rem; }
+.mirror-stats dd { font-variant-numeric: tabular-nums; }
+.mirror-table td { overflow-wrap: anywhere; }
+.mirror-table .num { white-space: nowrap; }
+.mirror-table progress { accent-color: var(--accent); max-width: 100%; }
 
 /* Profiles */
 

@@ -3,9 +3,12 @@
 mod account;
 mod browse;
 mod cards;
+mod discovery;
+mod mirrors;
 mod repos;
 mod routes;
 mod views;
+mod watches;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +21,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use meltingface_api::{app::ResolveSessionActor, route::Route, AppState};
 use rust_embed::RustEmbed;
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use tower_sessions::{
     cookie::SameSite, session::Expiry, ExpiredDeletion, Session, SessionManagerLayer,
@@ -30,11 +34,14 @@ use crate::views::{Context, WebError};
 
 const COOKIE: &str = "melt_session";
 const FORM_LIMIT: usize = 8 * 1024;
+const METADATA_CONCURRENCY: usize = 4;
 
 #[derive(Clone)]
 pub(crate) struct WebState {
     pub app: Arc<AppState>,
     pub login: Arc<LoginLimits>,
+    pub metadata_checks: Arc<Semaphore>,
+    pub mirror_plans: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -74,6 +81,8 @@ pub async fn router(app: Arc<AppState>) -> anyhow::Result<Router> {
     let state = WebState {
         app: Arc::clone(&app),
         login: Arc::new(LoginLimits::default()),
+        metadata_checks: Arc::new(Semaphore::new(METADATA_CONCURRENCY)),
+        mirror_plans: Arc::new(Semaphore::new(2)),
     };
     let api = meltingface_api::router(app);
     let ui = Router::new()
@@ -187,7 +196,14 @@ async fn dispatch(
         Page::Tokens => account::create_token(&state, ctx, request).await,
         Page::RevokeToken => account::revoke_token(&state, ctx, request).await,
         Page::AdminUsers => account::admin_users(&state, ctx).await,
-        Page::AdminMirrors => account::admin_mirrors(&state, ctx).await,
+        Page::AdminMirrors => mirrors::dashboard(&state, ctx, false).await,
+        Page::AdminMirrorStatus => mirrors::dashboard(&state, ctx, true).await,
+        Page::AdminMirrorNew => mirrors::new_form(&state, ctx, &request),
+        Page::AdminMirrorPreview => mirrors::preview(&state, ctx, &session, request).await,
+        Page::AdminMirrorSelect => mirrors::select(&state, ctx, &session, request).await,
+        Page::AdminMirrorEnqueue => mirrors::enqueue(&state, ctx, &session, request).await,
+        Page::AdminMirrorRetry => mirrors::retry(&state, ctx, request).await,
+        Page::AdminWatches => watches::page(&state, ctx, request).await,
         Page::Repo(kind, id, tab) => repos::page(&state, ctx, *kind, id, tab, request).await,
         Page::Static => Err(WebError::not_found()),
     }

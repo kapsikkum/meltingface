@@ -54,6 +54,39 @@ fn pointer() -> LfsPointer {
 }
 
 #[tokio::test]
+async fn file_inventory_reads_only_the_exact_commit_and_rejects_partial_walks() {
+    let fixture = Fixture::new();
+    let sha_named_ref = "1".repeat(40);
+    git(&fixture.path, &["branch", &sha_named_ref, &fixture.first]);
+    let repo = GitRepo::open(&fixture.path).unwrap();
+    assert!(repo.resolve_rev(&sha_named_ref).await.is_ok());
+    assert!(repo
+        .file_oids_at_commit(&sha_named_ref, 100, 1024)
+        .await
+        .is_err());
+    let files = repo
+        .file_oids_at_commit(&fixture.first, 100, 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        files["sub/deep/b.txt"],
+        git(
+            &fixture.path,
+            &["rev-parse", &format!("{}:sub/deep/b.txt", fixture.first)]
+        )
+        .trim()
+    );
+    assert!(repo
+        .file_oids_at_commit(&fixture.first, 2, 1024)
+        .await
+        .is_err());
+    assert!(repo
+        .file_oids_at_commit(&fixture.first, 100, 4)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn history_walk_reads_merge_parents_and_packed_annotated_tags() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();

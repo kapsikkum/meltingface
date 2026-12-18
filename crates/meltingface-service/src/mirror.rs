@@ -21,18 +21,23 @@
 //! * Visibility is raised *before* publication: a mirror of a private or gated
 //!   upstream is at least private/gated locally, so no object is ever exposed
 //!   through a public repo.
-//! * Only selected revisions are published, and only after every LFS object
-//!   they reference is in the blob store. Older published refs are deleted when
-//!   the selection shrinks.
+//! * Only selected revisions are published, and only after every selected LFS
+//!   object is in the blob store. Older published refs are deleted when the
+//!   revision selection shrinks.
 //! * The upstream's real `HEAD` branch is discovered with `git ls-remote
 //!   --symref`, so upstreams whose default branch is not `main` work.
 //! * The pre-check runs only for single-branch mirrors and only while the local
 //!   visibility flags are at least as restrictive as upstream, so a visibility
 //!   change or a multi-ref mirror can never be skipped.
 //!
-//! Upstream tokens are **not** encrypted yet: `mirrors.token_ref` stores the
-//! *name* of an environment variable, resolved when the job runs (plan §5.3
-//! wants encryption at rest; tracked as an M2 gap).
+//! CLI mirrors may name a token environment variable. Browser-created mirrors
+//! instead resolve credentials only through the server's endpoint config.
+
+mod planner;
+
+pub use planner::{
+    enqueue_preview, preview, MirrorPreview, PlannerFile, PlannerRef, PlannerRequest,
+};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -47,10 +52,10 @@ use meltingface_git::GitRepo;
 use meltingface_mirror::{
     check_free_space, git_mirror_fetch_with, import_selected_objects, plan_sync,
     publish_selected_refs, rev_parse, upstream_head, DownloadSource, Downloader, GitFetchOptions,
-    MirrorError, MirrorFilter, ProgressFn, RetryPolicy, UpstreamClient, UpstreamConfig,
+    MirrorError, MirrorFilter, RepoInfo, RetryPolicy, SyncPlan, UpstreamClient, UpstreamConfig,
     STAGING_HEADS, STAGING_PREFIX, STAGING_TAGS,
 };
-use meltingface_store::Oid;
+use meltingface_store::{LfsPointer, Oid};
 use secrecy::SecretString;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -78,6 +83,8 @@ pub const ALL_REVISIONS: &str = "*";
 
 /// Fallback default branch when the upstream HEAD cannot be discovered.
 pub const DEFAULT_BRANCH: &str = "main";
+
+const CONFIGURED_TOKEN: &str = "@configured-endpoint";
 
 /// Ref namespace used only inside the staging repository.
 const STAGING_LIVE_PREFIX: &str = "refs/mirror-import/";
@@ -533,12 +540,21 @@ pub async fn run_mirror_sync(
         .ok_or_else(|| HfError::BadRequest(format!("mirror {mirror_id} no longer exists")))?;
 
     let progress = JobProgress::start(hub, job.id, lease_owner, options.progress_interval);
-    let outcome = sync_mirror(hub, &mirror, Some(&progress), options).await;
+    let outcome = async {
+        let payload: serde_json::Value = serde_json::from_str(&job.payload)?;
+        let approved = payload
+            .get("approved")
+            .map(|value| serde_json::from_value::<planner::ApprovedPlan>(value.clone()))
+            .transpose()?;
+        sync_mirror(hub, &mirror, Some(&progress), options, approved.as_ref()).await
+    }
+    .await;
     progress.shutdown().await;
     outcome
 }
 
-/// Sync `mirror_id` inline, without a job row (CLI `--wait` fallback).
+/// Sync `mirror_id` inline, without a job row. An approved first sync must
+/// go through its queued job so this cannot bypass publication pins.
 pub async fn sync_mirror_now(
     hub: &Hub,
     mirror_id: i64,
@@ -550,7 +566,12 @@ pub async fn sync_mirror_now(
         .await
         .map_err(db_error)?
         .ok_or_else(|| HfError::BadRequest(format!("no mirror with id {mirror_id}")))?;
-    sync_mirror(hub, &mirror, None, options).await
+    if mirror.token_ref.as_deref() == Some(CONFIGURED_TOKEN) && mirror.last_sync_at.is_none() {
+        return Err(HfError::Conflict(
+            "The approved first sync must run through its queued job.".into(),
+        ));
+    }
+    sync_mirror(hub, &mirror, None, options, None).await
 }
 
 fn payload_mirror_id(payload: &str) -> Option<i64> {
@@ -566,6 +587,7 @@ async fn sync_mirror(
     mirror: &Mirror,
     progress: Option<&JobProgress>,
     options: &MirrorSyncOptions,
+    approved: Option<&planner::ApprovedPlan>,
 ) -> Result<SyncOutcome, HfError> {
     let mut repo = hub
         .db
@@ -580,48 +602,57 @@ async fn sync_mirror(
             mirror.upstream_repo
         ))
     })?;
-    let config = upstream_config(hub, &mirror.upstream_endpoint, mirror.token_ref.as_deref())?;
+    let configured = mirror.token_ref.as_deref() == Some(CONFIGURED_TOKEN);
+    if configured && mirror.last_sync_at.is_none() && approved.is_none() {
+        return Err(HfError::Conflict(
+            "The first sync is missing its approved ref pins.".into(),
+        ));
+    }
+    let config = stored_upstream(hub, &mirror.upstream_endpoint, mirror.token_ref.as_deref())?;
     let token = config.token.clone();
     let client = Arc::new(UpstreamClient::new(config).map_err(mirror_error)?);
 
     let repo_path = hub.repo_path(&repo);
     let mut git_options = options.git.clone();
-    if git_options.token.is_none() {
+    if configured || git_options.token.is_none() {
         git_options.token = token;
     }
-    let remote = match &options.remote_override {
-        Some(url) => url.clone(),
-        None => client.git_url(kind, &upstream_id).map_err(mirror_error)?,
+    let remote = match (configured, &options.remote_override) {
+        (false, Some(url)) => url.clone(),
+        _ => client.git_url(kind, &upstream_id).map_err(mirror_error)?,
     };
 
     // (a) The upstream HEAD branch is authoritative; the local row may be stale
     // (for example a mirror created before this version read the HEAD symref).
-    let head = upstream_head(&remote, &git_options).await;
-    let default_branch = match &head {
-        Ok((branch, _sha)) => branch.clone(),
+    let (default_branch, upstream_head_sha) = match upstream_head(&remote, &git_options).await {
+        Ok((branch, sha)) => (branch, Some(sha)),
+        Err(err) if configured => return Err(mirror_error(err)),
         Err(err) => {
             tracing::warn!(mirror = mirror.id, error = %err, "could not read the upstream HEAD; using the stored branch");
-            repo.default_branch.clone()
+            (repo.default_branch.clone(), None)
         }
     };
-    let upstream_head_sha = head.as_ref().ok().map(|(_branch, sha)| sha.clone());
 
-    let revision = Revision::new(default_branch.clone())
-        .map_err(|err| HfError::BadRequest(format!("invalid default branch: {err}")))?;
-    // A fatal error (missing, private, gated) is a real failure; a transient one
-    // lets the git fetch decide.
-    let info = match client.repo_info(kind, &upstream_id, &revision).await {
-        Ok(info) => Some(info),
-        Err(err) if err.is_source_fatal() => return Err(mirror_error(err)),
-        Err(err) => {
-            tracing::warn!(mirror = mirror.id, error = %err, "upstream repo info failed");
-            None
+    let info = if configured {
+        let sha = upstream_head_sha.as_deref().ok_or_else(planner::drift)?;
+        Some(planner::pinned_repo_info(&client, kind, &upstream_id, sha).await?)
+    } else {
+        let revision = Revision::new(default_branch.clone())
+            .map_err(|err| HfError::BadRequest(format!("invalid default branch: {err}")))?;
+        match client.repo_info(kind, &upstream_id, &revision).await {
+            Ok(info) if info.disabled => return Err(HfError::Disabled),
+            Ok(info) => Some(info),
+            Err(err) if err.is_source_fatal() => return Err(mirror_error(err)),
+            Err(err) => {
+                tracing::warn!(mirror = mirror.id, error = %err, "upstream repo info failed");
+                None
+            }
         }
     };
 
     // (b) Cheap pre-check. Only single-branch mirrors may skip, and only while
     // the local visibility flags are at least as restrictive as upstream.
-    if precheck_covers(&mirror.revision_list(), &default_branch) {
+    if approved.is_none() && precheck_covers(&mirror.revision_list(), &default_branch) {
         if let Some(upstream_sha) = upstream_head_sha.clone() {
             let flags_ok = info.as_ref().is_some_and(|info| {
                 (!info.private || repo.private) && (!info.gated.is_gated() || repo.gated)
@@ -660,19 +691,7 @@ async fn sync_mirror(
     // (c) Visibility first: nothing may become reachable while the repo is less
     // restrictive than the upstream. Flags are only ever raised, never lowered.
     if let Some(info) = &info {
-        let gated = repo.gated || info.gated.is_gated();
-        let private = repo.private || info.private || info.gated.is_gated();
-        if private != repo.private || gated != repo.gated {
-            repo = hub
-                .db
-                .update_repo_settings(&repo.id, Some(private), Some(gated), None)
-                .await
-                .map_err(db_error)?;
-        }
-    }
-    if repo.default_branch != default_branch {
-        set_default_branch(hub, &repo.id, &default_branch).await?;
-        repo.default_branch = default_branch.clone();
+        repo = protect_visibility(hub, repo, info, approved).await?;
     }
     // Fail closed when the upstream visibility is unknown and the local repo is
     // public: a transient upstream error must not let a private upstream's data
@@ -683,7 +702,6 @@ async fn sync_mirror(
             mirror.id
         )));
     }
-
     hub.db
         .set_mirror_state(mirror.id, "syncing")
         .await
@@ -692,70 +710,60 @@ async fn sync_mirror(
     // (d) Fetch into an isolated staging repository. The served repo is not
     // touched, so an interrupted sync cannot expose a half-fetched tip.
     let staging = StagingRepo::create(hub, mirror.id, options, &remote, &git_options).await?;
-    let staging_refs = staging.refs(&git_options).await?;
-    let (selected, missing) = select_refs(&mirror.revision_list(), &default_branch, &staging_refs);
-    if !missing.is_empty() {
-        return Err(HfError::BadRequest(format!(
-            "mirror {}: revision(s) not found upstream: {}",
-            mirror.id,
-            missing.join(", ")
-        )));
-    }
-    if selected.is_empty() {
-        return Err(HfError::Internal(anyhow::anyhow!(
-            "mirror {}: no branches were fetched",
-            mirror.id
-        )));
-    }
-    if !selected
-        .iter()
-        .any(|item| item.name == format!("refs/heads/{default_branch}"))
-    {
-        return Err(HfError::Internal(anyhow::anyhow!(
-            "mirror {}: the upstream HEAD branch {default_branch:?} was not fetched",
-            mirror.id
-        )));
+    let include = mirror.include();
+    let exclude = mirror.exclude();
+    let selected = stage_selection(
+        &staging,
+        &git_options,
+        &mirror.revision_list(),
+        &default_branch,
+    )
+    .await
+    .map_err(|err| match (approved, err) {
+        (Some(_), HfError::BadRequest(_)) => planner::drift(),
+        (_, err) => err,
+    })?;
+    if configured || approved.is_some() {
+        let fetched_head = selected
+            .iter()
+            .find(|r| r.name == format!("refs/heads/{default_branch}"));
+        let head_matches = upstream_head_sha
+            .as_ref()
+            .zip(fetched_head)
+            .is_some_and(|(advertised, fetched)| *advertised == fetched.sha);
+        if !head_matches
+            || approved
+                .is_some_and(|plan| !plan.matches(&default_branch, &selected, &include, &exclude))
+        {
+            return Err(planner::drift());
+        }
     }
 
     // (e) LFS pointers at every selected tip.
     let staging_git = GitRepo::open(staging.path())?;
-    let mut pointers: Vec<(String, meltingface_store::LfsPointer)> = Vec::new();
-    let mut path_revision: HashMap<String, String> = HashMap::new();
-    for item in &selected {
-        for (path, pointer) in staging_git.lfs_pointers_at(&item.sha).await? {
-            path_revision
-                .entry(path.clone())
-                .or_insert_with(|| item.sha.clone());
-            pointers.push((path, pointer));
+    let filter = MirrorFilter::new(&include, &exclude).map_err(mirror_error)?;
+    let pointers = staged_pointers(&staging_git, &selected).await?;
+    let plan = staged_download_plan(hub, &pointers, &filter).await?;
+    // Index by OID, not path: a path can hold different objects on two refs.
+    let mut source_by_oid = HashMap::new();
+    for (sha, path, pointer) in &pointers {
+        if filter.accepts(path) {
+            source_by_oid.entry(pointer.oid()).or_insert((sha, path));
         }
     }
-    let filter = MirrorFilter::new(&mirror.include(), &mirror.exclude()).map_err(mirror_error)?;
-    let mut present: HashSet<Oid> = HashSet::new();
-    for (_, pointer) in &pointers {
-        if present.contains(pointer.oid()) {
-            continue;
-        }
-        if hub.blob_exists(pointer.oid()).await? {
-            present.insert(pointer.oid().clone());
-        }
-    }
-    let plan = plan_sync(pointers, &filter, |oid| present.contains(oid));
 
     // (f) Disk guard, then progress totals.
     let reserve = options.reserve_bytes.max(hub.cfg.storage_reserve_bytes);
-    check_free_space(&hub.cfg.data_dir, plan.total_bytes, reserve).map_err(mirror_error)?;
+    let required = plan
+        .total_bytes
+        .saturating_add(temporary_copy_bytes(&plan, options.concurrency));
+    check_free_space(&hub.cfg.data_dir, required, reserve).map_err(mirror_error)?;
     if let Some(progress) = progress {
         progress.set_totals(plan.total_bytes, plan.wanted.len());
         progress.set_current(format!(
             "{} revision(s) fetched into staging",
             selected.len()
         ));
-    }
-
-    // Objects already in the store still belong to this repo.
-    for oid in &plan.already_have {
-        let size = hub.blob_size(oid).await?;
-        record_object(hub, &repo.id, oid, size).await?;
     }
 
     let mut objects_downloaded = 0usize;
@@ -799,11 +807,7 @@ async fn sync_mirror(
             if let Some(source) = batch_sources.get(object.oid.as_str()) {
                 sources.push(source.clone());
             }
-            match object
-                .paths
-                .iter()
-                .find_map(|path| path_revision.get(path).map(|sha| (sha, path)))
-            {
+            match source_by_oid.get(&object.oid) {
                 Some((sha, path)) => match client.resolve_url(kind, &upstream_id, sha, path) {
                     Ok(url) => {
                         sources.push(DownloadSource::new(url, "resolve").with_authorized(true))
@@ -826,22 +830,12 @@ async fn sync_mirror(
             Downloader::new(Arc::clone(&client), hub.cfg.data_dir.clone())
                 .with_retry(options.retry.clone()),
         );
-        let counter = progress.map(|progress| Arc::clone(&progress.counters));
-
-        let results: Vec<(Oid, u64, Result<(), String>)> = stream::iter(pending)
+        let mut results = stream::iter(pending)
             .map(|(oid, size, sources)| {
                 let downloader = Arc::clone(&downloader);
-                let counter = counter.clone();
                 async move {
-                    let callback: Option<Box<dyn Fn(u64) + Send + Sync>> = counter.map(|counter| {
-                        let counter = Arc::clone(&counter);
-                        let callback: Box<dyn Fn(u64) + Send + Sync> =
-                            Box::new(move |bytes| counter.add_bytes(bytes));
-                        callback
-                    });
-                    let callback_ref: Option<&ProgressFn> = callback.as_deref();
                     match downloader
-                        .download(&*hub.store, (oid.clone(), size), &sources, callback_ref)
+                        .download(&*hub.store, (oid.clone(), size), &sources, None)
                         .await
                     {
                         Ok(report) => (oid, report.size, Ok(())),
@@ -849,26 +843,23 @@ async fn sync_mirror(
                     }
                 }
             })
-            .buffer_unordered(options.concurrency.max(1))
-            .collect()
-            .await;
+            .buffer_unordered(options.concurrency.max(1));
 
-        for (oid, size, result) in results {
+        while let Some((oid, size, result)) = results.next().await {
             match result {
                 Ok(()) => {
                     objects_downloaded += 1;
                     bytes_downloaded = bytes_downloaded.saturating_add(size);
-                    record_object(hub, &repo.id, &oid, size).await?;
                     if let Some(progress) = progress {
-                        progress.file_done(oid.as_str());
+                        progress.file_done(oid.as_str(), size);
                     }
                 }
                 Err(message) => failures.push(format!("{oid}: {message}")),
             }
         }
         if !failures.is_empty() {
-            // Partial progress stays: every completed blob is already indexed
-            // and the job retry resumes from the blob store. No ref changed.
+            // Verified blobs stay in the store for retries. No repository LFS
+            // grants or refs have been published for this attempt yet.
             failures.sort();
             return Err(HfError::Internal(anyhow::anyhow!(
                 "{} LFS object(s) could not be downloaded: {}",
@@ -896,8 +887,26 @@ async fn sync_mirror(
         )));
     }
 
+    if configured {
+        // Downloads may take hours. Recheck before granting access to objects
+        // or importing Git commits (which the API can address by SHA).
+        let sha = upstream_head_sha.as_deref().ok_or_else(planner::drift)?;
+        let info = planner::pinned_repo_info(&client, kind, &upstream_id, sha).await?;
+        repo = protect_visibility(hub, repo, &info, approved).await?;
+    }
+
     // (h) Import the selected histories into the served repo without writing
     // any public ref, then publish in one transaction.
+    if let Some(progress) = progress {
+        progress.check_lease(hub).await?;
+    }
+    for oid in &plan.already_have {
+        let size = hub.blob_size(oid).await?;
+        record_object(hub, &repo.id, oid, size).await?;
+    }
+    for object in &plan.wanted {
+        record_object(hub, &repo.id, &object.oid, object.size).await?;
+    }
     let imports: Vec<(String, String)> = selected
         .iter()
         .enumerate()
@@ -925,6 +934,9 @@ async fn sync_mirror(
             mirror.id
         ))
     })?;
+    if let Some(progress) = progress {
+        progress.check_lease(hub).await?;
+    }
     publish_selected_refs(
         &repo_path,
         &updates,
@@ -935,6 +947,10 @@ async fn sync_mirror(
     )
     .await
     .map_err(mirror_error)?;
+    if repo.default_branch != default_branch {
+        set_default_branch(hub, &repo.id, &default_branch).await?;
+        repo.default_branch = default_branch;
+    }
 
     // (i) Card + counters. The refs are public now, so this must not fail the
     // job: a stale card is a smaller problem than a failed sync.
@@ -968,6 +984,87 @@ async fn sync_mirror(
         objects_present: plan.already_have_count(),
         paths_filtered: plan.skipped_by_filter.len(),
     })
+}
+
+async fn protect_visibility(
+    hub: &Hub,
+    mut repo: Repo,
+    info: &RepoInfo,
+    approved: Option<&planner::ApprovedPlan>,
+) -> Result<Repo, HfError> {
+    let gated = repo.gated || info.gated.is_gated();
+    let private = repo.private || info.private || gated;
+    if private != repo.private || gated != repo.gated {
+        repo = hub
+            .db
+            .update_repo_settings(&repo.id, Some(private), Some(gated), None)
+            .await
+            .map_err(db_error)?;
+    }
+    if approved.is_some_and(|plan| !plan.matches_visibility(info)) {
+        return Err(planner::drift());
+    }
+    Ok(repo)
+}
+
+type StagedPointer = (String, String, LfsPointer); // commit sha, repo-relative path, pointer
+
+async fn staged_pointers(git: &GitRepo, refs: &[MirrorRef]) -> Result<Vec<StagedPointer>, HfError> {
+    let mut pointers = Vec::new();
+    for item in refs {
+        let commit = git.resolve_rev(&item.sha).await?.commit;
+        for (path, pointer) in git.lfs_pointers_at(&commit).await? {
+            pointers.push((commit.clone(), path, pointer));
+        }
+    }
+    Ok(pointers)
+}
+
+async fn staged_download_plan(
+    hub: &Hub,
+    pointers: &[StagedPointer],
+    filter: &MirrorFilter,
+) -> Result<SyncPlan, HfError> {
+    let mut seen = HashMap::new();
+    let mut present = HashSet::new();
+    for (_, path, pointer) in pointers {
+        if !filter.accepts(path) {
+            continue;
+        }
+        let size = pointer.size();
+        if let Some(previous) = seen.insert(pointer.oid(), size) {
+            if previous != size {
+                return Err(HfError::BadRequest(
+                    "Selected LFS pointers report different sizes for the same object.".into(),
+                ));
+            }
+            continue;
+        }
+        if hub.blob_exists(pointer.oid()).await? {
+            if hub.blob_size(pointer.oid()).await? != size {
+                return Err(HfError::Conflict(
+                    "A local LFS object has a different size than the selected pointer.".into(),
+                ));
+            }
+            present.insert(pointer.oid().clone());
+        }
+    }
+    let pointers = pointers
+        .iter()
+        .map(|(_, path, pointer)| (path.clone(), pointer.clone()))
+        .collect();
+    Ok(plan_sync(pointers, filter, |oid| present.contains(oid)))
+}
+
+/// The downloader verifies each part file, then copies it into the store before
+/// removing the part. Budget for the largest copies that can overlap.
+fn temporary_copy_bytes(plan: &SyncPlan, concurrency: usize) -> u64 {
+    let mut sizes: Vec<u64> = plan.wanted.iter().map(|object| object.size).collect();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    sizes
+        .into_iter()
+        .take(concurrency.max(1))
+        .fold(0, u64::saturating_add)
 }
 
 /// Whether every LFS pointer at `rev` already has its blob in the store.
@@ -1137,6 +1234,36 @@ fn insert_ref(
     });
 }
 
+async fn stage_selection(
+    staging: &StagingRepo,
+    git: &GitFetchOptions,
+    configured: &[String],
+    default_branch: &str,
+) -> Result<Vec<MirrorRef>, HfError> {
+    let refs = staging.refs(git).await?;
+    let default_ref = format!("refs/heads/{default_branch}");
+    // An implicit default branch named `all` is not a wildcard.
+    let default_selection = [default_ref.clone()];
+    let configured = if configured.is_empty() {
+        &default_selection
+    } else {
+        configured
+    };
+    let (selected, missing) = select_refs(configured, default_branch, &refs);
+    if !missing.is_empty() {
+        return Err(HfError::BadRequest(format!(
+            "Revision(s) not found upstream: {}",
+            missing.join(", ")
+        )));
+    }
+    if !selected.iter().any(|item| item.name == default_ref) {
+        return Err(HfError::BadRequest(
+            "The upstream HEAD branch was not fetched.".into(),
+        ));
+    }
+    Ok(selected)
+}
+
 // ---------------------------------------------------------------------------
 // Staging repository
 // ---------------------------------------------------------------------------
@@ -1168,11 +1295,11 @@ impl StagingRepo {
             ))
         })?;
         let path = root.join(format!("{mirror_id}-{}", uuid::Uuid::new_v4()));
-        let _ = tokio::fs::remove_dir_all(&path).await;
-        git_mirror_fetch_with(&path, remote, git_options)
+        let staging = Self { path };
+        git_mirror_fetch_with(staging.path(), remote, git_options)
             .await
             .map_err(mirror_error)?;
-        Ok(Self { path })
+        Ok(staging)
     }
 
     fn path(&self) -> &Path {
@@ -1274,12 +1401,67 @@ pub fn upstream_config(
                 config = config.with_token(Some(SecretString::from(value.trim().to_owned())));
             }
             Ok(_) => tracing::warn!(env = name, "upstream token variable is empty"),
-            Err(err) => {
-                tracing::warn!(env = name, error = %err, "upstream token variable is unset")
+            Err(_) => {
+                tracing::warn!(env = name, "upstream token variable is unavailable")
             }
         }
     }
     Ok(config)
+}
+
+/// Resolve a browser endpoint to a configured URL, not merely a matching origin.
+pub fn configured_endpoint<'a>(hub: &'a Hub, endpoint: &str) -> Result<&'a str, HfError> {
+    planner_endpoints(hub)
+        .find(|entry| *entry == endpoint)
+        .ok_or_else(|| HfError::BadRequest("Choose a configured upstream endpoint.".into()))
+}
+
+/// Endpoint URLs may be shown in the admin UI only if they cannot contain
+/// credentials in URL userinfo or a query string.
+pub fn browser_endpoint(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+pub fn planner_endpoints(hub: &Hub) -> impl Iterator<Item = &str> {
+    hub.cfg
+        .upstream_allowlist
+        .iter()
+        .map(String::as_str)
+        .filter(|url| browser_endpoint(url))
+}
+
+/// Use only the credential configured for this endpoint; never accept a token
+/// or an environment variable name from a browser request.
+pub fn configured_upstream(hub: &Hub, endpoint: &str) -> Result<UpstreamConfig, HfError> {
+    let endpoint = configured_endpoint(hub, endpoint)?;
+    let token_env = hub.cfg.upstream_token_env.get(endpoint).map(String::as_str);
+    let config = upstream_config(hub, endpoint, token_env)?;
+    if token_env.is_some() && config.token.is_none() {
+        return Err(HfError::BadRequest(
+            "The configured upstream credential is unavailable.".into(),
+        ));
+    }
+    Ok(config)
+}
+
+/// Resolve an existing mirror's credential using the same rules for syncs and watches.
+pub(crate) fn stored_upstream(
+    hub: &Hub,
+    endpoint: &str,
+    token_ref: Option<&str>,
+) -> Result<UpstreamConfig, HfError> {
+    if token_ref == Some(CONFIGURED_TOKEN) {
+        configured_upstream(hub, endpoint)
+    } else {
+        upstream_config(hub, endpoint, token_ref)
+    }
 }
 
 /// Map an upstream failure onto the shared hub error type.
@@ -1308,10 +1490,6 @@ struct ProgressCounters {
 }
 
 impl ProgressCounters {
-    fn add_bytes(&self, bytes: u64) {
-        self.bytes_done.fetch_add(bytes, Ordering::Relaxed);
-    }
-
     fn set_totals(&self, bytes: u64, files: usize) {
         self.bytes_total.store(bytes, Ordering::Relaxed);
         self.files_total.store(files, Ordering::Relaxed);
@@ -1323,7 +1501,10 @@ impl ProgressCounters {
         }
     }
 
-    fn file_done(&self, path: &str) {
+    fn file_done(&self, path: &str, bytes: u64) {
+        // Count verified objects once, including resumed prefixes. Raw network
+        // bytes can be downloaded more than once when a source is restarted.
+        self.bytes_done.fetch_add(bytes, Ordering::Relaxed);
         self.files_done.fetch_add(1, Ordering::Relaxed);
         self.set_current(path);
     }
@@ -1350,6 +1531,8 @@ impl ProgressCounters {
 /// statement (see `Db::heartbeat_job`). If the lease was lost, the writer stops:
 /// another worker owns the job and its progress must not be overwritten.
 struct JobProgress {
+    job_id: i64,
+    lease_owner: String,
     counters: Arc<ProgressCounters>,
     task: tokio::task::JoinHandle<()>,
     cancel: CancellationToken,
@@ -1369,6 +1552,8 @@ impl JobProgress {
             cancel.clone(),
         ));
         Self {
+            job_id,
+            lease_owner: lease_owner.to_owned(),
             counters,
             task,
             cancel,
@@ -1383,14 +1568,39 @@ impl JobProgress {
         self.counters.set_current(label);
     }
 
-    fn file_done(&self, path: &str) {
-        self.counters.file_done(path);
+    fn file_done(&self, path: &str, bytes: u64) {
+        self.counters.file_done(path, bytes);
+    }
+
+    async fn check_lease(&self, hub: &Hub) -> Result<(), HfError> {
+        let owner = hub
+            .db
+            .heartbeat_job(
+                self.job_id,
+                &self.lease_owner,
+                crate::jobs::LEASE_SECS,
+                &self.counters.snapshot(),
+            )
+            .await
+            .map_err(db_error)?;
+        if !owner {
+            return Err(HfError::Conflict(
+                "The sync job no longer owns its lease.".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Stop the writer (it flushes one last snapshot) and wait for it.
-    async fn shutdown(self) {
+    async fn shutdown(mut self) {
         self.cancel.cancel();
-        let _ = self.task.await;
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for JobProgress {
+    fn drop(&mut self) {
+        self.cancel.cancel();
     }
 }
 
@@ -1804,10 +2014,36 @@ mod tests {
         assert_eq!(stored.state, "ready");
         assert_eq!(stored.last_upstream_sha.as_deref(), Some(tip.as_str()));
 
-        let again = sync_mirror_now(&hub, mirror.id, &options)
+        hub.db
+            .record_mirror_sync(mirror.id, Some(&tip), Some(0))
             .await
-            .expect("resync");
-        assert!(again.skipped, "unchanged upstream takes the cheap path");
+            .expect("make the mirror due");
+        let scheduled = crate::jobs::scheduler_pass(&hub).await.expect("scheduler");
+        assert_eq!(scheduled.enqueued, vec![mirror.id]);
+        let owner = crate::jobs::new_lease_owner();
+        let job = hub
+            .db
+            .claim_job(Some(JOB_KIND), None, &owner, crate::jobs::LEASE_SECS)
+            .await
+            .expect("claim scheduled job")
+            .expect("scheduled job exists");
+        let again = crate::jobs::run_claimed_job(&hub, &job, &options, &owner)
+            .await
+            .expect("scheduled resync");
+        assert!(
+            again.skipped,
+            "unchanged scheduled sync takes the cheap path"
+        );
+        assert_eq!(again.objects_downloaded, 0);
+        assert!(
+            again.revisions.is_empty(),
+            "unchanged refs were not republished"
+        );
+        let next_pass = crate::jobs::scheduler_pass(&hub).await.expect("scheduler");
+        assert!(
+            next_pass.enqueued.is_empty(),
+            "the sync advanced the schedule"
+        );
     }
 
     #[tokio::test]

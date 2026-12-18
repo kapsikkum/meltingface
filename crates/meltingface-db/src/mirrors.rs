@@ -116,28 +116,44 @@ impl NewMirror {
 impl Db {
     /// Create a mirror row. [`DbError::Conflict`] when the repo already has one.
     pub async fn create_mirror(&self, new: &NewMirror) -> Result<Mirror> {
-        let sql = format!(
-            r#"INSERT INTO mirrors
-                 (repo_id, upstream_endpoint, upstream_repo, upstream_type, include_globs,
-                  exclude_globs, revisions, token_ref, schedule, state, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-               RETURNING {MIRROR_COLUMNS}"#
-        );
-        let mirror = sqlx::query_as::<_, Mirror>(&sql)
-            .bind(new.repo_id.as_str())
-            .bind(new.upstream_endpoint.as_str())
-            .bind(new.upstream_repo.as_str())
-            .bind(new.upstream_type.as_str())
-            .bind(serde_json::to_string(&new.include_globs)?)
-            .bind(serde_json::to_string(&new.exclude_globs)?)
-            .bind(serde_json::to_string(&new.revisions)?)
-            .bind(new.token_ref.as_deref())
-            .bind(new.schedule.as_deref())
-            .bind(now())
-            .fetch_one(self.write_pool())
-            .await
-            .map_err(|err| DbError::unique_conflict(err, "repo already has a mirror"))?;
-        Ok(mirror)
+        let mut conn = self.write_pool().acquire().await?;
+        insert_mirror(&mut conn, new).await
+    }
+
+    /// Register a mirror and its approved first job in one transaction. The
+    /// scheduler must never see a mirror without its initial pinned job.
+    pub async fn create_planned_mirror(
+        &self,
+        new: &NewMirror,
+        gated: bool,
+        kind: &str,
+        payload: &str,
+    ) -> Result<(Mirror, i64)> {
+        let mut tx = self.write_pool().begin().await?;
+        let mirror = insert_mirror(&mut tx, new).await?;
+        sqlx::query("UPDATE repos SET mirror_id = ?, gated = ? WHERE id = ?")
+            .bind(mirror.id)
+            .bind(gated)
+            .bind(&mirror.repo_id)
+            .execute(&mut *tx)
+            .await?;
+        let payload: serde_json::Value = serde_json::from_str(payload)?;
+        let payload = serde_json::json!({ "mirror_id": mirror.id, "approved": payload });
+        let at = now();
+        let job_id = sqlx::query_scalar(
+            "INSERT INTO jobs (kind, payload, state, max_attempts, created_at, run_after, mirror_id)
+             VALUES (?, ?, 'queued', ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(kind)
+        .bind(payload.to_string())
+        .bind(crate::DEFAULT_MAX_ATTEMPTS)
+        .bind(at)
+        .bind(at)
+        .bind(mirror.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((mirror, job_id))
     }
 
     /// Mirror by id.
@@ -218,4 +234,29 @@ impl Db {
             .rows_affected();
         Ok(rows > 0)
     }
+}
+
+async fn insert_mirror(conn: &mut sqlx::SqliteConnection, new: &NewMirror) -> Result<Mirror> {
+    let sql = format!(
+        r#"INSERT INTO mirrors
+             (repo_id, upstream_endpoint, upstream_repo, upstream_type, include_globs,
+              exclude_globs, revisions, token_ref, schedule, state, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+           RETURNING {MIRROR_COLUMNS}"#
+    );
+    let mirror = sqlx::query_as::<_, Mirror>(&sql)
+        .bind(new.repo_id.as_str())
+        .bind(new.upstream_endpoint.as_str())
+        .bind(new.upstream_repo.as_str())
+        .bind(new.upstream_type.as_str())
+        .bind(serde_json::to_string(&new.include_globs)?)
+        .bind(serde_json::to_string(&new.exclude_globs)?)
+        .bind(serde_json::to_string(&new.revisions)?)
+        .bind(new.token_ref.as_deref())
+        .bind(new.schedule.as_deref())
+        .bind(now())
+        .fetch_one(conn)
+        .await
+        .map_err(|err| DbError::unique_conflict(err, "repo already has a mirror"))?;
+    Ok(mirror)
 }

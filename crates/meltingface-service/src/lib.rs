@@ -8,6 +8,7 @@
 pub mod backup;
 pub mod card;
 pub mod commit;
+pub mod discovery;
 pub mod error;
 pub mod hub;
 mod import;
@@ -20,6 +21,7 @@ pub mod repo_admin;
 pub mod secret;
 mod storage_path;
 pub mod users;
+pub mod watches;
 pub mod xet;
 
 pub use backup::{
