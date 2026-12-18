@@ -19,6 +19,8 @@ use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetReques
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
+mod admin;
+
 /// Exit code used by subcommands that are not implemented yet.
 const NOT_IMPLEMENTED: u8 = 2;
 
@@ -40,7 +42,7 @@ enum Command {
     /// Import an existing git+LFS repository.
     Import(ImportArgs),
     /// Administrative user, token, and organization commands.
-    Admin,
+    Admin(admin::AdminArgs),
     /// Manage upstream mirrors.
     Mirror(mirror_cmd::MirrorArgs),
     /// Sweep unreferenced blobs.
@@ -100,7 +102,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Serve(args) => serve(args).await,
         Command::Import(args) => import(args).await,
-        Command::Admin => not_implemented("admin"),
+        Command::Admin(args) => admin::run(args).await,
         Command::Mirror(args) => mirror_cmd::run(args).await,
         Command::Gc => not_implemented("gc"),
         Command::Fsck => not_implemented("fsck"),
@@ -288,8 +290,26 @@ mod tests {
 
     #[test]
     fn stubs_parse() {
-        for name in ["admin", "gc", "fsck"] {
+        for name in ["gc", "fsck"] {
             Cli::try_parse_from(["melt", name]).expect("parse stub");
         }
+    }
+
+    #[test]
+    fn parses_admin_flags() {
+        let cli = Cli::try_parse_from([
+            "melt",
+            "admin",
+            "user",
+            "add",
+            "--data-dir",
+            "/srv/melt",
+            "--username",
+            "alice",
+            "--password",
+            "hunter2",
+        ])
+        .expect("parse admin");
+        assert!(matches!(cli.command, Command::Admin(_)));
     }
 }

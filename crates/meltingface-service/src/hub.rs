@@ -7,7 +7,7 @@ use meltingface_auth::{authorize_or_hf, is_reserved, Action, Actor};
 use meltingface_core::{Config, HfError, RepoId, RepoType};
 use meltingface_db::{CardMeta, Db, DbError, NewRepo, Repo};
 use meltingface_git::{EntryKind, GitRepo};
-use meltingface_store::{BlobStore as _, DynBlobStore, FsBlobStore};
+use meltingface_store::{DynBlobStore, FsBlobStore};
 
 use crate::card::{parse_card, MAX_README_BYTES};
 use crate::error::{db_error, store_error};

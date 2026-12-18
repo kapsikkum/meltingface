@@ -126,15 +126,26 @@ async fn password_actor(
         .map_err(|err| internal(err, "user lookup"))?;
 
     // Always burn one argon2 verification so unknown, disabled and
-    // password-less accounts cost the same as a wrong password.
-    let Some(user) = user.filter(|user| user.is_active() && user.password_hash.is_some()) else {
-        let _ = verify_password(password, dummy_hash());
+    // password-less accounts cost the same as a wrong password. Argon2 is
+    // CPU-heavy, so it runs off the async worker threads.
+    let (hash, known) = match user.filter(|user| user.is_active() && user.password_hash.is_some()) {
+        Some(user) => (user.password_hash.clone().unwrap_or_default(), Some(user)),
+        None => (String::new(), None),
+    };
+    let candidate = password.to_owned();
+    let verified = tokio::task::spawn_blocking(move || {
+        if hash.is_empty() {
+            let _ = verify_password(&candidate, dummy_hash());
+            false
+        } else {
+            verify_password(&candidate, &hash)
+        }
+    })
+    .await
+    .unwrap_or(false);
+    let Some(user) = known.filter(|_| verified) else {
         return Ok(None);
     };
-    let hash = user.password_hash.as_deref().unwrap_or_default();
-    if !verify_password(password, hash) {
-        return Ok(None);
-    }
 
     // Password logins are session-equivalent: no scope cap.
     Ok(Some(Actor::user(

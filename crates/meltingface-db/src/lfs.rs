@@ -134,6 +134,17 @@ impl Db {
         Ok(rows.into_iter().map(|(oid,)| oid).collect())
     }
 
+    /// Does `repo_id` reference `oid`? One indexed lookup, for single-object downloads.
+    pub async fn repo_references_lfs_oid(&self, repo_id: &str, oid: &str) -> Result<bool> {
+        let row: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM repo_lfs_refs WHERE repo_id = ? AND oid = ?")
+                .bind(repo_id)
+                .bind(oid)
+                .fetch_optional(self.read_pool())
+                .await?;
+        Ok(row.is_some())
+    }
+
     /// Repos that reference an oid (download authorization).
     pub async fn repo_ids_referencing_oid(&self, oid: &str) -> Result<Vec<String>> {
         let rows: Vec<(String,)> =

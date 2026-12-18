@@ -141,12 +141,23 @@ pub enum Route {
         /// Validated repo id.
         id: RepoId,
     },
-    /// `POST /{repo}[.git]/info/lfs/locks/verify`.
+    /// `POST /{repo}[.git]/info/lfs/locks/verify` and
+    /// `GET /{repo}[.git]/info/lfs/locks`.
     LfsLocksVerify {
         /// Model or dataset.
         repo_type: RepoType,
         /// Validated repo id.
         id: RepoId,
+    },
+    /// `GET|HEAD /{repo}[.git]/lfs/objects/{oid}` — the download action URL
+    /// handed out by the batch API.
+    LfsObject {
+        /// Model or dataset.
+        repo_type: RepoType,
+        /// Validated repo id.
+        id: RepoId,
+        /// Raw (percent-decoded) sha256 oid, validated by the handler.
+        oid: String,
     },
     /// An API endpoint without a repo id whose handler lands in a later wave
     /// (`whoami-v2`, `repos/create`, `repos/delete`, `repos/move`).
@@ -216,6 +227,23 @@ fn parse_file(repo_type: RepoType, body: &[&str]) -> Route {
         };
     }
 
+    if let Some(index) = keyword_index(body, |segment| segment == "lfs") {
+        let Some(id) = body
+            .get(..index)
+            .and_then(|segments| repo_id_from(segments, true))
+        else {
+            return Route::Unknown;
+        };
+        let rest = body.get(index + 1..).unwrap_or(&[]);
+        if rest.len() == 2 && rest[0] == "objects" {
+            let oid = percent_decode(rest[1]);
+            if !oid.is_empty() {
+                return Route::LfsObject { repo_type, id, oid };
+            }
+        }
+        return Route::Unknown;
+    }
+
     if let Some(index) = keyword_index(body, |segment| segment == "info") {
         let Some(id) = body
             .get(..index)
@@ -230,8 +258,12 @@ fn parse_file(repo_type: RepoType, body: &[&str]) -> Route {
         if rest.starts_with(&["lfs", "objects", "batch"]) {
             return Route::LfsBatch { repo_type, id };
         }
-        if rest.starts_with(&["lfs", "locks", "verify"]) {
-            return Route::LfsLocksVerify { repo_type, id };
+        if rest.first() == Some(&"lfs") && rest.get(1) == Some(&"locks") {
+            let tail = rest.get(2..).unwrap_or(&[]);
+            if tail.is_empty() || (tail.len() == 1 && tail[0] == "verify") {
+                return Route::LfsLocksVerify { repo_type, id };
+            }
+            return Route::Unknown;
         }
         return Route::Unknown;
     }
@@ -357,9 +389,9 @@ fn parse_api(segments: &[&str]) -> Route {
 fn api_repo_len(tokens: &[&str]) -> usize {
     if tokens.len() >= 3 && tokens.get(2).is_some_and(|segment| is_api_keyword(segment)) {
         2
-    } else if tokens.len() >= 2 && tokens.get(1).is_some_and(|segment| is_api_keyword(segment)) {
-        1
-    } else if tokens.len() == 1 {
+    } else if tokens.len() == 1
+        || (tokens.len() >= 2 && tokens.get(1).is_some_and(|segment| is_api_keyword(segment)))
+    {
         1
     } else {
         2
@@ -613,6 +645,29 @@ mod tests {
                 Route::LfsLocksVerify {
                     repo_type: RepoType::Model,
                     id: model("acme/tiny-model"),
+                },
+            ),
+            (
+                "/acme/tiny-model.git/info/lfs/locks",
+                Route::LfsLocksVerify {
+                    repo_type: RepoType::Model,
+                    id: model("acme/tiny-model"),
+                },
+            ),
+            (
+                "/acme/tiny-model.git/lfs/objects/aa11",
+                Route::LfsObject {
+                    repo_type: RepoType::Model,
+                    id: model("acme/tiny-model"),
+                    oid: "aa11".to_owned(),
+                },
+            ),
+            (
+                "/datasets/acme/tiny-data/lfs/objects/bb22",
+                Route::LfsObject {
+                    repo_type: RepoType::Dataset,
+                    id: model("acme/tiny-data"),
+                    oid: "bb22".to_owned(),
                 },
             ),
         ];

@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use axum::body::{to_bytes, Body};
 use axum::extract::State;
 use axum::response::Response;
 use axum::routing::get;
@@ -15,10 +16,13 @@ use uuid::Uuid;
 
 use crate::auth::AuthActor;
 use crate::error::{json_error, method_not_allowed, not_implemented, X_REQUEST_ID};
+use crate::list;
 use crate::repo_info;
 use crate::resolve;
 use crate::route::{self, Route};
 use crate::state::AppState;
+use crate::whoami;
+use crate::{commits, git_http, lfs, paths_info, refs, tree};
 
 /// Build the M1 router. `state` must already have been constructed by the
 /// binary; the router itself is `Clone` and cheap.
@@ -39,6 +43,7 @@ async fn dispatch(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    body: Body,
 ) -> Response {
     let request_id = headers
         .get(X_REQUEST_ID)
@@ -77,23 +82,110 @@ async fn dispatch(
                 repo_info::handle(&state, &actor, repo_type, &id, revision.as_ref(), query).await
             }
         }
-        Route::RepoList { repo_type } => not_implemented(&format!(
-            "GET /api/{} listing (repo search/filter/pagination)",
-            repo_type.api_segment()
-        )),
-        Route::Tree { .. } => not_implemented("GET /api/{t}/{repo}/tree/{rev} (file listing)"),
-        Route::PathsInfo { .. } => not_implemented("POST /api/{t}/{repo}/paths-info/{rev}"),
-        Route::Refs { .. } => not_implemented("GET /api/{t}/{repo}/refs"),
-        Route::Commits { .. } => not_implemented("GET /api/{t}/{repo}/commits/{rev}"),
-        Route::GitInfoRefs { .. } => {
-            not_implemented("GET /{repo}.git/info/refs (smart-HTTP advertisement)")
+        Route::RepoList { repo_type } => {
+            if let Some(response) = guard(&method, &GET_OR_HEAD) {
+                response
+            } else {
+                list::handle(&state, &actor, repo_type, query).await
+            }
         }
-        Route::GitRpc { .. } => not_implemented("POST /{repo}.git/git-{upload,receive}-pack"),
-        Route::LfsBatch { .. } => not_implemented("POST /{repo}.git/info/lfs/objects/batch"),
-        Route::LfsLocksVerify { .. } => not_implemented("POST /{repo}.git/info/lfs/locks/verify"),
-        Route::UnsupportedApi { action } => {
-            not_implemented(&format!("GET|POST /api/{action} (later milestone)"))
+        Route::Tree {
+            repo_type,
+            id,
+            revision,
+            path,
+        } => {
+            if let Some(response) = guard(&method, &GET_OR_HEAD) {
+                response
+            } else {
+                tree::handle(&state, &actor, repo_type, &id, &revision, &path, &uri).await
+            }
         }
+        Route::PathsInfo {
+            repo_type,
+            id,
+            revision,
+        } => {
+            if let Some(response) = guard(&method, &POST_ONLY) {
+                response
+            } else {
+                match to_bytes(body, MAX_JSON_BODY).await {
+                    Ok(bytes) => {
+                        paths_info::handle(&state, &actor, repo_type, &id, &revision, &bytes).await
+                    }
+                    Err(_) => json_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"),
+                }
+            }
+        }
+        Route::Refs { repo_type, id } => {
+            if let Some(response) = guard(&method, &GET_OR_HEAD) {
+                response
+            } else {
+                refs::handle(&state, &actor, repo_type, &id, query).await
+            }
+        }
+        Route::Commits {
+            repo_type,
+            id,
+            revision,
+        } => {
+            if let Some(response) = guard(&method, &GET_OR_HEAD) {
+                response
+            } else {
+                commits::handle(&state, &actor, repo_type, &id, &revision, &uri).await
+            }
+        }
+        Route::GitInfoRefs { repo_type, id } => {
+            if let Some(response) = guard(&method, &GET_OR_HEAD) {
+                response
+            } else {
+                git_http::info_refs(&state, &actor, &headers, query, repo_type, &id).await
+            }
+        }
+        Route::GitRpc {
+            repo_type,
+            id,
+            service,
+        } => {
+            if let Some(response) = guard(&method, &POST_ONLY) {
+                response
+            } else {
+                git_http::rpc(&state, &actor, &headers, repo_type, &id, service, body).await
+            }
+        }
+        Route::LfsBatch { repo_type, id } => {
+            if let Some(response) = guard(&method, &POST_ONLY) {
+                response
+            } else {
+                lfs::batch(&state, &actor, &headers, repo_type, &id, body).await
+            }
+        }
+        Route::LfsLocksVerify { repo_type, id } => {
+            if let Some(response) = guard(&method, &GET_OR_POST) {
+                response
+            } else {
+                lfs::locks(&state, &actor, &method, repo_type, &id).await
+            }
+        }
+        Route::LfsObject { repo_type, id, oid } => {
+            if let Some(response) = guard(&method, &GET_OR_HEAD) {
+                response
+            } else {
+                lfs::object(&state, &actor, &method, &headers, repo_type, &id, &oid).await
+            }
+        }
+        Route::UnsupportedApi { action } => match action.as_str() {
+            // `whoami-v2` is the current shape; `/api/whoami` is the legacy
+            // alias and answers the same body.
+            "whoami" | "whoami-v2" => {
+                if let Some(response) = guard(&method, &GET_ONLY) {
+                    response
+                } else {
+                    whoami::handle(&state, &actor, &headers).await
+                }
+            }
+            _ => not_implemented(&format!("GET|POST /api/{action} (later milestone)")),
+        },
         Route::Unsupported { action, .. } => {
             not_implemented(&format!("repo action {action:?} (M3 write surface)"))
         }
@@ -104,6 +196,12 @@ async fn dispatch(
 }
 
 static GET_OR_HEAD: [Method; 2] = [Method::GET, Method::HEAD];
+static POST_ONLY: [Method; 1] = [Method::POST];
+static GET_ONLY: [Method; 1] = [Method::GET];
+static GET_OR_POST: [Method; 2] = [Method::GET, Method::POST];
+
+/// Cap for buffered JSON/form bodies. Git RPC bodies are streamed, never buffered.
+const MAX_JSON_BODY: usize = 16 * 1024 * 1024;
 
 /// `None` when the method is allowed, else a `405` response.
 fn guard(method: &Method, allowed: &'static [Method]) -> Option<Response> {

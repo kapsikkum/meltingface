@@ -22,7 +22,7 @@ base64 = "0.22.1"
 # Same `rand_core` the argon2 stack uses; the `getrandom` feature is what makes
 # `OsRng` exist, and enabling it here unifies features across the graph.
 rand_core = { version = "0.6.4", features = ["getrandom"] }
+tokio.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
 tempfile.workspace = true

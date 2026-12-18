@@ -17,12 +17,21 @@ DATASET = "acme/tiny-data"
 HAVE_TRANSFORMERS = importlib.util.find_spec("transformers") is not None
 HAVE_DATASETS = importlib.util.find_spec("datasets") is not None
 
+try:
+    from importlib.metadata import version as _version
+
+    HUB_MAJOR = int(_version("huggingface_hub").split(".")[0])
+except Exception:  # pragma: no cover
+    HUB_MAJOR = 0
+
 pytestmark = [
     pytest.mark.ml,
     pytest.mark.skipif(
         not (HAVE_TRANSFORMERS and HAVE_DATASETS),
         reason="install the ml extra: `uv run --project tests/compat --extra ml pytest ...`",
     ),
+    # The pinned transformers/datasets need huggingface_hub 2.x.
+    pytest.mark.skipif(HUB_MAJOR < 2, reason="ml stack requires huggingface_hub>=2"),
 ]
 
 
