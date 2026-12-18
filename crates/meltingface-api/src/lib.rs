@@ -29,6 +29,7 @@ pub mod tree;
 pub mod util;
 pub mod whoami;
 pub mod xet;
+mod xet_read;
 
 pub use app::router;
 pub use error::ApiError;

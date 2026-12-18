@@ -1220,7 +1220,7 @@ fn is_xet_stage_name(name: &std::ffi::OsStr) -> bool {
     let Some((label, suffix)) = name.to_str().and_then(|name| name.split_once('-')) else {
         return false;
     };
-    matches!(label, "xorb" | "shard")
+    matches!(label, "xorb" | "shard" | "manifest")
         && uuid::Uuid::parse_str(suffix)
             .is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == suffix)
 }

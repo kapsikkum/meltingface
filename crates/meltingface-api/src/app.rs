@@ -79,7 +79,7 @@ async fn cas_entry(
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     let response = match route::parse(uri.path()) {
-        Route::Xet { tail } => xet::cas(&state, &method, &headers, &tail, body).await,
+        Route::Xet { tail } => xet::cas(&state, &method, &headers, &tail, uri.query(), body).await,
         _ => json_error(StatusCode::NOT_FOUND, "Not Found"),
     };
     finish(response, &request_id)
@@ -353,10 +353,13 @@ async fn dispatch(
             } else if write {
                 xet::write_token(&state, &actor, repo_type, &id, &revision, query).await
             } else {
-                xet::read_token()
+                crate::xet_read::read_token(
+                    &state, &actor, &headers, repo_type, &id, &revision, query,
+                )
+                .await
             }
         }
-        Route::Xet { tail } => xet::cas(&state, &method, &headers, &tail, body).await,
+        Route::Xet { tail } => xet::cas(&state, &method, &headers, &tail, query, body).await,
         Route::UnsupportedApi { action } => match action.as_str() {
             // `whoami-v2` is the current shape; `/api/whoami` is the legacy
             // alias and answers the same body.

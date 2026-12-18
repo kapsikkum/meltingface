@@ -7,7 +7,8 @@
 //! precedence client-side. Ranges answer `206` + `Content-Range`, and an
 //! unsatisfiable range answers `416` + `Content-Range: bytes */<size>`.
 //!
-//! We never compress, never advertise Xet, and refuse symlinks/submodules.
+//! We never compress and refuse symlinks/submodules. An opted-in server can
+//! advertise verified Xet layouts on negotiated LFS HEAD requests.
 
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
@@ -310,9 +311,25 @@ async fn resolve(
             etag: oid.as_str().to_owned(),
             linked: Some((oid.as_str().to_owned(), size)),
         };
-        let response_headers = resolve_headers(&meta, &plan, &commit, path);
+        let mut response_headers = resolve_headers(&meta, &plan, &commit, path);
 
         let body = if method == Method::HEAD {
+            if range.is_none() {
+                crate::xet_read::advertise(
+                    state,
+                    &repo,
+                    actor,
+                    headers,
+                    crate::xet_read::ResolvedFile {
+                        commit: &commit,
+                        path,
+                        oid,
+                        size,
+                    },
+                    &mut response_headers,
+                )
+                .await;
+            }
             Body::empty()
         } else {
             let reader = state

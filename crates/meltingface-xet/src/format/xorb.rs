@@ -182,6 +182,8 @@ pub fn rebuild_footerless(
 /// is checked against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XorbShape {
+    /// Stored physical file size (set when opened from disk).
+    pub stored_size: u64,
     /// Number of chunks.
     pub num_chunks: u32,
     /// Chunk hashes, in xorb order.
@@ -207,6 +209,7 @@ impl XorbShape {
             chunk_lens.push(object.uncompressed_chunk_length(index)?);
         }
         Ok(Self {
+            stored_size: 0,
             num_chunks,
             chunk_hashes: object.info.chunk_hashes.clone(),
             chunk_lens,

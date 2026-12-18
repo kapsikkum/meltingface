@@ -11,7 +11,9 @@
 //! | request | answer |
 //! |---|---|
 //! | `GET  /api/{t}/{repo}/xet-write-token/{rev}` | token JSON + `X-Xet-*` headers |
-//! | `GET  /api/{t}/{repo}/xet-read-token/{rev}` | `404` (downloads never use Xet) |
+//! | `GET  /api/{t}/{repo}/xet-read-token/{rev}?file=…` | file-scoped read token (opt-in) |
+//! | `GET  {casUrl}/v1/reconstructions/{hash}` | verified file layout (opt-in) |
+//! | `GET  {casUrl}/v1/fetch_term?grant=…` | signed xorb byte range (opt-in) |
 //! | `GET  {casUrl}/v1/chunks/{prefix}/{hash}` | `404` — disables global dedupe |
 //! | `POST {casUrl}/v1/xorb-grants/{prefix}/{hash}` | `404` — forces direct xorb upload |
 //! | `POST {casUrl}/v1/xorbs/{prefix}/{hash}` | ingest, `{"was_inserted":bool}` |
@@ -86,6 +88,10 @@ pub enum CasRequest {
     Shard,
     /// `.../v1/telemetry` (accepted and discarded).
     Telemetry,
+    /// `.../v1/reconstructions/{hash}`.
+    Reconstruction(String),
+    /// `.../v1/fetch_term?grant=...`.
+    FetchTerm,
     /// Anything else, including every `/v2/*` and grant/chunk path.
     NotFound,
 }
@@ -102,6 +108,10 @@ pub fn parse_cas(tail: &[&str]) -> CasRequest {
         },
         ["v1", "shards"] => CasRequest::Shard,
         ["v1", "telemetry"] => CasRequest::Telemetry,
+        ["v1", "reconstructions", hash] if hash_segment(hash) => {
+            CasRequest::Reconstruction((*hash).to_owned())
+        }
+        ["v1", "fetch_term"] => CasRequest::FetchTerm,
         _ => CasRequest::NotFound,
     }
 }
@@ -247,17 +257,6 @@ pub async fn write_token(
     }
 }
 
-/// `GET /api/{t}/{repo}/xet-read-token/{rev}` — never implemented.
-///
-/// Downloads stay on plain HTTP/LFS: we never emit `X-Xet-Hash`, so a client
-/// never asks for a read token (`docs/api-compat.md` §10.1).
-pub fn read_token() -> Response {
-    json_error(
-        StatusCode::NOT_FOUND,
-        "xet download tokens are not issued; downloads use plain HTTP",
-    )
-}
-
 /// A revision is acceptable when it is a branch (or a pull request reference),
 /// or when the repo has no commits yet (the first upload to a fresh repo must
 /// not be rejected).
@@ -297,7 +296,7 @@ async fn revision_acceptable(
 }
 
 /// Serialize the token body and attach the three `X-Xet-*` headers.
-fn token_response(body: &meltingface_xet::XetTokenResponse) -> Response {
+pub(crate) fn token_response(body: &meltingface_xet::XetTokenResponse) -> Response {
     let payload = match serde_json::to_string(body) {
         Ok(payload) => payload,
         Err(err) => {
@@ -329,6 +328,7 @@ pub async fn cas(
     method: &Method,
     headers: &HeaderMap,
     tail: &[String],
+    query: Option<&str>,
     body: Body,
 ) -> Response {
     let Some((repo_uuid, operation)) = tail.split_first() else {
@@ -367,6 +367,13 @@ pub async fn cas(
                 method_not_allowed(&[Method::POST])
             }
         }
+        CasRequest::Reconstruction(hash) if *method == Method::GET => {
+            crate::xet_read::reconstruction(state, headers, repo_uuid, &hash).await
+        }
+        CasRequest::FetchTerm if *method == Method::GET => {
+            crate::xet_read::fetch(state, headers, repo_uuid, query).await
+        }
+        CasRequest::Reconstruction(_) | CasRequest::FetchTerm => method_not_allowed(&[Method::GET]),
         CasRequest::NotFound => json_error(StatusCode::NOT_FOUND, "Not Found"),
     }
 }
@@ -525,6 +532,14 @@ async fn shard_upload(
             .await
         {
             return hf_error_response(err);
+        }
+        if let Some(manifest) = &file.read_manifest {
+            // The verified receipt is additive. A disk error here must leave
+            // ordinary HTTP reads and the existing upload path working.
+            if let Err(err) = store.xorbs().record_manifest(manifest).await {
+                tracing::warn!(repo = %repo.id, oid = %file.sha256, error = %err,
+                    "cannot record Xet read manifest; using HTTP fallback");
+            }
         }
         reconstructed += file.size;
     }

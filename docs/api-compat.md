@@ -189,8 +189,8 @@ Both accepted; prefer **200 with bytes**:
   (`utils/_http.py:1009-1012`), so include it.
 * Files > 50 GB (`constants.py:41`) are refused by the plain HTTP path
   (`file_download.py:383-388` V2). Because Xet is always available in V2 this only bites
-  non-Xet files, i.e. exactly our case: meltingface must document that a single file
-  larger than 50 GB cannot be downloaded by these clients without Xet.
+  non-Xet files, including files without a usable Xet manifest on meltingface.
+  See §10.1 for the opt-in native download path.
 
 ### 1.5 Errors on resolve
 
@@ -759,17 +759,12 @@ If it switched, the client `GET`s the refresh route (`xet-read-token`) and requi
 (`utils/_xet.py:89-101`, `constants.py:339-341`). There is **no** HTTP fallback for that
 file if that call fails.
 
-**Guarantee:** never emit
-
-* `X-Xet-Hash`
-* `X-Xet-Refresh-Route`
-* `Link: <...>; rel="xet-auth"`
-* `xetHash` in tree / paths-info items (feeds `_tree_cache.py`; then
-  `file_download.py:1947-1994` reconstructs Xet metadata with no HEAD call)
-
-Then `xet_file_data is None`, the resolve URL is used, and `http_get` runs — on V0, V1 and
-V2, regardless of `hf_xet`. This covers `hf_hub_download`, `snapshot_download` and
-`hf download`.
+By default no Xet download headers are emitted, so `hf_hub_download`, `snapshot_download`
+and `hf download` use HTTP. With `MELT_XET_READS_ENABLED=true`, a HEAD that opts in with
+`Accept: application/vnd.xet-fileinfo+json` can advertise `X-Xet-Hash` and
+`X-Xet-Refresh-Route` for an authorized file with verified local Xet metadata. Tree and
+paths-info never carry `xetHash`. Git/LFS-only files, mirrors, and old Xet files without a
+verified read manifest stay on HTTP. See [Xet ingest §5](xet-ingest.md#5-opt-in-native-downloads-p1).
 
 ### 10.2 Uploads — Xet is mandatory on 2.x clients, and meltingface serves it
 
@@ -819,9 +814,8 @@ if is_xet_available():
   and makes `upload_folder` use the single-commit path. It is the only way to force LFS on
   a 2.x client, and the compat gate asserts it explicitly. Not installing `hf_xet` is not
   viable: 2.x pulls it in automatically.
-* `GET /api/{t}s/{repo}/xet-read-token/{rev}` stays `404`: meltingface never advertises
-  `X-Xet-Hash`, so downloads never switch to Xet and never ask for a read token. The
-  `X-Xet-*` headers appear only on the write-token response, never on `resolve`.
+* Read tokens are independent of uploads. The server only issues them for the
+  opt-in, file-specific refresh route described in §10.1.
 * V0/V1 behaviour, for the legacy note: V0 let the server pick via `transfer: "xet"` (so
   answering `"basic"` defeated Xet even with `hf_xet` installed, `_commit_api.py:378-434`
   V0); V1 and V2 decide client-side (`_commit_api.py:396-412` V1/V2). On 1.x, `hf-xet` is
@@ -890,8 +884,9 @@ for V2; V0/V1 additionally need the items marked in §13.
 | `/api/{t}/{repo}/preupload/{rev}` | POST | M3 | `files[].{path, uploadMode, shouldIgnore}` — `shouldIgnore` mandatory, `oid` should be omitted; accept `gitIgnore` |
 | `/api/{t}/{repo}/commit/{rev}` | POST (ndjson) | M3 | 5 keys; `parentCommit`; `create_pr=1`; `commitUrl` with `/commit/`, `commitOid`, `pullRequestUrl` matching `/discussions/<n>`; accept many fast-forward commits (V2 pipeline) |
 | `/api/{t}/{repo}/xet-write-token/{rev}[?create_pr=1]` | GET | M3 | JSON `{accessToken, casUrl, exp}` + `X-Xet-Cas-Url` / `X-Xet-Access-Token` / `X-Xet-Token-Expiration`; HMAC token bound to repo UUID + branch/PR + write scope; `403` for mirrors, `404` when disabled |
-| `/api/{t}/{repo}/xet-read-token/{rev}` | GET | — | **404**; downloads never switch to Xet, so a read token is never needed |
-| `/xet/{repo_uuid}/v1/xorbs/{prefix}/{hash}`, `/xet/{repo_uuid}/v1/shards`, `/xet/{repo_uuid}/v1/telemetry` | POST, HEAD | M3 | native Xet CAS ingest: v1 only, repo-scoped URL, token and store; grant/chunk probes and v2 shards answer `404`; never emit `X-Xet-Hash` on `resolve` |
+| `/api/{t}/{repo}/xet-read-token/{rev}?file=…` | GET | P1 | opt-in, file-scoped token; `404` when disabled or missing a file selector |
+| `/xet/{repo_uuid}/v1/reconstructions/{hash}`, `/xet/{repo_uuid}/v1/fetch_term?grant=…` | GET | P1 | opt-in native reads; read token for reconstruction, signed exact byte range for fetch |
+| `/xet/{repo_uuid}/v1/xorbs/{prefix}/{hash}`, `/xet/{repo_uuid}/v1/shards`, `/xet/{repo_uuid}/v1/telemetry` | POST, HEAD | M3 | native Xet CAS ingest: v1 only, repo-scoped URL, token and store; grant/chunk probes and v2 shards answer `404` |
 | `GET /api/models/{repo}/safetensors-metadata/{path}` | GET | optional | only if `get_safetensors_metadata` must work; returns `{parameters, total}` style metadata |
 | `/api/buckets/...`, `/buckets/{id}/resolve/...` | — | non-goal | V2 bucket API (`X-File-Mode`, xet-based); do not implement |
 
@@ -982,4 +977,4 @@ Verified above; recorded so the plan can be corrected.
     quoted-looking or dotted etags now raise `FileMetadataError` instead of just
     producing odd cache paths.
 18. **HEAD now advertises `Accept: application/vnd.xet-fileinfo+json`** in 2.x. Return
-    200 with normal headers; do not 406, and do not interpret it as a Xet request.
+    normal resolve headers, not `406`. Only add Xet metadata for opt-in verified reads.

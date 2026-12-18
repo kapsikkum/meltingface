@@ -21,8 +21,8 @@ There is no server-side veto: `preupload`'s `uploadMode` must be `lfs` or `regul
 ignores whatever we answer. The only previously documented workaround was `HF_HUB_DISABLE_XET=1`
 (`api-compat.md:789-793`).
 
-Decision: **implement the Xet ingest side** so an unmodified `hf upload` works, and keep downloads
-plain HTTP/LFS.
+Decision: **implement the Xet ingest side** so an unmodified `hf upload` works. Downloads default
+to plain HTTP/LFS; native reads can be enabled independently as described in §5.
 
 ### Reference versions (all citations pinned to these)
 
@@ -492,20 +492,44 @@ Idempotency:
 
 ---
 
-## 5. Download side — nothing to do
+## 5. Opt-in native downloads (P1)
 
-* `huggingface_hub` only switches to Xet when `X-Xet-Hash` **and** (`Link: rel="xet-auth"` or
-  `X-Xet-Refresh-Route`) are present (`hub:utils/_xet.py:54-86`,
-  `hub:file_download.py:2082-2088`). We never emit them ⇒ `xet_file_data is None` ⇒ `http_get`
-  (`hub:file_download.py:2100`). This holds for V0/V1/V2 clients.
-* `HEAD` now sends `Accept: application/vnd.xet-fileinfo+json` when Xet is enabled
-  (`hub:file_download.py:1717-1726`). It is only a hint: the response is parsed for headers, and
-  `Content-Length`/`X-Repo-Commit` handling is unchanged (`hub:file_download.py:1735-1747`). Answer
-  with our normal 200 + headers; the header is harmless.
-* Keep `xetHash` out of tree/paths-info items (`api-compat.md:345-346`) so the tree cache cannot
-  reconstruct Xet metadata without a HEAD (`hub:file_download.py:1947-1994`).
-* Consequence to document in README: files > 50 GB cannot be *downloaded* by Xet-capable clients
-  without Xet (`api-compat.md:189-193`) — unchanged by this work, since we still serve plain HTTP.
+Set `MELT_XET_READS_ENABLED=true` (TOML: `xet_reads_enabled = true`) and leave `MELT_XET_ENABLED`
+on. Set `MELT_PUBLIC_URL` to the external Hub URL; clients must be able to reach the token and
+CAS URLs it generates. Leave reads off for the default HTTP/LFS behavior.
+
+1. Shard ingest writes a per-repo `read-v1/{ab}/{cd}/{sha256}` manifest only after its complete
+   verification pass and the existing LFS object/grant bookkeeping. The manifest ties the verified
+   SHA-256 and size to a Xet file hash and ordered xorb chunk ranges. The first verified layout
+   for a SHA-256 stays stable. Xorb and manifest installs use same-filesystem, no-replace hard
+   links from the staging directory so concurrent uploads cannot change a xorb's encoded offsets.
+2. An authorized, non-ranged resolve `HEAD` with `Accept: application/vnd.xet-fileinfo+json`
+   adds `X-Xet-Hash` and `X-Xet-Refresh-Route` only if it resolves a local LFS pointer with a
+   matching manifest and the backing xorbs exist at their recorded sizes. The refresh URL includes
+   the pinned commit and URL-safe encoded file path. ETag, size and direct `GET`/`Range` semantics
+   are unchanged. No `xetHash` is published by tree or paths-info.
+3. The refresh route repeats the normal Hub read checks and resolves that exact file. Its
+   short-lived read token is scoped to a repository UUID and one verified file, and records the
+   originating Hub credential's ID (or anonymous access). No Hub credential is sent to CAS.
+4. `/xet/{uuid}/v1/reconstructions/{file_hash}` returns real ordered terms and short-lived, signed
+   fetch URLs. File byte ranges are rounded only to the overlapping chunks; the client discards
+   bytes before and after its range. V2 reconstruction returns 404 so native clients use v1.
+5. `/xet/{uuid}/v1/fetch_term?grant=...` accepts only the exact signed HTTP byte range and streams
+   the stored serialized chunks (not the footer) in 64 KiB buffers. Both CAS requests recheck the
+   live repository, original token/account, normal read permission and repo-scoped LFS grant or
+   reference. Bearer and fetch grants are not interchangeable. Treat fetch query strings as
+   credentials and exclude them from reverse proxy access logs.
+
+**Fallback and upgrades:** Git/LFS-only uploads, imports, mirrors, and all pre-upgrade Xet ingests
+without a manifest stay on HTTP. Old raw shards are not proof of completed ingestion and are not
+indexed on startup; re-upload via native Xet to create a verified manifest. Manifests written by
+this version persist even if advertising is disabled, and travel with the Xet directory in an
+offline backup. Missing or truncated backing xorbs suppress advertising. Files with more than
+8192 segments, or which otherwise lack a usable manifest, stay on HTTP. `HF_HUB_DISABLE_XET=1`
+also selects HTTP. If a client has already selected native Xet, a later fetch failure is not an
+automatic HTTP retry in `huggingface_hub`; disable Xet on the client to retry over HTTP. The plain
+HTTP client path still has its 50 GB limit. See [`tests/xet_read/README.md`](../tests/xet_read/README.md)
+for separate native and large-file regressions.
 
 ---
 
@@ -586,8 +610,8 @@ Edge cases:
 15. Grants disabled: assert the client sent `POST /v1/xorb-grants/...` and got 404, then used
     `POST /v1/xorbs` (assert via request log).
 16. `/v2/shards` 404 → assert the client retried as v1 and cached v1 (`detected_shard_api_version`).
-17. Download of the uploaded file with `HF_HUB_DISABLE_XET` unset → plain HTTP path, no `X-Xet-*`
-    headers in our HEAD response.
+17. Download of the uploaded file with `HF_HUB_DISABLE_XET` unset and server read opt-in off →
+    plain HTTP path, no `X-Xet-*` headers in our HEAD response. Test opt-in reads separately (§5).
 
 Negative/robustness:
 

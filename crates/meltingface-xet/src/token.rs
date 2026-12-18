@@ -122,6 +122,29 @@ pub struct XetTokenResponse {
     pub exp: u64,
 }
 
+/// A file-specific read capability. `token_id` is the exact live Hub token
+/// that authorized it, or None for an anonymous public read.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct XetReadGrant {
+    pub repo_uuid: String,
+    pub token_id: Option<i64>,
+    pub oid: String,
+    pub hash: String,
+    pub size: u64,
+    pub exp: u64,
+    pub fetch: Option<XetFetchGrant>,
+}
+
+/// The fetch HTTP client does not send a bearer token. Its URL carries this
+/// signed restriction, authorizing one exact physical range with no footer.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct XetFetchGrant {
+    pub xorb: String,
+    pub start: u32,
+    pub end: u32,
+    pub stored_size: u64,
+}
+
 impl XetTokenResponse {
     /// The three `X-Xet-*` headers older `hf_xet` builds parse
     /// (`hub:utils/_xet.py:89-111`).
@@ -171,6 +194,14 @@ impl XetTokens {
 
     /// Mint a token for `claims`.
     pub fn issue(&self, claims: &XetTokenClaims) -> Result<String, XetError> {
+        self.issue_payload(claims)
+    }
+
+    pub fn issue_read(&self, claims: &XetReadGrant) -> Result<String, XetError> {
+        self.issue_payload(claims)
+    }
+
+    fn issue_payload(&self, claims: &impl Serialize) -> Result<String, XetError> {
         let payload =
             serde_json::to_vec(claims).map_err(|err| XetError::BadTokenPayload(err.to_string()))?;
         let encoded_payload = URL_SAFE_NO_PAD.encode(payload);
@@ -184,6 +215,22 @@ impl XetTokens {
 
     /// Verify `token` at `now` (unix seconds) and return its claims.
     pub fn verify(&self, token: &str, now: u64) -> Result<XetTokenClaims, XetError> {
+        let claims: XetTokenClaims = self.verify_payload(token)?;
+        if !claims.is_live(now) {
+            return Err(XetError::TokenExpired);
+        }
+        Ok(claims)
+    }
+
+    pub fn verify_read(&self, token: &str, now: u64) -> Result<XetReadGrant, XetError> {
+        let claims: XetReadGrant = self.verify_payload(token)?;
+        if claims.exp <= now {
+            return Err(XetError::TokenExpired);
+        }
+        Ok(claims)
+    }
+
+    fn verify_payload<T: serde::de::DeserializeOwned>(&self, token: &str) -> Result<T, XetError> {
         let token = token.trim();
         if token.len() > MAX_TOKEN_LEN {
             return Err(XetError::BadToken("token too long".to_owned()));
@@ -220,12 +267,8 @@ impl XetTokens {
         let payload = URL_SAFE_NO_PAD
             .decode(encoded_payload)
             .map_err(|err| XetError::BadToken(format!("payload is not base64url: {err}")))?;
-        let claims: XetTokenClaims = serde_json::from_slice(&payload)
-            .map_err(|err| XetError::BadToken(format!("invalid payload: {err}")))?;
-        if !claims.is_live(now) {
-            return Err(XetError::TokenExpired);
-        }
-        Ok(claims)
+        serde_json::from_slice(&payload)
+            .map_err(|err| XetError::BadToken(format!("invalid payload: {err}")))
     }
 
     /// Like [`Self::verify`], but also require the write scope.

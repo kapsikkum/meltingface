@@ -228,6 +228,55 @@ async fn xorb_put_then_shard_ingest_roundtrip() {
 }
 
 #[tokio::test]
+async fn verified_manifest_projects_ranges_without_exposing_other_chunks() {
+    let fixture = fixture().await;
+    let chunks = make_chunks(&[100, 256, 64]);
+    let (xorb_hash, body) = footerless_xorb(&chunks);
+    assert!(fixture
+        .xorbs
+        .put_footerless(&xorb_hash, &body)
+        .await
+        .unwrap());
+    let bytes = file_bytes(&chunks);
+    let shard = build_shard(&chunks, xorb_hash, sha256(&bytes), true);
+    let files = ingest_shard(&shard, &fixture.xorbs, &fixture.blobs, &fixture.tmp)
+        .await
+        .unwrap();
+    let file = &files[0];
+    assert!(fixture
+        .xorbs
+        .read_manifest(&file.sha256)
+        .await
+        .unwrap()
+        .is_none());
+    fixture
+        .xorbs
+        .record_manifest(file.read_manifest.as_ref().unwrap())
+        .await
+        .unwrap();
+
+    let reopened = XorbStore::new(&fixture.xet_root);
+    let manifest = reopened.read_manifest(&file.sha256).await.unwrap().unwrap();
+    assert!(manifest.available(&reopened).await);
+    let range = manifest.reconstruct(&reopened, 101..355).await.unwrap();
+    assert_eq!(range.offset_into_first_range, 1);
+    assert_eq!(range.terms.len(), 1);
+    assert_eq!(range.terms[0].chunks, 1..2);
+    assert_eq!(range.terms[0].unpacked_length, 256);
+    let fetch = &range.fetch[&xorb_hash][0];
+    assert_eq!(fetch.chunks, 1..2);
+    // An uncompressed serialized chunk has an 8-byte framing header.
+    assert_eq!(fetch.bytes, 108..372);
+    let another_repo = XorbStore::new(fixture.xet_root.join("other"));
+    assert!(another_repo
+        .read_manifest(&file.sha256)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!manifest.available(&another_repo).await);
+}
+
+#[tokio::test]
 async fn tampered_xorb_hash_is_rejected() {
     let fixture = fixture().await;
     let chunks = make_chunks(&[256, 512]);

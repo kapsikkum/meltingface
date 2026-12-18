@@ -63,10 +63,31 @@ pub(crate) async fn write_atomic(
     bytes: &[u8],
     label: &str,
 ) -> Result<(), XetError> {
+    install_atomic(tmp_dir, dest, bytes, label, false).await?;
+    Ok(())
+}
+
+/// Like `write_atomic`, but never replace a previously installed object.
+pub(crate) async fn install_once(
+    tmp_dir: &Path,
+    dest: &Path,
+    bytes: &[u8],
+    label: &str,
+) -> Result<bool, XetError> {
+    install_atomic(tmp_dir, dest, bytes, label, true).await
+}
+
+async fn install_atomic(
+    tmp_dir: &Path,
+    dest: &Path,
+    bytes: &[u8],
+    label: &str,
+    no_replace: bool,
+) -> Result<bool, XetError> {
     tokio::fs::create_dir_all(tmp_dir).await?;
     let tmp_path = tmp_dir.join(format!("{label}-{}", Uuid::new_v4()));
 
-    let staged: Result<(), XetError> = async {
+    let staged: Result<bool, XetError> = async {
         let mut file = tokio::fs::File::create(&tmp_path).await?;
         file.write_all(bytes).await?;
         file.sync_all().await?;
@@ -79,13 +100,23 @@ pub(crate) async fn write_atomic(
             )
         })?;
         tokio::fs::create_dir_all(parent).await?;
-        tokio::fs::rename(&tmp_path, dest).await?;
+        let inserted = if no_replace {
+            // Both paths are inside the repo's Xet store, on the same filesystem.
+            match tokio::fs::hard_link(&tmp_path, dest).await {
+                Ok(()) => true,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            tokio::fs::rename(&tmp_path, dest).await?;
+            true
+        };
         fsync_dir(parent).await?;
-        Ok(())
+        Ok(inserted)
     }
     .await;
 
-    if staged.is_err() {
+    if no_replace || staged.is_err() {
         let _ = tokio::fs::remove_file(&tmp_path).await;
     }
     staged

@@ -80,6 +80,7 @@ impl RepoXetStore {
 pub struct XetService {
     root: PathBuf,
     tokens: XetTokens,
+    read_tokens: Option<XetTokens>,
     limits: XetLimits,
     xorb_slots: Arc<Semaphore>,
     shard_slots: Arc<Semaphore>,
@@ -112,6 +113,9 @@ impl XetService {
         Ok(Self {
             root,
             tokens: XetTokens::new(derive_key(secret, XET_KEY_LABEL)),
+            read_tokens: cfg
+                .xet_reads_enabled
+                .then(|| XetTokens::new(derive_key(secret, "xet-read-v1"))),
             limits,
             xorb_slots: Arc::new(Semaphore::new(XORB_CONCURRENCY)),
             shard_slots: Arc::new(Semaphore::new(SHARD_CONCURRENCY)),
@@ -168,6 +172,18 @@ impl XetService {
     /// Token signer/verifier.
     pub fn tokens(&self) -> &XetTokens {
         &self.tokens
+    }
+
+    /// Separate key and opt-in switch for read capabilities.
+    pub fn read_tokens(&self) -> Option<&XetTokens> {
+        self.read_tokens.as_ref()
+    }
+
+    /// Open a read-only view of existing storage without creating directories.
+    pub fn read_store(&self, repo_id: &str) -> Option<XorbStore> {
+        self.read_tokens()?;
+        valid_repo_id(repo_id)
+            .then(|| XorbStore::with_limits(self.root.join(REPO_DIR).join(repo_id), self.limits))
     }
 
     /// Size caps enforced before any parsing.

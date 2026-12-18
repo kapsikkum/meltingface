@@ -22,6 +22,7 @@ use xet_core_structures::metadata_shard::xorb_structs::MDBXorbInfo;
 use crate::error::XetError;
 use crate::format::shard::parse_shard;
 use crate::format::XorbShape;
+use crate::read::{ReadManifest, Segment, MAX_SEGMENTS};
 use crate::store::{ShardStore, XorbHandle, XorbStore};
 
 /// Chunks read per blocking file read: 64 × 128 KiB worst case = 8 MiB in
@@ -37,6 +38,8 @@ pub struct IngestedFile {
     pub size: u64,
     /// Xet file merkle hash the shard claimed.
     pub xet_file_hash: MerkleHash,
+    /// Read layout, if small enough to serve using the native read protocol.
+    pub read_manifest: Option<ReadManifest>,
 }
 
 /// Validate a shard and materialize every file it describes into `blobs`.
@@ -64,8 +67,7 @@ pub async fn ingest_shard(
     // Phase 1: validate every file against the stored xorbs before touching the
     // blob store, so a shard with one bad file leaves nothing behind.
     let mut shapes: HashMap<MerkleHash, Arc<XorbShape>> = HashMap::new();
-    let mut prepared: Vec<(MerkleHash, Vec<BatchSpec>, Oid, u64)> =
-        Vec::with_capacity(shard.file_content.len());
+    let mut prepared = Vec::with_capacity(shard.file_content.len());
     let mut total_bytes: u64 = 0;
     for file in shard.file_content.values() {
         let (plan, expected_sha256, expected_size) =
@@ -83,11 +85,13 @@ pub async fn ingest_shard(
                 max: limits.max_reconstruct_bytes,
             });
         }
+        let manifest = read_manifest(file, &expected_sha256, expected_size, &shapes);
         prepared.push((
             file.metadata.file_hash,
             plan,
             expected_sha256,
             expected_size,
+            manifest,
         ));
     }
 
@@ -100,7 +104,7 @@ pub async fn ingest_shard(
     // recomputes sha256 and size; a lie in the shard is rejected and leaves no
     // blob behind. Re-running after a partial failure is idempotent.
     let mut ingested: Vec<IngestedFile> = Vec::with_capacity(prepared.len());
-    for (xet_file_hash, plan, expected_sha256, expected_size) in prepared {
+    for (xet_file_hash, plan, expected_sha256, expected_size, read_manifest) in prepared {
         let stream = batch_stream(xorbs.clone(), plan);
         let (sha256, size) = blobs
             .put_stream(Some((expected_sha256, expected_size)), stream)
@@ -109,10 +113,35 @@ pub async fn ingest_shard(
             sha256,
             size,
             xet_file_hash,
+            read_manifest,
         });
     }
 
     Ok(ingested)
+}
+
+fn read_manifest(
+    file: &MDBFileInfo,
+    oid: &Oid,
+    size: u64,
+    shapes: &HashMap<MerkleHash, Arc<XorbShape>>,
+) -> Option<ReadManifest> {
+    if file.segments.len() > MAX_SEGMENTS {
+        return None;
+    }
+    let mut file_end = 0;
+    let mut segments = Vec::with_capacity(file.segments.len());
+    for segment in &file.segments {
+        file_end += u64::from(segment.unpacked_segment_bytes);
+        segments.push(Segment {
+            xorb: segment.xorb_hash,
+            start: segment.chunk_index_start,
+            end: segment.chunk_index_end,
+            file_end,
+            stored_size: shapes.get(&segment.xorb_hash)?.stored_size,
+        });
+    }
+    ReadManifest::new(oid, file.metadata.file_hash, size, segments)
 }
 
 /// Validate one file entry and turn it into a chunk-batch plan.

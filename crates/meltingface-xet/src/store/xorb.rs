@@ -14,7 +14,7 @@ use xet_core_structures::xorb_object::XorbObject;
 
 use crate::error::XetError;
 use crate::format::xorb::{rebuild_footerless, RebuiltXorb, XorbShape};
-use crate::store::{fanout, write_atomic, XetLimits};
+use crate::store::{fanout, install_once, XetLimits};
 
 const XORBS_DIR: &str = "xorbs";
 const TMP_DIR: &str = "tmp";
@@ -90,8 +90,7 @@ impl XorbStore {
             });
         }
         let rebuilt = rebuild_footerless(hash, body, self.limits.max_xorb_bytes)?;
-        self.commit(hash, &rebuilt).await?;
-        Ok(true)
+        self.commit(hash, &rebuilt).await
     }
 
     /// Store a footerless xorb body read from a stream. The body is buffered
@@ -142,8 +141,10 @@ impl XorbStore {
             .map_err(|err| XetError::Io(io::Error::other(err.to_string())))?
     }
 
-    async fn commit(&self, hash: &MerkleHash, rebuilt: &RebuiltXorb) -> Result<(), XetError> {
-        write_atomic(&self.tmp_dir(), &self.path(hash), &rebuilt.bytes, "xorb").await
+    async fn commit(&self, hash: &MerkleHash, rebuilt: &RebuiltXorb) -> Result<bool, XetError> {
+        // A hash commits to decoded chunks, not their physical encoding. Keep
+        // byte offsets stable even when concurrent uploads use different encodings.
+        install_once(&self.tmp_dir(), &self.path(hash), &rebuilt.bytes, "xorb").await
     }
 }
 
@@ -179,7 +180,8 @@ impl XorbHandle {
                 actual: object.info.xorb_hash,
             });
         }
-        let shape = XorbShape::from_object(&object)?;
+        let mut shape = XorbShape::from_object(&object)?;
+        shape.stored_size = file.metadata()?.len();
         Ok(Self {
             file,
             object,
@@ -190,6 +192,11 @@ impl XorbHandle {
     /// Chunk layout from the footer.
     pub fn shape(&self) -> &XorbShape {
         &self.shape
+    }
+
+    /// Physical (serialized chunk) byte offsets, end exclusive.
+    pub fn byte_offsets(&self, start: u32, end: u32) -> Result<(u32, u32), XetError> {
+        Ok(self.object.get_byte_offset(start, end)?)
     }
 
     /// Read chunks `[start, end)`, decompressed and concatenated.

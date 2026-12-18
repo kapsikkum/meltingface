@@ -16,6 +16,7 @@
 pub mod error;
 pub mod format;
 pub mod ingest;
+pub mod read;
 pub mod store;
 pub mod token;
 

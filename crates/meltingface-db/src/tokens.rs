@@ -98,11 +98,25 @@ impl Db {
     /// have to special-case them (and gets the same response as an unknown
     /// token, which avoids leaking account state).
     pub async fn token_with_user_by_hash(&self, token_hash: &str) -> Result<Option<TokenWithUser>> {
-        let at = now();
-        let Some(token) = self.token_by_hash(token_hash).await? else {
+        self.live_token_with_user(self.token_by_hash(token_hash).await?)
+            .await
+    }
+
+    /// Revalidate the exact originating token for a derived credential.
+    pub async fn token_with_user_by_id(&self, id: i64) -> Result<Option<TokenWithUser>> {
+        let sql = format!("SELECT {TOKEN_COLUMNS} FROM tokens WHERE id = ?");
+        let token = sqlx::query_as::<_, Token>(&sql)
+            .bind(id)
+            .fetch_optional(self.read_pool())
+            .await?;
+        self.live_token_with_user(token).await
+    }
+
+    async fn live_token_with_user(&self, token: Option<Token>) -> Result<Option<TokenWithUser>> {
+        let Some(token) = token else {
             return Ok(None);
         };
-        if !token.is_live(at) {
+        if !token.is_live(now()) {
             return Ok(None);
         }
         let user_sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = ? AND disabled = 0");
