@@ -1,0 +1,199 @@
+name: compat
+
+# Mandatory Hugging Face wire-compatibility gate.
+#
+# - `build` compiles the `melt` binary exactly once and uploads it.
+# - every compatibility leg downloads that same binary; test legs never invoke
+#   cargo or nix, so nothing can rebuild or substitute a mock server
+# - reads and writes are gated against huggingface_hub 0.x, 1.x and 2.x
+# - 2.x writes must use the native Xet CAS; one extra 2.x leg forces the
+#   explicit HF_HUB_DISABLE_XET=1 LFS fallback
+# - the optional ML smoke tests run in a separate non-gating job
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compat-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  HF_HUB_DISABLE_TELEMETRY: "1"
+  HF_HUB_DISABLE_IMPLICIT_TOKEN: "1"
+
+jobs:
+  build:
+    name: build melt (once)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: melt-compat-build
+
+      - name: install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev
+
+      - name: build the server binary
+        # Cargo, not `nix build`: the artifact must run on the plain runner used
+        # by the test legs. It is the same Cargo.lock `nix/package.nix` consumes.
+        run: cargo build --locked --release -p melt
+
+      - name: package the binary
+        run: |
+          set -euo pipefail
+          test -x target/release/melt
+          mkdir -p "$RUNNER_TEMP/dist"
+          cp target/release/melt "$RUNNER_TEMP/dist/melt"
+          "$RUNNER_TEMP/dist/melt" --version
+
+      - name: upload the single melt build
+        uses: actions/upload-artifact@v4
+        with:
+          name: melt-linux-x86_64
+          path: ${{ runner.temp }}/dist/melt
+          if-no-files-found: error
+          retention-days: 2
+
+  compat:
+    name: compat ${{ matrix.suite }} / hub ${{ matrix.hub }} / xet ${{ matrix.xet }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suite: read, hub: "0.x", major: "0", spec: "<1", xet: native }
+          - { suite: read, hub: "1.x", major: "1", spec: ">=1,<2", xet: native }
+          - { suite: read, hub: "2.x", major: "2", spec: ">=2,<3", xet: native }
+          - { suite: write, hub: "0.x", major: "0", spec: "<1", xet: native }
+          - { suite: write, hub: "1.x", major: "1", spec: ">=1,<2", xet: native }
+          - { suite: write, hub: "2.x", major: "2", spec: ">=2,<3", xet: native }
+          - { suite: write, hub: "2.x", major: "2", spec: ">=2,<3", xet: lfs }
+    env:
+      MELT_COMPAT_SUITE: ${{ matrix.suite }}
+      MELT_COMPAT_HUB_SPEC: ${{ matrix.spec }}
+      MELT_COMPAT_EXPECT_HUB_MAJOR: ${{ matrix.major }}
+      MELT_COMPAT_XET_MODE: ${{ matrix.xet }}
+      MELT_XET_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: download the single melt build
+        uses: actions/download-artifact@v4
+        with:
+          name: melt-linux-x86_64
+          path: ${{ runner.temp }}/bin
+
+      - name: isolated git-lfs and runner state
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/bin/melt"
+          "$RUNNER_TEMP/bin/melt" --version
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends git-lfs libsqlite3-0
+          git lfs version
+          install -d "$RUNNER_TEMP/git" "$RUNNER_TEMP/xdg" "$RUNNER_TEMP/hf" "$RUNNER_TEMP/uv-cache"
+          : > "$RUNNER_TEMP/git/config"
+          {
+            echo "MELT_BIN=$RUNNER_TEMP/bin/melt"
+            echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/git/config"
+            echo "GIT_CONFIG_SYSTEM=/dev/null"
+            echo "GIT_CONFIG_NOSYSTEM=1"
+            echo "GIT_TERMINAL_PROMPT=0"
+            echo "XDG_CONFIG_HOME=$RUNNER_TEMP/xdg"
+            echo "HF_HOME=$RUNNER_TEMP/hf"
+            echo "HF_HUB_CACHE=$RUNNER_TEMP/hf/hub"
+            echo "HF_DATASETS_CACHE=$RUNNER_TEMP/hf/datasets"
+            echo "TRANSFORMERS_CACHE=$RUNNER_TEMP/hf/transformers"
+            echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache"
+          } >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      # run.sh fails closed: missing binary/fixtures, an empty selection, a
+      # skipped required test or a wrong client line all exit non-zero.
+      - name: compat gate
+        run: bash tests/compat/run.sh
+
+  # Never gates the workflow; kept separate so a broken ML stack cannot block
+  # the wire-compatibility gate.
+  ml-optional:
+    name: optional ML smoke / hub 2.x
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    continue-on-error: true
+    env:
+      MELT_COMPAT_SUITE: ml
+      MELT_COMPAT_HUB_SPEC: ">=2,<3"
+      MELT_COMPAT_EXPECT_HUB_MAJOR: "2"
+      MELT_COMPAT_XET_MODE: native
+      MELT_XET_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: download the single melt build
+        uses: actions/download-artifact@v4
+        with:
+          name: melt-linux-x86_64
+          path: ${{ runner.temp }}/bin
+
+      - name: isolated git-lfs and runner state
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/bin/melt"
+          "$RUNNER_TEMP/bin/melt" --version
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends git-lfs libsqlite3-0
+          git lfs version
+          install -d "$RUNNER_TEMP/git" "$RUNNER_TEMP/xdg" "$RUNNER_TEMP/hf" "$RUNNER_TEMP/uv-cache"
+          : > "$RUNNER_TEMP/git/config"
+          {
+            echo "MELT_BIN=$RUNNER_TEMP/bin/melt"
+            echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/git/config"
+            echo "GIT_CONFIG_SYSTEM=/dev/null"
+            echo "GIT_CONFIG_NOSYSTEM=1"
+            echo "GIT_TERMINAL_PROMPT=0"
+            echo "XDG_CONFIG_HOME=$RUNNER_TEMP/xdg"
+            echo "HF_HOME=$RUNNER_TEMP/hf"
+            echo "HF_HUB_CACHE=$RUNNER_TEMP/hf/hub"
+            echo "HF_DATASETS_CACHE=$RUNNER_TEMP/hf/datasets"
+            echo "TRANSFORMERS_CACHE=$RUNNER_TEMP/hf/transformers"
+            echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache"
+          } >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      - name: ML smoke tests (optional)
+        run: bash tests/compat/run.sh
+
+  gate:
+    name: compat gate
+    if: always()
+    needs: [build, compat]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: require every mandatory leg
+        run: |
+          set -euo pipefail
+          test "${{ needs.build.result }}" = success
+          test "${{ needs.compat.result }}" = success

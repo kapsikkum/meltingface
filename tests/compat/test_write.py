@@ -13,8 +13,11 @@ Requires the documented admin CLI contract::
 from __future__ import annotations
 
 import hashlib
+import os
+from pathlib import Path
 
 import pytest
+import requests
 
 import harness
 
@@ -184,9 +187,11 @@ def test_private_repo_invisible(write_api, anon_api, melt, other_token):
         other.model_info(repo_id)
 
 
-def test_read_scope_token_cannot_write(melt, write_api):
+def test_read_scope_token_cannot_write(melt, write_api, other_token):
     from huggingface_hub import HfApi
 
+    # `other_token` guarantees the account exists regardless of test order.
+    assert other_token
     read_token = melt.create_token("compatother", "compat-read-only", "read")
     reader = HfApi(endpoint=melt.endpoint, token=read_token)
 
@@ -194,3 +199,83 @@ def test_read_scope_token_cannot_write(melt, write_api):
     with pytest.raises(errors["HfHubHTTPError"]) as excinfo:
         reader.create_repo("compatother/nope-not-allowed", repo_type="model")
     assert excinfo.value.response.status_code in (401, 403)
+
+
+def test_upload_transport_is_native_xet_or_lfs(
+    melt, write_api, admin_token, cache_dir, tmp_path
+):
+    """Prove *which* ingest path a write took, not merely that it succeeded.
+
+    ``huggingface_hub`` 2.x uploads through the Xet CAS and has no automatic LFS
+    fallback, so a 2.x native-mode upload must create xorbs under the server's
+    ``{data}/xet`` tree.  0.x/1.x (and 2.x with ``HF_HUB_DISABLE_XET=1``) must
+    use the LFS batch path and leave that tree untouched.
+
+    The token routes are asserted at the same time: write tokens are issued,
+    read tokens are not (downloads stay plain HTTP/LFS).
+    """
+    repo_id = "compatadmin/transport-model"
+    write_api.create_repo(repo_id, repo_type="model", exist_ok=True)
+
+    headers = {"Authorization": "Bearer {}".format(admin_token)}
+    token_url = melt.url(
+        "/api/models/{}/xet-write-token/main".format(repo_id)
+    )
+    token_resp = requests.get(token_url, headers=headers, timeout=10)
+    assert token_resp.status_code == 200, token_resp.text[:400]
+    assert token_resp.headers.get("X-Xet-Cas-Url") == melt.endpoint + "/xet"
+    assert token_resp.headers.get("X-Xet-Access-Token")
+    assert token_resp.headers.get("X-Xet-Token-Expiration")
+
+    read_resp = requests.get(
+        melt.url("/api/models/{}/xet-read-token/main".format(repo_id)),
+        headers=headers,
+        timeout=10,
+    )
+    assert read_resp.status_code == 404, "downloads must stay on plain HTTP/LFS"
+
+    payload = big_payload()
+    local = tmp_path / "transport.bin"
+    local.write_bytes(payload)
+
+    before = harness.xet_xorb_files(melt)
+    commit = write_api.upload_file(
+        path_or_fileobj=local,
+        path_in_repo="transport.bin",
+        repo_id=repo_id,
+        commit_message="compat upload transport",
+    )
+    assert commit.oid
+    after = harness.xet_xorb_files(melt)
+
+    native_xet = (
+        harness.hub_major() == 2
+        and os.environ.get("MELT_COMPAT_XET_MODE", "native") == "native"
+    )
+    if native_xet:
+        assert after > before, (
+            "huggingface_hub 2.x in native mode must upload through the Xet CAS "
+            "(/xet/v1/xorbs); the server's xorb store did not grow"
+        )
+    else:
+        assert after == before, (
+            "the LFS fallback path must not create Xet xorbs (client major {}, "
+            "MELT_COMPAT_XET_MODE={})".format(
+                harness.hub_major(),
+                os.environ.get("MELT_COMPAT_XET_MODE", "native"),
+            )
+        )
+
+    info = write_api.model_info(repo_id, files_metadata=True)
+    siblings = {harness.sibling_name(s): s for s in info.siblings}
+    assert harness.lfs_info(siblings["transport.bin"]) == (
+        sha256_bytes(payload),
+        len(payload),
+    )
+
+    path = harness.download(
+        melt, repo_id, "transport.bin", cache_dir=cache_dir
+    )
+    got = Path(path).read_bytes()
+    assert not got.startswith(b"version https://git-lfs.github.com/spec/v1")
+    assert got == payload

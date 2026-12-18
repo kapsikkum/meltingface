@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+
+import harness
+
+#: git is driven through an environment that ignores the caller's global and
+#: system config (no credential helpers, no inherited LFS settings).
+git = harness.git
+git_env = harness.git_env
 
 
 MODEL = "acme/tiny-model"
@@ -18,48 +23,6 @@ pytestmark = pytest.mark.skipif(
     shutil.which("git") is None or shutil.which("git-lfs") is None,
     reason="git and git-lfs are required (run inside `nix develop`)",
 )
-
-
-def git_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env.update(
-        {
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_ASKPASS": "true",
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,  # no credential helpers / user config
-            "GIT_LFS_SKIP_SMUDGE": "",  # never inherit from the outer shell
-            # Equivalent of `git lfs install`, injected per process so the
-            # test does not depend on (or touch) any user/system git config.
-            "GIT_CONFIG_COUNT": "4",
-            "GIT_CONFIG_KEY_0": "filter.lfs.clean",
-            "GIT_CONFIG_VALUE_0": "git-lfs clean -- %f",
-            "GIT_CONFIG_KEY_1": "filter.lfs.smudge",
-            "GIT_CONFIG_VALUE_1": "git-lfs smudge -- %f",
-            "GIT_CONFIG_KEY_2": "filter.lfs.process",
-            "GIT_CONFIG_VALUE_2": "git-lfs filter-process",
-            "GIT_CONFIG_KEY_3": "filter.lfs.required",
-            "GIT_CONFIG_VALUE_3": "true",
-        }
-    )
-    return env
-
-
-def git(cwd: Path, *args: str, env: dict[str, str] | None = None, check: bool = True):
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        env=env or git_env(),
-    )
-    if check and proc.returncode != 0:
-        raise AssertionError(
-            "git {} failed (rc={})\nstdout: {}\nstderr: {}".format(
-                " ".join(args), proc.returncode, proc.stdout[-2000:], proc.stderr[-4000:]
-            )
-        )
-    return proc
 
 
 def head_sha(repo: Path) -> str:

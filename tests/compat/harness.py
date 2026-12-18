@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
+from importlib.metadata import PackageNotFoundError, version as dist_version
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -43,13 +44,36 @@ def binary_available() -> bool:
     return binary.is_file() and os.access(binary, os.X_OK)
 
 
-def skip_reason() -> str:
+def missing_binary_reason() -> str:
     return (
-        "meltingface server binary not found at {} — build it (`cargo build`) or "
-        "point MELT_BIN at it; the whole compat suite is skipped until then".format(
-            resolve_binary()
-        )
+        "mandatory compat gate: the meltingface server binary is missing at {}. "
+        "Build it once (`cargo build -p melt` or `nix build .#melt`) and point "
+        "MELT_BIN at the executable. This suite fails closed; it never skips "
+        "because of a missing binary.".format(resolve_binary())
     )
+
+
+# --------------------------------------------------------------------------- #
+# client identity
+# --------------------------------------------------------------------------- #
+
+
+def hub_version() -> str | None:
+    """Installed `huggingface_hub` version, or None when it is absent."""
+    try:
+        return dist_version("huggingface_hub")
+    except PackageNotFoundError:
+        return None
+
+
+def hub_major() -> int | None:
+    raw = hub_version()
+    if not raw:
+        return None
+    try:
+        return int(raw.split(".", 1)[0])
+    except ValueError:  # pragma: no cover - impossible for a released version
+        return None
 
 
 def free_port() -> int:
@@ -331,6 +355,83 @@ def stop_proc(proc: subprocess.Popen[bytes], timeout: float = 30.0) -> None:
 
 def cleanup_tree(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
+
+
+def xet_xorb_files(env: MeltEnv) -> int:
+    """Count stored `.xorb` files in the server's native Xet CAS store.
+
+    `hf_xet` uploads reach the server only through
+    `/api/.../xet-write-token/...` + `/xet/v1/xorbs/...`; the LFS path never
+    writes here. A non-zero count therefore proves the *native* Xet ingest ran,
+    not just that some upload transport succeeded.
+    """
+    root = env.data_dir / "xet"
+    if not root.is_dir():
+        return 0
+    return sum(1 for path in root.rglob("*.xorb") if path.is_file())
+
+
+# --------------------------------------------------------------------------- #
+# git helpers (isolated from the caller's global/system git config)
+# --------------------------------------------------------------------------- #
+
+#: `git lfs install` equivalent injected per process, so tests never depend on
+#: (or modify) the runner's git configuration.
+LFS_FILTER_CONFIG = (
+    ("filter.lfs.clean", "git-lfs clean -- %f"),
+    ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+    ("filter.lfs.process", "git-lfs filter-process"),
+    ("filter.lfs.required", "true"),
+)
+
+
+def git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for every test-created git process.
+
+    Ignores the runner's global/system config, disables credential prompts and
+    asks git-lfs not to inherit a smudge setting from the outer shell.
+    """
+    env = dict(os.environ)
+    env.update(
+        {
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": "true",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_LFS_SKIP_SMUDGE": "",
+            "GIT_CONFIG_COUNT": str(len(LFS_FILTER_CONFIG)),
+        }
+    )
+    for index, (key, value) in enumerate(LFS_FILTER_CONFIG):
+        env["GIT_CONFIG_KEY_{}".format(index)] = key
+        env["GIT_CONFIG_VALUE_{}".format(index)] = value
+    if extra:
+        env.update(extra)
+    return env
+
+
+def git(
+    cwd: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+    timeout: float = 300.0,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        env=env or git_env(),
+        timeout=timeout,
+    )
+    if check and proc.returncode != 0:
+        raise HarnessError(
+            "git {} failed (rc={})\nstdout: {}\nstderr: {}".format(
+                " ".join(args), proc.returncode, proc.stdout[-2000:], proc.stderr[-4000:]
+            )
+        )
+    return proc
 
 
 # --------------------------------------------------------------------------- #

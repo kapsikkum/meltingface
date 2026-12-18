@@ -1,40 +1,86 @@
-# meltingface HF wire-compatibility harness
+# meltingface HF wire-compatibility gate
 
-Black-box tests that gate the milestones in `.opencode/plan.md`. They drive the
+Black-box gate for the milestones in `.opencode/plan.md`. It drives the
 **unmodified** `huggingface_hub` client (plus real `git` / `git-lfs`) against a
-real `melt serve` process, so they assert the wire protocol, not internals.
+real `melt serve` process, so it asserts the wire protocol, not internals.
 
-Everything here fails or skips until the server exists. With no binary present
-the whole suite is skipped and exits 0.
+This suite is **fail-closed**. It is not a smoke test:
+
+* a missing `melt` binary is a failure, never a skip;
+* an unbuildable fixture (no `git-lfs`, bad `git`) is a failure;
+* a skipped non-`ml` test fails the run;
+* a run that collects zero tests fails;
+* a resolved `huggingface_hub` major line that does not match
+  `MELT_COMPAT_EXPECT_HUB_MAJOR` fails before collection.
+
+Only `test_ml.py` may skip (marker `ml`), and ML is never part of the gate.
 
 ## Prerequisites
 
-* run from the repo devshell (`nix develop`) — needs `git` and `git-lfs`
-* `uv` (in the devshell)
-* a built server: `target/debug/melt`, or `MELT_BIN=/path/to/melt`
+* a built server binary. CI builds `melt` **once** and every leg reuses that
+  artifact; the suite itself never runs `cargo` or `nix build`.
+* `git` and `git-lfs` (the flake devshell provides both)
+* `uv` (the flake devshell provides it)
+* isolated git config and HF caches (see below; CI and `run.sh` create them)
 
 ```sh
-nix develop -c uv run --project tests/compat pytest tests/compat          # default line: huggingface_hub 2.x
-bash tests/compat/run.sh                                                  # full matrix, re-execs into nix develop
-bash tests/compat/run.sh -k download -q                                   # extra args go to pytest
+MELT_BIN=target/debug/melt tests/compat/run.sh                    # full mandatory matrix
+MELT_BIN=target/debug/melt tests/compat/run.sh -k download -q     # extra args go to pytest
 ```
 
-The matrix (`tests/compat/run.sh`) runs three pinned client lines:
+`run.sh` re-execs into `nix develop` when `git-lfs` is missing, so a Nix host
+does not need it globally.
+
+## What the gate runs
+
+The full matrix (`tests/compat/run.sh` with no slice env) runs:
+
+| suite | client line | transport |
+|---|---|---|
+| read | 0.x (`<1`) | LFS / plain HTTP |
+| read | 1.x (`>=1,<2`) | LFS / plain HTTP |
+| read | 2.x (`>=2,<3`) | plain HTTP downloads (no `X-Xet-*`) |
+| write | 0.x | LFS |
+| write | 1.x | LFS |
+| write | 2.x | **native Xet CAS** (`/xet/v1/xorbs`, `/xet/v1/shards`) |
+| write | 2.x | **explicit LFS fallback** (`HF_HUB_DISABLE_XET=1`) |
+
+Write legs include the authenticated `git push` → `snapshot_download`
+regression (`test_push.py`) and prove the transport actually used: the 2.x
+native leg requires the server's `{data}/xet` xorb store to grow, while the
+0.x/1.x and LFS-fallback legs require it to stay untouched.
+
+CI calls `run.sh` once per leg instead of the full matrix:
 
 ```sh
-uv run --project tests/compat --with 'huggingface_hub<1'      pytest tests/compat   # 0.3x
-uv run --project tests/compat --with 'huggingface_hub>=1,<2'  pytest tests/compat   # 1.x
-uv run --project tests/compat --with 'huggingface_hub>=2,<3'  pytest tests/compat   # 2.x (= pyproject default)
+MELT_COMPAT_SUITE=read|write|all|ml \
+MELT_COMPAT_HUB_SPEC='<1'|'>=1,<2'|'>=2,<3' \
+MELT_COMPAT_EXPECT_HUB_MAJOR=0|1|2 \
+MELT_COMPAT_XET_MODE=native|lfs \
+MELT_BIN=/path/to/melt tests/compat/run.sh
 ```
 
-`tests/compat/pyproject.toml` pins `huggingface_hub>=2,<3`, so a plain
-`uv run --project tests/compat` resolves the 2.x line (currently 2.8.0);
-`--with` narrows the range for the older lines. Client-specific differences the
-helpers absorb: `ModelInfo.cardData` is a dict subclass (`CardData`) in every
-line, `RepoFile`/`RepoFolder`/`BlobLfsInfo`/`GitRefs`/`CommitInfo` field names
-are unchanged, error classes live in `huggingface_hub.errors` (also re-exported
-from `huggingface_hub.utils`), and the 2.x pytest plugin is disabled with
-`-p no:huggingface_hub` so a 2.x entry point cannot shadow a 0.3x install.
+`MELT_COMPAT_XET_MODE=lfs` is only valid on the 2.x line and sets
+`HF_HUB_DISABLE_XET=1` before `huggingface_hub` is imported.
+
+## Client isolation
+
+`conftest.py` sets, **before** `huggingface_hub` is imported: `HF_HOME` (fresh
+temp dir), `HF_HUB_DISABLE_TELEMETRY=1`, `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`;
+it unsets `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `HF_ENDPOINT`. Every client call
+passes `endpoint=` explicitly; the session fixture also patches
+`huggingface_hub.constants.ENDPOINT` and sets `HF_ENDPOINT` for the
+`transformers`/`datasets` paths that cannot take an endpoint argument.
+
+`run.sh` additionally gives every variant its own `GIT_CONFIG_GLOBAL` (empty
+file), `GIT_CONFIG_SYSTEM=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`,
+`XDG_CONFIG_HOME`, `HF_HOME` and `HF_HUB_CACHE`. `conftest.py` repeats that git
+isolation for the server's `git upload-pack`/`receive-pack` subprocesses, and
+test-created git processes use `harness.git_env()`: no credential helpers, no
+user/system config, no inherited `GIT_LFS_SKIP_SMUDGE`.
+
+The 2.x native leg also requires `hf_xet` to be installed; 2.x has no automatic
+LFS fallback, so a missing package is a gate failure, not a skip.
 
 ## Server contract assumed by the fixtures
 
@@ -50,12 +96,16 @@ The session fixture picks a free port, starts the server on a fresh temp data
 dir, imports the fixture repos **while the server is running**, then exposes
 `endpoint` / `api` / `melt` (see `conftest.py`). Import order is not asserted.
 
-M3 admin CLI contract used by `test_write.py`:
+Write legs use the documented admin CLI contract:
 
 ```sh
 melt admin user add    --data-dir D --username U --password P --admin
 melt admin token create --data-dir D --username U --name N --scope write   # token on stdout
 ```
+
+Xet ingest is enabled by default (`MELT_XET_ENABLED`, default on). The server
+issues write tokens and accepts the v1 CAS subset; read tokens answer `404` and
+`resolve` never advertises `X-Xet-*`, so downloads stay plain HTTP/LFS.
 
 ## Test modules
 
@@ -66,12 +116,20 @@ melt admin token create --data-dir D --username U --name N --scope write   # tok
 | `test_errors.py` | M1 | `RepositoryNotFoundError`, `RevisionNotFoundError`, `EntryNotFoundError`; raw `X-Error-Code` |
 | `test_headers.py` | M1 | `resolve` HEAD/GET headers: `X-Repo-Commit`, `ETag`, `X-Linked-Etag`/`X-Linked-Size`, `Accept-Ranges`, `nosniff`, no Xet headers, `Range` |
 | `test_git.py` | M1 | `git clone` (with/without `.git`, branch, tag, dataset) + `git lfs pull`, byte-identical |
-| `test_ml.py` | M1 (opt) | `AutoConfig`, `AutoTokenizer`, `datasets.load_dataset`; marker `ml`, needs the extra |
-| `test_write.py` | M3 | `create_repo`, `upload_folder` (small + 12 MiB LFS), stale `parent_commit` → 412, branch/tag, `delete_file`, private repo invisibility, read-scope token cannot write |
+| `test_ml.py` | optional | `AutoConfig`, `AutoTokenizer`, `datasets.load_dataset`; marker `ml`, needs the extra, never gates CI |
+| `test_write.py` | M3 | `create_repo`, `upload_folder` (small + 12 MiB LFS), stale `parent_commit` → 409, branch/tag, `delete_file`, private repo invisibility, read-scope token cannot write, native-Xet vs LFS transport |
+| `test_push.py` | M3 | authenticated `git push` (small files + 12 MiB LFS) is indexed, then `snapshot_download` serves the pushed content |
 
-Markers: `m3` is deselected by default (`addopts = -m "not m3"`); enable with
-`-m m3`. `ml` tests are skipped unless installed:
-`uv run --project tests/compat --extra ml pytest tests/compat`.
+Markers: `m3` is deselected by default (`addopts = -m "not m3"`); the gate
+passes an explicit `-m` per leg. `ml` tests are skipped unless installed:
+
+```sh
+MELT_BIN=target/debug/melt MELT_COMPAT_SUITE=ml \
+MELT_COMPAT_HUB_SPEC='>=2,<3' MELT_COMPAT_EXPECT_HUB_MAJOR=2 \
+  tests/compat/run.sh
+```
+
+(`run.sh` adds `--extra ml` for the `ml` suite.)
 
 ## Fixtures
 
@@ -87,41 +145,21 @@ debugging `melt import`):
 
 `fixtures.json` (also returned by `build_all_fixtures`) records per revision:
 commit sha, and for every file its `blob_sha1` (regular-file ETag), `sha256`
-(LFS oid), `size`, `lfs` flag. Tests assert against that, not against literals.
+(LFS oid), `size`, `lfs` flag. Tests assert against that, not literals.
 
 ```sh
 nix develop -c python3 tests/compat/build_fixtures.py /tmp/melt-fixtures
-```
-
-## Client isolation
-
-`conftest.py` sets, **before** `huggingface_hub` is imported: `HF_HOME` (fresh
-temp dir), `HF_HUB_DISABLE_TELEMETRY=1`, `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`;
-it unsets `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `HF_ENDPOINT`. Every client call
-passes `endpoint=` explicitly; the session fixture also patches
-`huggingface_hub.constants.ENDPOINT` and sets `HF_ENDPOINT` for the
-`transformers`/`datasets` paths that cannot take an endpoint argument.
-
-`HF_HUB_DISABLE_XET` is deliberately **not** set: the server must work with an
-Xet-capable client that is willing to negotiate it. Both pinned client lines
-currently hard-depend on `hf-xet`, so the suite always runs with it installed.
-To additionally exercise the no-Xet fallback (client without `hf_xet`):
-
-```sh
-uv sync --project tests/compat
-uv pip uninstall --python tests/compat/.venv hf-xet
-uv run --no-sync --project tests/compat pytest tests/compat
 ```
 
 ## Assumptions / notes for server authors
 
 * `GET /healthz` returns 200 once the HTTP listener is up (the fixture imports
   repos *after* readiness, while the server runs).
-* `melt import` exits 0 and is idempotent enough for a fresh data dir; it must
-  ingest LFS objects from `.git/lfs/objects` and rewrite pointer files.
+* `melt import` is idempotent enough for a fresh data dir; it must ingest LFS
+  objects from `.git/lfs/objects` and rewrite pointer files.
 * `resolve` serves LFS bytes directly (200) instead of a 302; `huggingface_hub`
   accepts either. `ETag` for LFS is the sha256, for regular files the git blob
-  sha1, both possibly quoted (`X-Linked-Etag` may be quoted too).
+  sha1 (`X-Linked-Etag` may be quoted too).
 * Revision resolution order: full sha → branch → tag, with URL-encoded `/`
   in branch names (`dev%2Ffeature`).
 * Dataset resolve URLs are `/datasets/...`; legacy single-segment ids
@@ -130,8 +168,9 @@ uv run --no-sync --project tests/compat pytest tests/compat
   content `sha256` and `size` (tests assert both).
 * Mixed csv/jsonl `data/` dirs cannot be auto-inferred by `datasets`; that one
   client limitation skips instead of failing (`test_load_dataset_repo_auto_inference`).
-* No `X-Xet-Hash` / xet-auth `Link` headers: tests fail if any `*xet*` header is
-  advertised.
+* No `X-Xet-Hash` / xet-auth `Link` headers on `resolve`: tests fail if any
+  `*xet*` response header is advertised. Write tokens and the v1 CAS subset are
+  implemented for uploads.
 * `--melt-keep-artifacts` keeps the temp data dir + server log (path printed in
-  the `HF_HOME` header line) for post-mortems; `MELT_READY_TIMEOUT` (default 120 s)
-  tunes server startup.
+  the header) for post-mortems; `MELT_READY_TIMEOUT` (default 120 s) tunes
+  server startup.
