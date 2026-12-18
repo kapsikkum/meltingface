@@ -107,16 +107,30 @@ pub async fn enqueue_sync(db: &Db, mirror_id: i64) -> Result<Job, DbError> {
     if let Some(job) = active_job(db, mirror_id).await? {
         return Ok(job);
     }
-    let payload = serde_json::json!({ "mirror_id": mirror_id }).to_string();
-    match db
-        .enqueue_job(mirror::JOB_KIND, &payload, Some(mirror_id), None)
-        .await
-    {
-        Ok(job) => Ok(job),
-        Err(err) => match active_job(db, mirror_id).await? {
-            Some(job) => Ok(job),
-            None => Err(err),
-        },
+    // Copy the latest job's payload until the first sync has published. A CLI
+    // sync after a failed approval is a retry, not permission to discard pins.
+    let at = now();
+    let job = sqlx::query_as::<_, Job>(
+        "INSERT INTO jobs (kind, payload, state, max_attempts, created_at, run_after, mirror_id)
+         SELECT ?1, COALESCE((SELECT job.payload FROM jobs job
+                              WHERE job.mirror_id = mirror.id AND job.kind = ?1
+                                AND mirror.last_sync_at IS NULL ORDER BY job.id DESC LIMIT 1), ?2),
+                'queued', ?3, ?4, ?4, mirror.id
+         FROM mirrors mirror WHERE mirror.id = ?5
+           AND NOT EXISTS (SELECT 1 FROM jobs active WHERE active.mirror_id = mirror.id
+                           AND active.state IN ('queued', 'running'))
+         RETURNING *",
+    )
+    .bind(mirror::JOB_KIND)
+    .bind(serde_json::json!({ "mirror_id": mirror_id }).to_string())
+    .bind(meltingface_db::DEFAULT_MAX_ATTEMPTS)
+    .bind(at)
+    .bind(mirror_id)
+    .fetch_optional(db.write_pool())
+    .await?;
+    match job {
+        Some(job) => Ok(job),
+        None => active_job(db, mirror_id).await?.ok_or(DbError::NotFound),
     }
 }
 
@@ -197,6 +211,9 @@ pub struct SchedulerReport {
 /// retries stays parked instead of re-queueing once a minute, and
 /// `melt mirror sync` is how an operator retries it.
 pub async fn scheduler_pass(hub: &Hub) -> Result<SchedulerReport, DbError> {
+    // Startup can precede expiry of a lease left by a crashed worker. Reap it
+    // on the next tick instead of leaving an exhausted attempt running forever.
+    hub.db.requeue_expired_jobs().await?;
     let at = now();
     let mut report = SchedulerReport::default();
     for mirror in hub.db.list_mirrors().await? {
@@ -368,7 +385,17 @@ pub async fn run_claimed_job(
                     // keeps it in the scheduler's rotation.
                     if retried.state == "failed" {
                         if let Some(mirror_id) = job.mirror_id {
-                            if let Err(err) = hub.db.set_mirror_state(mirror_id, "error").await {
+                            // A manual retry can win the race after the job row
+                            // fails. Never park that newer job's mirror.
+                            let update = sqlx::query(
+                                "UPDATE mirrors SET state = 'error' WHERE id = ? AND state <> 'paused'
+                                 AND NOT EXISTS (SELECT 1 FROM jobs WHERE mirror_id = mirrors.id AND id > ?)",
+                            )
+                            .bind(mirror_id)
+                            .bind(retried.id)
+                            .execute(hub.db.write_pool())
+                            .await;
+                            if let Err(err) = update {
                                 tracing::warn!(
                                     mirror = mirror_id,
                                     error = %err,

@@ -198,7 +198,7 @@ async fn dispatch(
         Page::AdminUsers => account::admin_users(&state, ctx).await,
         Page::AdminMirrors => mirrors::dashboard(&state, ctx, false).await,
         Page::AdminMirrorStatus => mirrors::dashboard(&state, ctx, true).await,
-        Page::AdminMirrorNew => mirrors::new_form(&state, ctx, &request).await,
+        Page::AdminMirrorNew => mirrors::new_form(&state, ctx, &request),
         Page::AdminMirrorPreview => mirrors::preview(&state, ctx, &session, request).await,
         Page::AdminMirrorSelect => mirrors::select(&state, ctx, &session, request).await,
         Page::AdminMirrorEnqueue => mirrors::enqueue(&state, ctx, &session, request).await,

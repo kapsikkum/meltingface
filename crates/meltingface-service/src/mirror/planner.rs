@@ -42,9 +42,17 @@ pub(super) struct ApprovedPlan {
     refs: BTreeMap<String, String>,
     include: Vec<String>,
     exclude: Vec<String>,
+    // Older approved jobs still get live, fail-closed visibility checks.
+    #[serde(default)]
+    visibility: Option<(bool, bool)>,
 }
 
 impl ApprovedPlan {
+    pub(super) fn matches_visibility(&self, info: &meltingface_mirror::RepoInfo) -> bool {
+        self.visibility
+            .is_none_or(|flags| flags == visibility(info))
+    }
+
     pub(super) fn matches(
         &self,
         default_branch: &str,
@@ -83,10 +91,12 @@ pub struct PlannerFile {
 pub struct MirrorPreview {
     approved: ApprovedPlan,
     pub fingerprint: String,
+    pub snapshot: String,
     pub refs: Vec<PlannerRef>,
     pub files: Vec<PlannerFile>,
     pub total_bytes: u64,
     pub missing_bytes: u64,
+    pub temporary_bytes: u64,
     pub local_objects: usize,
     pub missing_objects: usize,
     pub free_bytes: u64,
@@ -97,7 +107,11 @@ pub struct MirrorPreview {
 
 impl MirrorPreview {
     pub fn fits(&self) -> bool {
-        self.free_bytes >= self.missing_bytes.saturating_add(self.reserve_bytes)
+        self.free_bytes
+            >= self
+                .missing_bytes
+                .saturating_add(self.temporary_bytes)
+                .saturating_add(self.reserve_bytes)
     }
 }
 
@@ -106,6 +120,31 @@ pub(super) fn drift() -> HfError {
         "The upstream refs, selection or local storage changed. Preview again before queuing."
             .into(),
     )
+}
+
+fn visibility(info: &meltingface_mirror::RepoInfo) -> (bool, bool) {
+    let gated = info.gated.is_gated();
+    (info.private || gated, gated)
+}
+
+pub(super) async fn pinned_repo_info(
+    client: &UpstreamClient,
+    kind: RepoType,
+    repo: &RepoId,
+    sha: &str,
+) -> Result<meltingface_mirror::RepoInfo, HfError> {
+    let revision = Revision::new(sha).map_err(|err| HfError::BadRequest(err.to_string()))?;
+    let info = client
+        .repo_visibility(kind, repo, &revision)
+        .await
+        .map_err(mirror_error)?;
+    if info.disabled {
+        return Err(HfError::Disabled);
+    }
+    if info.commit_sha() != Some(sha) {
+        return Err(drift());
+    }
+    Ok(info)
 }
 
 #[derive(Clone, Copy)]
@@ -163,19 +202,12 @@ async fn inspect(
         return Err(drift());
     }
 
-    let revision = Revision::new(head_sha).map_err(|err| HfError::BadRequest(err.to_string()))?;
-    let info = client
-        .repo_info(request.kind, &request.repo, &revision)
-        .await
-        .map_err(mirror_error)?;
-    if info.disabled {
-        return Err(HfError::Disabled);
-    }
-    let gated = info.gated.is_gated();
-    let private = gated || info.private;
+    let info = pinned_repo_info(&client, request.kind, &request.repo, &head_sha).await?;
+    let (private, gated) = visibility(&info);
     let git = GitRepo::open(staging.path())?;
     let pointers = staged_pointers(&git, &selected).await?;
     let plan = staged_download_plan(hub, &pointers, &filter).await?;
+    let temporary_bytes = temporary_copy_bytes(&plan, options.concurrency);
     let local: HashSet<&Oid> = plan.already_have.iter().collect();
     let selected_paths: HashSet<&str> = pointers.iter().map(|(_, path, _)| path.as_str()).collect();
     if request
@@ -227,7 +259,13 @@ async fn inspect(
         refs: selected.into_iter().map(|r| (r.name, r.sha)).collect(),
         include: request.include.clone(),
         exclude,
+        visibility: Some((private, gated)),
     };
+    let snapshot = hex::encode(Sha256::digest(serde_json::to_vec(&(
+        &approved.default_branch,
+        &approved.refs,
+        approved.visibility,
+    ))?));
     // Free space fluctuates even with unchanged inputs; check the threshold
     // again, but reject changes to refs, visibility, selection, cache or reserve.
     let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&(
@@ -237,15 +275,18 @@ async fn inspect(
         gated,
         options.reserve_bytes,
         total_bytes,
+        temporary_bytes,
         &plan.already_have,
     ))?));
     Ok(MirrorPreview {
         approved,
         fingerprint,
+        snapshot,
         refs,
         files,
         total_bytes,
         missing_bytes: plan.total_bytes,
+        temporary_bytes,
         local_objects: plan.already_have_count(),
         missing_objects: plan.wanted_count(),
         free_bytes,
@@ -264,8 +305,8 @@ pub async fn enqueue_preview(
     let preview = inspect(hub, request, PreviewMode::Confirm).await?;
     if !preview.fits() {
         return Err(HfError::Conflict(format!(
-            "Not enough disk space: {} bytes free, {} bytes missing, {} bytes reserved.",
-            preview.free_bytes, preview.missing_bytes, preview.reserve_bytes
+            "Not enough disk space: {} bytes free, {} bytes missing, {} bytes for temporary copies, {} bytes reserved.",
+            preview.free_bytes, preview.missing_bytes, preview.temporary_bytes, preview.reserve_bytes
         )));
     }
     if preview.fingerprint != fingerprint {

@@ -63,8 +63,8 @@ pub(crate) fn client(
     endpoint: &str,
     stored_token_ref: Option<&str>,
 ) -> Result<UpstreamClient, Unavailable> {
-    let endpoint = parse_endpoint(endpoint).ok_or(Unavailable::InvalidEndpoint)?;
-    let config = mirror::upstream_config(hub, endpoint.as_str(), stored_token_ref)
+    parse_endpoint(endpoint).ok_or(Unavailable::InvalidEndpoint)?;
+    let config = mirror::stored_upstream(hub, endpoint, stored_token_ref)
         .map_err(|_| Unavailable::InvalidEndpoint)?;
     UpstreamClient::new(config).map_err(Unavailable::from)
 }

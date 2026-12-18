@@ -1,5 +1,5 @@
-//! Bounded, direct metadata reads for discovery and watches. Unlike file
-//! downloads, these must not follow redirects or contact other origins.
+//! Bounded, direct metadata reads for discovery, watches, and publication.
+//! Unlike file downloads, these do not follow redirects or contact other origins.
 
 use std::time::Duration;
 
@@ -10,13 +10,14 @@ use secrecy::ExposeSecret;
 use serde::{de::DeserializeOwned, Deserialize};
 
 use crate::client::retry_after;
-use crate::{MirrorError, MirrorResult, RepoSibling, UpstreamClient};
+use crate::{Gated, MirrorError, MirrorResult, RepoInfo, RepoSibling, UpstreamClient};
 
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum number of results shown per repository type from the first page.
 pub const SEARCH_LIMIT: usize = 20;
 const SEARCH_BYTES: usize = 256 * 1024;
 const FILE_METADATA_BYTES: usize = 4 * 1024 * 1024;
+const VISIBILITY_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct SearchHit {
@@ -84,6 +85,37 @@ impl UpstreamClient {
             return Err(invalid_metadata());
         }
         Ok(sha)
+    }
+
+    /// Get publication metadata from the configured endpoint. Unlike general
+    /// metadata, missing privacy or gating fields are errors.
+    pub async fn repo_visibility(
+        &self,
+        kind: RepoType,
+        repo: &RepoId,
+        revision: &Revision,
+    ) -> MirrorResult<RepoInfo> {
+        #[derive(Deserialize)]
+        struct Visibility {
+            sha: String,
+            private: bool,
+            gated: Option<Gated>,
+            #[serde(default)]
+            disabled: bool,
+        }
+
+        let url = self.api_url(kind, repo, &["revision", revision.as_str()])?;
+        let info: Visibility = self.get_metadata(url, true, VISIBILITY_BYTES, true).await?;
+        if !valid_git_oid(&info.sha) || self.contains_token(&info.sha) {
+            return Err(invalid_metadata());
+        }
+        Ok(RepoInfo {
+            sha: Some(info.sha.to_ascii_lowercase()),
+            private: info.private,
+            gated: info.gated.ok_or_else(invalid_metadata)?,
+            disabled: info.disabled,
+            ..RepoInfo::default()
+        })
     }
 
     /// File metadata for a pinned SHA. Missing metadata must not look like

@@ -23,8 +23,10 @@
         <td>
           {% if let Some(row) = mirror.job %}
           <span class="pill">{{ row.job.state }}</span> <span class="muted">#{{ row.job.id }} · {{ row.job.attempts }}/{{ row.job.max_attempts }} attempts</span>
-          {% if row.job.bytes_total > 0 %}
-          <div><progress aria-label="LFS download progress for {{ mirror.local }}" value="{{ row.job.bytes_done }}" max="{{ row.job.bytes_total }}"></progress></div>
+           {% if row.job.files_total > 0 %}
+           {% if row.job.bytes_total > 0 %}
+           <div><progress aria-label="LFS download progress for {{ mirror.local }}" value="{{ row.job.bytes_done }}" max="{{ row.job.bytes_total }}"></progress></div>
+           {% endif %}
           <div class="muted">{{ row.done }} / {{ row.total }} · {{ row.job.files_done }}/{{ row.job.files_total }} objects</div>
           {% endif %}
           {% if let Some(message) = row.message %}<div>{{ message }}</div>{% endif %}

@@ -68,6 +68,8 @@ struct Draft {
     token: String,
     plan: PlannerRequest,
     fingerprint: String,
+    #[serde(default)]
+    snapshot: String,
 }
 
 #[derive(Deserialize)]
@@ -130,7 +132,7 @@ fn planner_page(
     })
 }
 
-pub(crate) async fn new_form(
+pub(crate) fn new_form(
     state: &WebState,
     ctx: Context,
     request: &Request,
@@ -188,7 +190,7 @@ pub(crate) async fn preview(
         exclude: lines(&fields.exclude),
         omitted_paths: Default::default(),
     };
-    show_preview(state, ctx, session, plan).await
+    show_preview(state, ctx, session, plan, None).await
 }
 
 async fn show_preview(
@@ -196,9 +198,16 @@ async fn show_preview(
     ctx: Context,
     session: &Session,
     plan: PlannerRequest,
+    previous_snapshot: Option<&str>,
 ) -> Result<Response, WebError> {
     let _slot = planner_slot(state)?;
     let preview = mirror::preview(&state.app.hub, &plan).await?;
+    if previous_snapshot.is_some_and(|snapshot| snapshot != preview.snapshot) {
+        return Err(HfError::Conflict(
+            "Upstream refs or visibility changed. Preview again.".into(),
+        )
+        .into());
+    }
     let fields = PlannerFields::from_plan(&plan);
     let local = plan.local.as_ref().unwrap_or(&plan.repo).to_string();
     let files = preview
@@ -232,6 +241,7 @@ async fn show_preview(
                 token: token.clone(),
                 plan,
                 fingerprint: preview.fingerprint.clone(),
+                snapshot: preview.snapshot.clone(),
             },
         )
         .await
@@ -282,7 +292,7 @@ pub(crate) async fn select(
         .map(meltingface_api::util::percent_decode)
         .ok_or_else(|| HfError::BadRequest("Choose an LFS path.".into()))?;
     draft.plan.toggle_path(path);
-    show_preview(state, ctx, session, draft.plan).await
+    show_preview(state, ctx, session, draft.plan, Some(&draft.snapshot)).await
 }
 
 pub(crate) async fn enqueue(
