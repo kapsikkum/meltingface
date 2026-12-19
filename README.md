@@ -2,6 +2,36 @@
 
 A self-hosted Hugging Face Hub–compatible server for models and datasets. Think Gitea for model weights: keep repositories, revision history, and large files on your own hardware, and use the clients you already have.
 
+![Meltingface library with real model repositories](docs/screenshots/library.png)
+
+## Screenshots
+
+<details>
+<summary>Browse a model card and its files</summary>
+
+![Model card rendered from the repository README, with metadata and download commands](docs/screenshots/model.png)
+
+![Repository file browser showing model weights, file sizes and Git LFS tracking](docs/screenshots/files.png)
+
+</details>
+
+<details>
+<summary>Find a model on Hugging Face and mirror selected weights</summary>
+
+Search locally or include a configured upstream. Here, `BAAI/bge-small-en-v1.5` is already available locally alongside matches from Hugging Face.
+
+![Local and remote search results for BAAI embedding models](docs/screenshots/discovery.png)
+
+The mirror preview pins the Git revision and shows which files will transfer. This sync selected `model.safetensors` and skipped the ONNX export.
+
+![Mirror planner showing the pinned revision, disk requirements and selected files](docs/screenshots/planner.png)
+
+The completed job published revision `5c38ec7` after downloading 127.3 MiB of weights.
+
+![Completed BAAI mirror job with its published commit and transfer progress](docs/screenshots/progress.png)
+
+</details>
+
 ## Quick start
 
 With Nix flakes enabled, build the server and run it locally:
