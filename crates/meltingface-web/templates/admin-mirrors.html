@@ -2,7 +2,7 @@
 {% import "partials/ui.html" as ui %}
 {% block title %}Admin: mirrors · meltingface{% endblock %}
 {% block content %}
-{{ ui.admin_nav("mirrors") }}
+{% call ui::admin_nav("mirrors") %}
 
 <div class="page-head">
   <div>

@@ -2,7 +2,7 @@
 {% import "partials/ui.html" as ui %}
 {% block title %}Admin: Watches · meltingface{% endblock %}
 {% block content %}
-{{ ui.admin_nav("watches") }}
+{% call ui::admin_nav("watches") %}
 
 <div class="page-head">
   <div>

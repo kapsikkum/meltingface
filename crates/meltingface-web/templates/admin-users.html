@@ -2,7 +2,7 @@
 {% import "partials/ui.html" as ui %}
 {% block title %}Admin: users · meltingface{% endblock %}
 {% block content %}
-{{ ui.admin_nav("users") }}
+{% call ui::admin_nav("users") %}
 
 <div class="page-head">
   <div>
