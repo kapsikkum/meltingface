@@ -102,7 +102,7 @@ pre.code code { background: none; padding: 0; }
   padding: 8px 20px;
   display: flex;
   align-items: center;
-  gap: 1.25rem;
+  gap: .5rem 1.25rem;
   flex-wrap: wrap;
 }
 .brand {
@@ -115,12 +115,29 @@ pre.code code { background: none; padding: 0; }
 .brand:hover { text-decoration: none; color: var(--accent); }
 .brand-glyph { width: 22px; height: 22px; color: #e3b341; }
 
-.site-nav { display: flex; gap: 1rem; flex-wrap: wrap; }
-.site-nav a { color: var(--muted); font-size: .9375rem; }
-.site-nav a:hover, .site-nav a[aria-current="page"] { color: var(--text); }
+.site-nav { display: flex; gap: .5rem 1rem; flex-wrap: wrap; min-width: 0; }
+.site-nav a, .site-new { color: var(--muted); font-size: .9375rem; }
+.site-nav a:hover, .site-nav a[aria-current="page"], .site-new:hover { color: var(--text); }
 
-.site-user { margin-left: auto; display: flex; align-items: center; gap: .75rem; }
-.who { color: var(--text); font-weight: 550; }
+.site-user {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: .5rem .75rem;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+  max-width: 100%;
+}
+.who { color: var(--text); font-weight: 550; overflow-wrap: anywhere; min-width: 0; }
+
+@media (max-width: 640px) {
+  .site-head-in { padding: 8px 1rem; }
+  .site-nav { order: 3; flex-basis: 100%; }
+  .site-user .site-new { order: 0; }
+  .site-user .who { order: 1; }
+  .site-user form { order: 2; }
+}
 
 .page {
   max-width: var(--wrap);
@@ -251,7 +268,8 @@ pre.code code { background: none; padding: 0; }
 
 .subnav {
   display: flex;
-  gap: 1rem;
+  gap: .5rem 1rem;
+  flex-wrap: wrap;
   border-bottom: 1px solid var(--line);
   margin-bottom: 1.25rem;
   padding-bottom: .5rem;

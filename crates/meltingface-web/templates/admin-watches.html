@@ -1,11 +1,8 @@
 {% extends "base.html" %}
+{% import "partials/ui.html" as ui %}
 {% block title %}Admin: Watches · meltingface{% endblock %}
 {% block content %}
-<nav class="subnav" aria-label="Admin">
-  <a href="/admin/users">Users</a>
-  <a href="/admin/mirrors">Mirrors</a>
-  <a href="/admin/watches" aria-current="page">Watches</a>
-</nav>
+{{ ui.admin_nav("watches") }}
 
 <div class="page-head">
   <div>

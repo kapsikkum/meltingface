@@ -20,13 +20,13 @@
       <a href="/">Repositories</a>
       <a href="/search">Search</a>
       {% if !ctx.actor.is_anonymous() %}
-      <a href="/new">New</a>
       <a href="/settings/tokens">Tokens</a>
       {% if ctx.actor.is_admin() %}<a href="/admin/users">Admin</a>{% endif %}
       {% endif %}
     </nav>
     <div class="site-user">
       {% if let Some(name) = ctx.actor.name() %}
+      <a class="site-new" href="/new">New</a>
       <a class="who" href="/users/{{ name }}">{{ name }}</a>
       <form class="inline" method="post" action="/logout">
         <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
