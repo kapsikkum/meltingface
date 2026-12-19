@@ -6,18 +6,24 @@
   {% if mirrors.is_empty() %}
   <p class="empty">No mirrors configured.</p>
   {% else %}
-  <div class="tbl-wrap">
+  <div class="tbl-wrap" tabindex="0" role="region" aria-label="Configured mirrors">
     <table class="tbl mirror-table">
       <thead><tr><th scope="col">Repository</th><th scope="col">Last publication</th><th scope="col">Latest sync job</th></tr></thead>
       <tbody>
       {% for mirror in mirrors %}
       <tr>
-        <td><strong class="mono">{{ mirror.local }}</strong> <span class="pill">{{ mirror.kind }}</span>
+        <td>
+          {% if mirror.kind == "dataset" %}
+          <a class="repo-link mono" href="/datasets/{{ mirror.local }}">{{ mirror.local }}</a>
+          {% else %}
+          <a class="repo-link mono" href="/{{ mirror.local }}">{{ mirror.local }}</a>
+          {% endif %}
+          <span class="pill">{{ mirror.kind }}</span>
           <div class="muted">{{ mirror.upstream }} · {{ mirror.endpoint }}</div>
         </td>
         <td><span class="pill">{{ mirror.state }}</span>
           {% if let Some(sha) = mirror.sha %}
-          <div><code>{{ sha }}</code></div><div class="muted">{{ mirror.synced }}</div>
+          <div><code class="mono sha-short" title="{{ sha }}">{{ sha }}</code></div><div class="muted">{{ mirror.synced }}</div>
           {% else %}<div class="muted">Not published yet</div>{% endif %}
         </td>
         <td>

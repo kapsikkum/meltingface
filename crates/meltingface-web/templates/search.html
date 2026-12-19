@@ -9,7 +9,7 @@
   </div>
 </div>
 
-<form class="search-bar" method="get" action="/search" role="search">
+<form class="search-bar{% if !endpoints.is_empty() %} search-bar-upstream{% endif %}" method="get" action="/search" role="search">
   <input type="search" name="q" value="{{ filters.q }}" placeholder="Search repositories" aria-label="Search query" autofocus>
   <select name="kind" aria-label="Repository type">
     <option value=""{% if filters.kind.is_empty() %} selected{% endif %}>All types</option>

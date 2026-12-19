@@ -3,6 +3,7 @@
 {% block title %}{{ repo.id }} · meltingface{% endblock %}
 {% block content %}
 {% call ui::repo_header(repo) %}
+<a class="btn btn-small mobile-usage-link" href="#repo-usage">Download commands</a>
 <div class="cols">
   <div class="repo-main">
     <article class="panel readme">
@@ -27,7 +28,7 @@
       {% endif %}
     </section>
 
-    <section class="panel repo-usage">
+    <section class="panel repo-usage" id="repo-usage">
       <h2>Use this repository</h2>
       <div class="repo-usage-cmd repo-usage-primary">
         <h3>hf CLI</h3>

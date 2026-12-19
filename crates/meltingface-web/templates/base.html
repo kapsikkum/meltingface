@@ -26,7 +26,9 @@
     </nav>
     <div class="site-user">
       {% if let Some(name) = ctx.actor.name() %}
-      <a class="site-new" href="/new">New</a>
+      <a class="site-new" href="/new" aria-label="New repository" title="New repository">
+        <svg class="site-new-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/></svg>
+      </a>
       <a class="who" href="/users/{{ name }}">{{ name }}</a>
       <form class="inline" method="post" action="/logout">
         <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
@@ -42,8 +44,10 @@
 {% block content %}{% endblock %}
 </main>
 <footer class="site-foot">
-  <span>meltingface</span>
-  <span>Self-hosted, Hugging Face–compatible model hub</span>
+  <div class="site-foot-in">
+    <span>meltingface</span>
+    <span>Self-hosted, Hugging Face–compatible model hub</span>
+  </div>
 </footer>
 </body>
 </html>

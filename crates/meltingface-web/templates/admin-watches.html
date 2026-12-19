@@ -14,11 +14,11 @@
 {% if let Some(check) = result %}
 <section class="panel">
   <div class="panel-head"><h2 class="watch-path">{{ check.mirror.name }} <span class="repo-kind">{{ check.mirror.kind }}</span></h2></div>
-  <dl>
+  <dl class="kv">
     <dt>Published SHA</dt>
-    <dd class="watch-path">{% if let Some(sha) = check.mirror.published_sha %}<code class="mono">{{ sha }}</code>{% else %}Not published{% endif %}</dd>
+    <dd class="watch-path">{% if let Some(sha) = check.mirror.published_sha %}<code class="mono sha-short" title="{{ sha }}">{{ sha }}</code>{% else %}Not published{% endif %}</dd>
     <dt>Upstream SHA</dt>
-    <dd class="watch-path">{% if let Some(sha) = check.upstream_sha %}<code class="mono">{{ sha }}</code>{% else %}Unavailable{% endif %}</dd>
+    <dd class="watch-path">{% if let Some(sha) = check.upstream_sha %}<code class="mono sha-short" title="{{ sha }}">{{ sha }}</code>{% else %}Unavailable{% endif %}</dd>
   </dl>
   <p>{{ check.status }}</p>
   {% for group in check.groups %}
@@ -36,15 +36,15 @@
   {% if mirrors.is_empty() %}
   <p class="empty">No mirrors configured. <a href="/admin/mirrors">Manage mirrors</a>.</p>
   {% else %}
-  <div class="tbl-wrap">
-    <table class="tbl">
+  <div class="tbl-wrap" tabindex="0" role="region" aria-label="Configured mirrors">
+    <table class="tbl mirror-table watch-table">
       <thead><tr><th scope="col">Upstream repository</th><th scope="col">Last sync</th><th scope="col">Published SHA</th><th scope="col">Compare</th></tr></thead>
       <tbody>
       {% for mirror in mirrors %}
       <tr>
         <td class="watch-path">{{ mirror.name }} <span class="repo-kind">{{ mirror.kind }}</span></td>
         <td>{{ mirror.synced_at }}</td>
-        <td class="watch-path">{% if let Some(sha) = mirror.published_sha %}<code class="mono">{{ sha }}</code>{% else %}Not published{% endif %}</td>
+        <td class="watch-path">{% if let Some(sha) = mirror.published_sha %}<code class="mono sha-short" title="{{ sha }}">{{ sha }}</code>{% else %}Not published{% endif %}</td>
         <td>
           <form method="post" action="/admin/watches">
             <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
