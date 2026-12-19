@@ -132,11 +132,7 @@ pre.code code { background: none; padding: 0; }
 .who { color: var(--text); font-weight: 550; overflow-wrap: anywhere; min-width: 0; }
 
 @media (max-width: 640px) {
-  .site-head-in { padding: 8px 1rem; }
   .site-nav { order: 3; flex-basis: 100%; }
-  .site-user .site-new { order: 0; }
-  .site-user .who { order: 1; }
-  .site-user form { order: 2; }
 }
 
 .page {
