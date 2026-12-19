@@ -93,9 +93,14 @@ impl Hub {
         .await
         .map_err(|_| HfError::BadRequest("LFS ref scan timed out".into()))??;
         for pointer in &pointers {
-            if !self.blob_claimable(&repo.id, pointer.oid()).await?
-                || !self.blob_exists(pointer.oid()).await?
-                || self.blob_size(pointer.oid()).await? != pointer.size()
+            if !crate::push_check::valid_pointer(
+                &self.db,
+                self.store.as_ref(),
+                &repo.id,
+                pointer,
+                meltingface_db::now(),
+            )
+            .await?
             {
                 return Err(HfError::BadRequest(
                     "Revision contains an unavailable LFS object".into(),
@@ -123,7 +128,8 @@ impl LfsReservation {
     }
 
     pub async fn finish_upload(mut self) -> Result<(), HfError> {
-        self.db
+        if let Err(err) = self
+            .db
             .finish_lfs_reservation(
                 &self.id,
                 &self.repo,
@@ -133,7 +139,10 @@ impl LfsReservation {
                 },
             )
             .await
-            .map_err(quota_error)?;
+        {
+            self.release().await;
+            return Err(quota_error(err));
+        }
         self.finished = true;
         Ok(())
     }

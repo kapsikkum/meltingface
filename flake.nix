@@ -93,6 +93,7 @@
             rust-analyzer
             cargo-nextest
             pkg-config
+            cmake
             sqlite
             sqlx-cli
             git

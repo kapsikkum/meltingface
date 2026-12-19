@@ -25,12 +25,13 @@
 
 use std::collections::BTreeMap;
 
-use meltingface_auth::Actor;
+use meltingface_auth::{Action, Actor};
 use meltingface_core::HfError;
 use meltingface_db::Repo;
 use meltingface_git::{CommitBuilder, GitRepo, RefExpect, Signature, SERVER_EMAIL, SERVER_NAME};
-use meltingface_store::{LfsPointer, Oid};
+use meltingface_store::{LfsPointer, Oid, StoreError};
 
+use crate::error::store_error;
 use crate::hub::Hub;
 use crate::quota::quota_objects;
 
@@ -163,6 +164,7 @@ impl Hub {
             return Err(HfError::Conflict("Repository changed; retry".into()));
         }
         crate::repo_admin::ensure_writable(&current)?;
+        self.authorize(actor, &current, Action::Write).await?;
         self.recover_quota_publications(Some(&repo.id)).await?;
 
         let branch = branch_name(rev)?;
@@ -300,17 +302,23 @@ impl Hub {
                     continue;
                 }
             };
+            // Check the repo claim before any shared-store lookup. In
+            // particular, return the same rejection for unclaimed OIDs
+            // regardless of their presence in the bucket.
             if !self.blob_claimable(&repo.id, &parsed).await? {
                 return Err(HfError::BadRequest(format!(
                     "lfsFile {path:?} references oid {parsed}, which this repository did not upload and does not already reference"
                 )));
             }
-            if !self.blob_exists(&parsed).await? {
-                return Err(HfError::BadRequest(format!(
-                    "lfsFile {path:?} references oid {parsed}, which is not in the blob store"
-                )));
-            }
-            let stored = self.blob_size(&parsed).await?;
+            let stored = match self.store.size(&parsed).await {
+                Ok(size) => size,
+                Err(StoreError::NotFound(_)) => {
+                    return Err(HfError::BadRequest(format!(
+                        "lfsFile {path:?} references oid {parsed}, which is not in the blob store"
+                    )));
+                }
+                Err(err) => return Err(store_error(err)),
+            };
             if let Some(declared) = size {
                 if declared != stored {
                     return Err(HfError::BadRequest(format!(

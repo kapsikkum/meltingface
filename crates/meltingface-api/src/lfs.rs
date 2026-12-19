@@ -377,7 +377,10 @@ async fn download_entries(
                     outcome: BatchOutcome::Download { href, size },
                 });
             }
-            Err(_) => entries.push(failure(object, 404, "Object does not exist")),
+            Err(StoreError::NotFound(_)) => {
+                entries.push(failure(object, 404, "Object does not exist"))
+            }
+            Err(_) => entries.push(failure(object, 503, "Object store unavailable")),
         }
     }
     Ok(entries)
@@ -407,19 +410,24 @@ async fn upload_entries(state: &AppState, repo: &Repo, objects: &[BatchObject]) 
             continue;
         }
         match state.hub.blob_claimable(&repo.id, &oid).await {
-            Ok(true) => {
-                if let Ok(size) = state.hub.store.size(&oid).await {
-                    if size == declared {
-                        entries.push(BatchEntry {
-                            oid: object.oid.clone(),
-                            outcome: BatchOutcome::Present { size },
-                        });
-                    } else {
-                        entries.push(failure(object, 422, "object size does not match"));
-                    }
+            Ok(true) => match state.hub.store.size(&oid).await {
+                Ok(size) if size == declared => {
+                    entries.push(BatchEntry {
+                        oid: object.oid.clone(),
+                        outcome: BatchOutcome::Present { size },
+                    });
                     continue;
                 }
-            }
+                Ok(_) => {
+                    entries.push(failure(object, 422, "Object does not match declared size"));
+                    continue;
+                }
+                Err(StoreError::NotFound(_)) => {}
+                Err(_) => {
+                    entries.push(failure(object, 503, "Object store unavailable"));
+                    continue;
+                }
+            },
             Ok(false) => {}
             Err(err) => {
                 tracing::error!(oid = %oid, error = %err, "could not check the blob store");
@@ -596,8 +604,8 @@ async fn upload_repo(state: &AppState, repo_id: &str) -> Result<Repo, Response> 
 /// `POST /lfs/verify/{oid}?repo=&size=&expires=&token=`.
 ///
 /// The client posts `{"oid","size"}` here with auth headers; only the status
-/// matters, but the signed query is checked as well so the endpoint cannot be
-/// used to probe arbitrary oids.
+/// matters. The signed query and the repo's claim are both required: batch
+/// can mint a verify URL before this repo has uploaded the object.
 pub async fn verify(state: &AppState, oid: &str, query: Option<&str>, body: Body) -> Response {
     let Ok(oid) = Oid::from_hex(oid) else {
         return lfs_error(StatusCode::NOT_FOUND, "Object does not exist");
@@ -626,9 +634,10 @@ pub async fn verify(state: &AppState, oid: &str, query: Option<&str>, body: Body
     if let Err(response) = grant.authorize(&state.hub.lfs_upload_key, &oid) {
         return response;
     }
-    if let Err(response) = upload_repo(state, &grant.repo_id).await {
-        return response;
-    }
+    let repo = match upload_repo(state, &grant.repo_id).await {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
     if let Some((body_oid, body_size)) = body_fields {
         if body_oid != oid.as_str() || body_size != grant.size {
             return lfs_error(
@@ -638,11 +647,10 @@ pub async fn verify(state: &AppState, oid: &str, query: Option<&str>, body: Body
         }
     }
 
-    if !matches!(
-        state.hub.blob_claimable(&grant.repo_id, &oid).await,
-        Ok(true)
-    ) {
-        return lfs_error(StatusCode::NOT_FOUND, "Object does not exist");
+    match state.hub.blob_claimable(&repo.id, &oid).await {
+        Ok(true) => {}
+        Ok(false) => return lfs_error(StatusCode::NOT_FOUND, "Object does not exist"),
+        Err(err) => return lfs_hf_error(err),
     }
     match state.hub.store.size(&oid).await {
         Ok(size) if size == grant.size => json_response(StatusCode::OK, &json!({})),
@@ -650,7 +658,8 @@ pub async fn verify(state: &AppState, oid: &str, query: Option<&str>, body: Body
             StatusCode::NOT_FOUND,
             "the stored object does not match the declared size",
         ),
-        Err(_) => lfs_error(StatusCode::NOT_FOUND, "Object does not exist"),
+        Err(StoreError::NotFound(_)) => lfs_error(StatusCode::NOT_FOUND, "Object does not exist"),
+        Err(_) => lfs_error(StatusCode::SERVICE_UNAVAILABLE, "Object store unavailable"),
     }
 }
 
@@ -745,7 +754,10 @@ pub async fn object(
 
     let size = match state.hub.store.size(&oid).await {
         Ok(size) => size,
-        Err(_) => return lfs_error(StatusCode::NOT_FOUND, "Object does not exist"),
+        Err(StoreError::NotFound(_)) => {
+            return lfs_error(StatusCode::NOT_FOUND, "Object does not exist")
+        }
+        Err(_) => return lfs_error(StatusCode::SERVICE_UNAVAILABLE, "Object store unavailable"),
     };
 
     let range = headers
@@ -785,7 +797,12 @@ pub async fn object(
             .await
         {
             Ok(reader) => Body::from_stream(ReaderStream::with_capacity(reader, STREAM_BUFFER)),
-            Err(_) => return lfs_error(StatusCode::NOT_FOUND, "Object does not exist"),
+            Err(StoreError::NotFound(_)) => {
+                return lfs_error(StatusCode::NOT_FOUND, "Object does not exist")
+            }
+            Err(_) => {
+                return lfs_error(StatusCode::SERVICE_UNAVAILABLE, "Object store unavailable")
+            }
         }
     };
 

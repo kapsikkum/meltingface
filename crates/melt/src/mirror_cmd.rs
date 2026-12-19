@@ -129,8 +129,9 @@ pub async fn run(args: MirrorArgs) -> anyhow::Result<()> {
 }
 
 async fn open(data_dir: PathBuf) -> anyhow::Result<Hub> {
-    let mut config =
-        Config::load(None).map_err(|err| anyhow::anyhow!("loading configuration: {err}"))?;
+    let path = std::env::var_os("MELT_CONFIG").map(PathBuf::from);
+    let mut config = Config::load(path.as_deref())
+        .map_err(|err| anyhow::anyhow!("loading configuration: {err}"))?;
     config.data_dir = data_dir;
     Hub::open(&config)
         .await

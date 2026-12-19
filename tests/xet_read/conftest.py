@@ -2,7 +2,9 @@
 
 import os
 import sys
+import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -24,6 +26,11 @@ def start(tmp_path, monkeypatch):
         "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
         "HF_HUB_DISABLE_TELEMETRY": "1",
         "HF_XET_CHUNK_CACHE_SIZE_BYTES": "0",
+        # The quota test deliberately returns 507, which the native client
+        # treats as retryable. Keep that retry cheap on loopback.
+        "HF_XET_CLIENT_RETRY_MAX_ATTEMPTS": "2",
+        "HF_XET_CLIENT_RETRY_BASE_DELAY": "100ms",
+        "HF_XET_CLIENT_RETRY_MAX_DURATION": "1s",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
         "NO_PROXY": "localhost,127.0.0.1",
@@ -32,6 +39,23 @@ def start(tmp_path, monkeypatch):
         "MELT_STORAGE_RESERVE_BYTES": "0",
     }.items():
         monkeypatch.setenv(name, value)
+
+    if addr := os.environ.get("MELTFACE_TEST_S3_ADDR"):
+        endpoint = urlsplit(f"http://{addr}")
+        assert endpoint.hostname in ("127.0.0.1", "::1") and endpoint.port
+        assert endpoint.netloc == addr and not endpoint.path and not endpoint.query
+        assert not endpoint.username and not endpoint.fragment
+        assert os.environ.get("AWS_ACCESS_KEY_ID") == "melt-test-key"
+        assert os.environ.get("AWS_SECRET_ACCESS_KEY") == "melt-test-secret"
+        assert "AWS_SESSION_TOKEN" not in os.environ
+        for name, value in {
+            "BUCKET": "melt-test",
+            "REGION": "us-east-1",
+            "PREFIX": f"xet-quota/{uuid.uuid4()}",
+            "ENDPOINT": f"http://{addr}",
+            "ALLOW_HTTP": "true",
+        }.items():
+            monkeypatch.setenv(f"MELT_LFS_S3__{name}", value)
 
     from huggingface_hub.utils._runtime import is_xet_available
 

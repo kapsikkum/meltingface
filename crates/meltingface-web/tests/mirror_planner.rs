@@ -163,11 +163,26 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
         .unwrap()
         .lfs
         .unwrap();
-    let file = upstream.store.path(abc.oid());
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(file, b"abc").unwrap();
+    upstream
+        .store
+        .put_stream(
+            Some((abc.oid().clone(), 3)),
+            meltingface_store::read_stream(&b"abc"[..], 3),
+        )
+        .await
+        .unwrap();
     upstream.db.upsert_lfs_object(ABC, 3).await.unwrap();
     upstream.db.mark_lfs_ref(&source.id, ABC).await.unwrap();
+    upstream
+        .store
+        .put_stream(
+            Some((cached.oid().clone(), 5)),
+            meltingface_store::read_stream(&b"hello"[..], 5),
+        )
+        .await
+        .unwrap();
+    upstream.db.upsert_lfs_object(HELLO, 5).await.unwrap();
+    upstream.db.mark_lfs_ref(&source.id, HELLO).await.unwrap();
 
     // An in-process upstream on loopback serves both Git smart HTTP and the
     // Hub API; the test never contacts the public Hub.
@@ -242,9 +257,13 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
         .await
         .unwrap(),
     );
-    let cache_path = hub.store.path(cached.oid());
-    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    std::fs::write(&cache_path, b"hello").unwrap();
+    hub.store
+        .put_stream(
+            Some((cached.oid().clone(), 5)),
+            meltingface_store::read_stream(&b"hello"[..], 5),
+        )
+        .await
+        .unwrap();
     users::create_user(&hub, "root-user", None, PASSWORD, true)
         .await
         .unwrap();
@@ -366,14 +385,26 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
         assert!(!html(response).await.contains("Queue sync"));
     }
     visibility.store(0, Ordering::Relaxed);
+    // The new mirror has no claim. The planner must not consult someone
+    // else's cached object, even if that copy has the wrong size.
+    let cache_path = meltingface_store::FsBlobStore::blob_path(hub.data_dir(), cached.oid());
+    assert!(hub.store.delete(cached.oid()).await.unwrap());
     std::fs::write(&cache_path, b"hell").unwrap();
     let bad_cache = browser.request(Method::POST, PREVIEW, &admin, &args).await;
-    assert_eq!(bad_cache.status(), StatusCode::CONFLICT);
-    assert!(html(bad_cache).await.contains("different size"));
-    std::fs::write(&cache_path, b"hello").unwrap();
+    assert_eq!(bad_cache.status(), StatusCode::OK);
+    let bad_cache = html(bad_cache).await;
+    assert!(hub.store.delete(cached.oid()).await.unwrap());
+    hub.store
+        .put_stream(
+            Some((cached.oid().clone(), 5)),
+            meltingface_store::read_stream(&b"hello"[..], 5),
+        )
+        .await
+        .unwrap();
     let response = browser.request(Method::POST, PREVIEW, &admin, &args).await;
     assert_eq!(response.status(), StatusCode::OK);
     let page = html(response).await;
+    assert!(bad_cache.contains("0 objects") && page.contains("0 objects"));
     assert!(page.contains(&tip) && page.contains(&tag));
     assert!(page.contains("refs/heads/trunk") && page.contains("refs/tags/v1"));
     assert!(!page.contains("<script>.txt"));
@@ -418,10 +449,10 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
         ],
     );
     let page = html(browser.request(Method::POST, SELECT, &admin, &choose).await).await;
-    assert!(page.contains("8 B</dd>") && page.contains("3 B · 1 objects"));
-    assert!(page.contains("Temporary LFS copies</dt><dd>3 B"));
+    assert!(page.contains("8 B</dd>") && page.contains("8 B · 2 objects"));
+    assert!(page.contains("Temporary LFS copies</dt><dd>8 B"));
     assert!(
-        page.contains("On disk") && page.contains("Not fetched") && page.contains("Queue sync")
+        !page.contains("On disk") && page.contains("Not fetched") && page.contains("Queue sync")
     );
     let draft = hidden(&page, "draft");
     let approve = format!("csrf={csrf}&draft={draft}");
@@ -602,7 +633,7 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
     let outcome = jobs::run_claimed_job(&hub, &manual, &options, &retry_owner)
         .await
         .unwrap();
-    assert_eq!((outcome.bytes_downloaded, outcome.objects_present), (3, 1));
+    assert_eq!((outcome.bytes_downloaded, outcome.objects_present), (8, 0));
     let refs = hub.open_git(&repo).unwrap().snapshot_refs().await.unwrap();
     assert_eq!(refs.get("refs/heads/trunk"), Some(&tip));
     assert_eq!(refs.get("refs/tags/v1"), Some(&tag));
@@ -612,7 +643,7 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
             .await,
     )
     .await;
-    assert!(page.contains(&tip) && page.contains("done") && page.contains("3 B / 3 B"));
+    assert!(page.contains(&tip) && page.contains("done") && page.contains("8 B / 8 B"));
     assert!(!page.contains("every 3s"));
     let watch = browser
         .request(

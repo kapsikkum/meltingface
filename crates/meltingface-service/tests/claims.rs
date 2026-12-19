@@ -5,6 +5,8 @@
 //! tests pin the rule: a commit may only reference an LFS object that its own
 //! repository uploaded (a repo-scoped grant) or already references.
 
+use std::{collections::BTreeMap, time::Duration};
+
 use meltingface_auth::{Actor, Scope};
 use meltingface_core::{Config, HfError, RepoId, RepoType};
 use meltingface_git::{RefExpect, Signature};
@@ -147,7 +149,10 @@ async fn a_repository_cannot_claim_another_repository_blob() {
         )
         .await
         .expect_err("still refused");
-    assert!(matches!(err, HfError::BadRequest(_)));
+    let HfError::BadRequest(message) = err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert!(message.contains("did not upload"));
 }
 
 #[tokio::test]
@@ -202,6 +207,78 @@ async fn quota_recovery_finishes_refs_after_git_publication() {
 }
 
 #[tokio::test]
+async fn recovery_does_not_remove_an_import_that_publishes_under_the_db_writer() {
+    let (_dir, importer) = test_hub().await;
+    let recovery_hub = Hub::open(&importer.cfg).await.unwrap();
+    let repo = importer
+        .create_repo(
+            None,
+            RepoType::Model,
+            &RepoId::parse("imported").unwrap(),
+            false,
+            "main",
+        )
+        .await
+        .unwrap();
+    let live = importer.repo_path(&repo);
+    let staged = live.with_extension("stage");
+    let payload = b"import racing startup recovery";
+    let oid = store_blob(&importer, payload).await;
+    let objects = [(oid.to_string(), payload.len() as i64)];
+    let git = importer.open_git(&repo).unwrap();
+    let mut commit = git.commit_builder(None);
+    commit
+        .put_lfs("data.bin", &LfsPointer::new(oid, payload.len() as u64))
+        .unwrap();
+    let sig = Signature::now("Tester", "test@example.test");
+    commit
+        .commit(sig.clone(), sig, "import", "main", RefExpect::MustNotExist)
+        .await
+        .unwrap();
+    tokio::fs::rename(&live, &staged).await.unwrap();
+    importer
+        .db
+        .reserve_lfs(
+            "import",
+            &repo.id,
+            &objects,
+            meltingface_db::now() + 60,
+            false,
+        )
+        .await
+        .unwrap();
+    importer
+        .db
+        .begin_quota_publication("import", &repo.id, "import", &BTreeMap::new())
+        .await
+        .unwrap();
+    let tx = importer
+        .db
+        .stage_lfs_publication("import", &repo.id, &objects)
+        .await
+        .unwrap();
+
+    let recover = recovery_hub.recover_quota_publications(None);
+    tokio::pin!(recover);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut recover)
+            .await
+            .is_err()
+    );
+    tokio::fs::rename(&staged, &live).await.unwrap();
+    tx.commit().await.unwrap();
+    recover.await.unwrap();
+
+    assert!(importer.db.repo_by_id(&repo.id).await.unwrap().is_some());
+    assert!(live.is_dir());
+    let usage = importer.db.quota_usage(None).await.unwrap();
+    assert_eq!(
+        (usage.used_bytes, usage.reserved_bytes),
+        (payload.len() as i64, 0)
+    );
+}
+
+#[tokio::test]
 async fn unknown_oids_are_still_rejected() {
     let (_dir, hub) = test_hub().await;
     let repo = hub
@@ -219,5 +296,5 @@ async fn unknown_oids_are_still_rejected() {
         .apply_commit(&repo, "main", &claim_plan(&phantom, 1), &admin(), false)
         .await
         .expect_err("phantom blob");
-    assert!(matches!(err, HfError::BadRequest(_)));
+    assert!(matches!(err, HfError::BadRequest(message) if message.contains("did not upload")));
 }

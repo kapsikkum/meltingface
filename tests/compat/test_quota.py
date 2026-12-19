@@ -34,7 +34,10 @@ def test_signed_lfs_quota_and_retry(melt, write_api, admin_token):
             "--namespace", "compatadmin", *extra,
         ).stdout
 
-    initial = dict(part.split("=") for part in quota("inspect").strip().split())
+    def usage():
+        return dict(part.split("=") for part in quota("inspect").split())
+
+    initial = usage()
     base = int(initial["used_bytes"]) + int(initial["reserved_bytes"])
     try:
         actions = batch(source)["actions"]
@@ -45,7 +48,7 @@ def test_signed_lfs_quota_and_retry(melt, write_api, admin_token):
 
         quota("set", "--bytes", str(base + len(body)))
         assert requests.put(upload, data=wrong, timeout=10).status_code == 400
-        assert f"reserved_bytes={initial['reserved_bytes']}" in quota("inspect")
+        assert usage()["reserved_bytes"] == initial["reserved_bytes"]
         assert requests.put(upload, data=body, timeout=10).status_code == 200
         assert "actions" not in batch(source)
 
@@ -54,11 +57,10 @@ def test_signed_lfs_quota_and_retry(melt, write_api, admin_token):
         verify_body = {"oid": oid, "size": len(body)}
         assert requests.post(second["verify"]["href"], json=verify_body, timeout=10).status_code == 404
         assert requests.put(second["upload"]["href"], data=body, timeout=10).status_code == 200
-        assert f"reserved_bytes={int(initial['reserved_bytes']) + len(body)}" in quota("inspect")
+        charged = str(int(initial["reserved_bytes"]) + len(body))
+        assert usage()["reserved_bytes"] == charged
     finally:
         if initial["limit_bytes"] == "unlimited":
             quota("remove")
         else:
             quota("set", "--bytes", initial["limit_bytes"])
-        write_api.delete_repo(source, missing_ok=True)
-        write_api.delete_repo(other, missing_ok=True)

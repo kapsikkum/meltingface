@@ -5,6 +5,7 @@ import random
 import sqlite3
 from pathlib import Path
 
+import pytest
 import requests
 
 import harness
@@ -58,6 +59,40 @@ def download_native(env, repo, path, token, tmp_path, monkeypatch):
         patch.setattr(file_download, "http_get", no_http)
         return Path(harness.download(env, repo, path, token=token, cache_dir=tmp_path,
                                      force_download=True))
+
+
+def test_native_quota_rejection_releases_capacity_for_retry(start, tmp_path, monkeypatch):
+    from huggingface_hub import HfApi, hf_hub_url
+
+    env = start()
+    env.add_user("xetquota", "xet-test-password")
+    token = env.create_token("xetquota", "owner")
+    api = HfApi(endpoint=env.endpoint, token=token)
+    repo, path = "xetquota/quota", "weights.safetensors"
+    api.create_repo(repo, private=True)
+    data = random.Random(538).randbytes(12 * 1024 * 1024)
+
+    def quota(command, *args):
+        response = env.cli("admin", "quota", command, "--data-dir", str(env.data_dir),
+                           "--namespace", "xetquota", *args)
+        return dict(part.split("=") for part in response.stdout.split())
+
+    quota("set", "--bytes", "0")
+    before = harness.xet_files(env)
+    with pytest.raises(ConnectionError, match=r"507 Insufficient Storage.*?/v1/shards"):
+        api.upload_file(repo_id=repo, path_in_repo=path, path_or_fileobj=data)
+    assert harness.xet_files(env)[0] - before[0], "must reach native Xet xorb ingest"
+    url = hf_hub_url(repo, path, endpoint=env.endpoint)
+    denied = head(url, token)
+    assert denied.status_code == 404 and "X-Xet-Hash" not in denied.headers
+    usage = quota("inspect")
+    assert (usage["used_bytes"], usage["reserved_bytes"]) == ("0", "0")
+
+    quota("set", "--bytes", str(len(data)))
+    api.upload_file(repo_id=repo, path_in_repo=path, path_or_fileobj=data)
+    usage = quota("inspect")
+    assert (usage["used_bytes"], usage["reserved_bytes"]) == (str(len(data)), "0")
+    assert download_native(env, repo, path, token, tmp_path / "quota-retry", monkeypatch).read_bytes() == data
 
 
 def test_verified_reads(start, tmp_path, monkeypatch):

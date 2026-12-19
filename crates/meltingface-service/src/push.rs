@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use meltingface_core::HfError;
-use meltingface_db::{Repo, ReservationFinish};
+use meltingface_db::{DbError, QuotaPublication, Repo, ReservationFinish};
 use meltingface_git::scan::{introduced_pointers, Baseline, ObjectEnvironment};
 use meltingface_git::GitRepo;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -159,9 +159,7 @@ impl Hub {
                 continue;
             };
             let before = serde_json::from_str(&intent.before_refs).map_err(HfError::from)?;
-            if intent.kind == "import" && !tokio::fs::try_exists(self.repo_path(&repo)).await? {
-                // Import records its intent before the staging directory becomes live.
-                self.rollback(&repo).await;
+            if intent.kind == "import" && !self.import_needs_reconciliation(&repo, &intent).await? {
                 continue;
             }
             let git = self.open_git(&repo)?;
@@ -187,6 +185,50 @@ impl Hub {
             .map_err(|err| HfError::Internal(err.into()))??;
         }
         Ok(())
+    }
+
+    async fn import_needs_reconciliation(
+        &self,
+        repo: &Repo,
+        intent: &QuotaPublication,
+    ) -> Result<bool, HfError> {
+        // The import CLI can hold the SQLite writer while renaming the staging
+        // repo. Recheck the intent and path *after* acquiring the writer so a
+        // stale missing-path check cannot delete a successful concurrent import.
+        let map_sql = |err| db_error(DbError::from(err));
+        let mut tx = self
+            .db
+            .write_pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(map_sql)?;
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM git_quota_publications WHERE id = ? AND repo_id = ?)",
+        )
+        .bind(&intent.id)
+        .bind(&repo.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sql)?;
+        if !pending {
+            return Ok(false);
+        }
+        if tokio::fs::try_exists(self.repo_path(repo)).await? {
+            return Ok(true);
+        }
+        sqlx::query("DELETE FROM repos WHERE id = ?")
+            .bind(&repo.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sql)?;
+        tx.commit().await.map_err(map_sql)?;
+        let staging = self.repos_root.join(format!(".import-{}", repo.id));
+        if let Err(err) = tokio::fs::remove_dir_all(staging).await {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(repo = %repo.id, error = %err, "could not remove abandoned import staging");
+            }
+        }
+        Ok(false)
     }
 
     /// Re-index the model card when the default branch's `README.md` differs.

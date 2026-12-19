@@ -55,12 +55,12 @@ use meltingface_mirror::{
     MirrorError, MirrorFilter, RepoInfo, RetryPolicy, SyncPlan, UpstreamClient, UpstreamConfig,
     STAGING_HEADS, STAGING_PREFIX, STAGING_TAGS,
 };
-use meltingface_store::{LfsPointer, Oid};
+use meltingface_store::{LfsPointer, Oid, StoreError};
 use secrecy::SecretString;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::error::db_error;
+use crate::error::{db_error, store_error};
 use crate::hub::Hub;
 use crate::quota::quota_objects;
 
@@ -883,14 +883,18 @@ async fn sync_mirror(
         // published. This is the completeness gate, not a best-effort check.
         let mut missing_objects = Vec::new();
         for object in &plan.wanted {
-            if !hub.blob_exists(&object.oid).await? {
-                missing_objects.push(object.oid.to_string());
+            match hub.store.size(&object.oid).await {
+                Ok(size) if size == object.size => {}
+                Ok(_) | Err(StoreError::NotFound(_)) => {
+                    missing_objects.push(object.oid.to_string())
+                }
+                Err(err) => return Err(store_error(err)),
             }
         }
         if !missing_objects.is_empty() {
             missing_objects.sort();
             return Err(HfError::Internal(anyhow::anyhow!(
-                "refusing to publish mirror {}: {} LFS object(s) still missing: {}",
+                "refusing to publish mirror {}: {} LFS object(s) missing or wrong-sized: {}",
                 mirror.id,
                 missing_objects.len(),
                 missing_objects.join(", ")
@@ -1064,13 +1068,20 @@ async fn staged_download_plan(
                 .map_err(db_error)?,
             None => false,
         };
-        if claimed && hub.blob_exists(pointer.oid()).await? {
-            if hub.blob_size(pointer.oid()).await? != size {
-                return Err(HfError::Conflict(
-                    "A local LFS object has a different size than the selected pointer.".into(),
-                ));
+        if claimed {
+            match hub.store.size(pointer.oid()).await {
+                Ok(stored) if stored == size => {
+                    present.insert(pointer.oid().clone());
+                }
+                Ok(_) => {
+                    return Err(HfError::Conflict(
+                        "A stored LFS object has a different size than the selected pointer."
+                            .into(),
+                    ));
+                }
+                Err(StoreError::NotFound(_)) => {}
+                Err(err) => return Err(store_error(err)),
             }
-            present.insert(pointer.oid().clone());
         }
     }
     let pointers = pointers
@@ -1110,9 +1121,13 @@ async fn local_tree_complete(
                     .repo_references_lfs_oid(&repo.id, pointer.oid().as_str())
                     .await
                     .map_err(db_error)?
-                    || !hub.blob_exists(pointer.oid()).await?
                 {
                     return Ok(false);
+                }
+                match hub.store.size(pointer.oid()).await {
+                    Ok(stored) if stored == pointer.size() => {}
+                    Ok(_) | Err(StoreError::NotFound(_)) => return Ok(false),
+                    Err(err) => return Err(store_error(err)),
                 }
             }
             Ok(true)
@@ -1926,6 +1941,30 @@ mod tests {
 
     #[tokio::test]
     async fn syncs_a_file_remote_and_publishes_staging() {
+        exercise_mirror_quota(None).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable loopback S3-compatible service; see docs/storage.md"]
+    async fn s3_mirror_rejects_quota_then_publishes_on_retry() {
+        let addr: std::net::SocketAddr = std::env::var("MELTFACE_TEST_S3_ADDR")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(addr.ip().is_loopback());
+        assert_eq!(
+            std::env::var("AWS_ACCESS_KEY_ID").as_deref(),
+            Ok("melt-test-key")
+        );
+        assert_eq!(
+            std::env::var("AWS_SECRET_ACCESS_KEY").as_deref(),
+            Ok("melt-test-secret")
+        );
+        assert!(std::env::var_os("AWS_SESSION_TOKEN").is_none());
+        exercise_mirror_quota(Some(addr)).await;
+    }
+
+    async fn exercise_mirror_quota(s3_addr: Option<std::net::SocketAddr>) {
         let temp = tempfile::tempdir().expect("tempdir");
         let content = b"meltingface mirrored lfs object\n".to_vec();
         let (bare, tip, oid) = build_upstream(temp.path(), &content);
@@ -1943,6 +1982,14 @@ mod tests {
         let config = Config {
             data_dir: temp.path().join("data"),
             upstream_allowlist: vec![endpoint.clone()],
+            lfs_s3: s3_addr.map(|addr| meltingface_core::S3Config {
+                bucket: "melt-test".into(),
+                region: "us-east-1".into(),
+                prefix: format!("mirror/{}", uuid::Uuid::new_v4()),
+                endpoint: Some(format!("http://{addr}")),
+                allow_http: true,
+                virtual_hosted_style: false,
+            }),
             ..Config::default()
         };
         let hub = Hub::open(&config).await.expect("hub");
@@ -1987,6 +2034,14 @@ mod tests {
             Err(HfError::QuotaExceeded)
         ));
         assert!(!hub.blob_exists(&oid).await.unwrap());
+        assert_eq!(
+            hub.db
+                .quota_usage(Some("acme"))
+                .await
+                .unwrap()
+                .reserved_bytes,
+            0
+        );
         assert!(hub
             .open_git(&repo)
             .unwrap()
@@ -2005,10 +2060,8 @@ mod tests {
         assert_eq!(outcome.revisions.len(), 1);
         assert_eq!(outcome.revisions[0].sha, tip);
         assert_eq!(outcome.objects_downloaded, 1, "weights.bin");
-        assert_eq!(
-            hub.db.quota_usage(Some("acme")).await.unwrap().used_bytes,
-            limit
-        );
+        let usage = hub.db.quota_usage(Some("acme")).await.unwrap();
+        assert_eq!((usage.used_bytes, usage.reserved_bytes), (limit, 0));
 
         let local = hub.repo_path(&repo);
         assert_eq!(

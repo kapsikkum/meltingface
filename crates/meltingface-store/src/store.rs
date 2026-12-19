@@ -1,13 +1,11 @@
 //! Blob store abstraction.
 
 use std::io;
-use std::path::PathBuf;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::Stream;
-use tokio::fs::File;
-use tokio::io::Take;
+use tokio::io::AsyncRead;
 
 use crate::error::StoreError;
 use crate::oid::Oid;
@@ -15,8 +13,8 @@ use crate::oid::Oid;
 /// Chunk stream accepted by [`BlobStore::put_stream`].
 pub type ByteStream = std::pin::Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
 
-/// File handle limited to an optional byte range.
-pub type BlobReader = Take<File>;
+/// Sequential reader for a full blob or a bounded window of it.
+pub type BlobReader = Box<dyn AsyncRead + Send + Unpin>;
 
 /// Content-addressed blob store.
 ///
@@ -31,7 +29,7 @@ pub trait BlobStore: Send + Sync {
     async fn size(&self, oid: &Oid) -> Result<u64, StoreError>;
 
     /// Open the whole blob for sequential reading.
-    async fn open_read(&self, oid: &Oid) -> Result<File, StoreError>;
+    async fn open_read(&self, oid: &Oid) -> Result<BlobReader, StoreError>;
 
     /// Open `len` bytes (or to EOF) starting at `start`.
     async fn open_range(
@@ -51,9 +49,6 @@ pub trait BlobStore: Send + Sync {
         expected: Option<(Oid, u64)>,
         stream: ByteStream,
     ) -> Result<(Oid, u64), StoreError>;
-
-    /// Filesystem path of a blob. Meaningful for local stores only.
-    fn path(&self, oid: &Oid) -> PathBuf;
 
     /// Delete a blob, returning whether it existed.
     async fn delete(&self, oid: &Oid) -> Result<bool, StoreError>;

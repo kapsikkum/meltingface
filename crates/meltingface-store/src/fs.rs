@@ -8,22 +8,19 @@
 //! ```
 //!
 //! Writes stream into `tmp/`, hash and size are verified, the file is fsynced,
-//! then renamed into place and the parent directory fsynced. A rename onto an
-//! existing target means another writer won the race with identical content;
-//! the temporary file is discarded.
+//! then linked into place without replacing an existing object. The parent
+//! directory is fsynced and the temporary file is discarded.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use futures::StreamExt;
-use sha2::{Digest, Sha256};
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use uuid::Uuid;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::error::StoreError;
 use crate::oid::Oid;
+use crate::stage::{stage, verify_size};
 use crate::store::{BlobReader, BlobStore, ByteStream};
 
 const BLOB_PREFIX: &str = "blobs/sha256";
@@ -72,60 +69,34 @@ impl FsBlobStore {
         self.root.join(TMP_DIR)
     }
 
-    fn tmp_path(&self) -> PathBuf {
-        self.tmp_dir().join(format!("blob-{}", Uuid::new_v4()))
+    /// Local object path, for offline filesystem tools only.
+    pub fn path(&self, oid: &Oid) -> PathBuf {
+        Self::blob_path(&self.root, oid)
     }
 
-    /// Stream into `tmp_path`, returning the content oid and size. The file is
-    /// fsynced but not yet visible.
-    async fn stage(
-        &self,
-        tmp_path: &Path,
-        expected: Option<(Oid, u64)>,
-        stream: &mut ByteStream,
-    ) -> Result<(Oid, u64), StoreError> {
-        let mut file = File::create(tmp_path).await?;
-        let mut hasher = Sha256::new();
-        let mut size: u64 = 0;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            hasher.update(&chunk);
-            size += chunk.len() as u64;
-            file.write_all(&chunk).await?;
-        }
-        file.sync_all().await?;
-        drop(file);
-
-        let actual = Oid::from_hex(hex::encode(hasher.finalize()))?;
-        if let Some((expected_oid, expected_size)) = expected {
-            if size != expected_size {
-                return Err(StoreError::SizeMismatch {
-                    expected: expected_size,
-                    actual: size,
-                });
+    async fn open_file(&self, oid: &Oid) -> Result<File, StoreError> {
+        match File::open(self.path(oid)).await {
+            Ok(file) => Ok(file),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                Err(StoreError::NotFound(oid.clone()))
             }
-            if actual != expected_oid {
-                return Err(StoreError::HashMismatch {
-                    expected: expected_oid,
-                    actual,
-                });
-            }
+            Err(err) => Err(err.into()),
         }
-        Ok((actual, size))
     }
 
-    /// Move the staged file into place and make it immutable.
-    async fn commit(&self, tmp_path: &Path, oid: &Oid) -> Result<(), StoreError> {
+    /// Create the final directory entry without replacing an existing object.
+    async fn commit(&self, tmp_path: &Path, oid: &Oid, size: u64) -> Result<(), StoreError> {
         let dest = self.path(oid);
-        if tokio::fs::try_exists(&dest).await? {
-            return Ok(());
-        }
         let parent = dest.parent().expect("blob path has a parent");
         tokio::fs::create_dir_all(parent).await?;
-        // Immutable before it becomes visible. Concurrent identical writers may
-        // both rename; the last one atomically replaces equal content.
         set_read_only(tmp_path).await?;
-        tokio::fs::rename(tmp_path, &dest).await?;
+        match tokio::fs::hard_link(tmp_path, &dest).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                verify_size(self.size(oid).await?, size)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
         // Persist the new entry and any directories created above it.
         fsync_dir(parent).await?;
         if let Some(fan) = parent.parent() {
@@ -139,12 +110,17 @@ impl FsBlobStore {
 #[async_trait]
 impl BlobStore for FsBlobStore {
     async fn exists(&self, oid: &Oid) -> Result<bool, StoreError> {
-        Ok(tokio::fs::try_exists(self.path(oid)).await?)
+        match self.size(oid).await {
+            Ok(_) => Ok(true),
+            Err(StoreError::NotFound(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     async fn size(&self, oid: &Oid) -> Result<u64, StoreError> {
-        match tokio::fs::metadata(self.path(oid)).await {
-            Ok(meta) => Ok(meta.len()),
+        match tokio::fs::symlink_metadata(self.path(oid)).await {
+            Ok(meta) if meta.is_file() => Ok(meta.len()),
+            Ok(_) => Err(StoreError::NotFound(oid.clone())),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 Err(StoreError::NotFound(oid.clone()))
             }
@@ -152,14 +128,8 @@ impl BlobStore for FsBlobStore {
         }
     }
 
-    async fn open_read(&self, oid: &Oid) -> Result<File, StoreError> {
-        match File::open(self.path(oid)).await {
-            Ok(file) => Ok(file),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                Err(StoreError::NotFound(oid.clone()))
-            }
-            Err(err) => Err(err.into()),
-        }
+    async fn open_read(&self, oid: &Oid) -> Result<BlobReader, StoreError> {
+        Ok(Box::new(self.open_file(oid).await?))
     }
 
     async fn open_range(
@@ -168,7 +138,7 @@ impl BlobStore for FsBlobStore {
         start: u64,
         len: Option<u64>,
     ) -> Result<BlobReader, StoreError> {
-        let mut file = self.open_read(oid).await?;
+        let mut file = self.open_file(oid).await?;
         let total = file.metadata().await?.len();
         if start > total {
             return Err(StoreError::RangeNotSatisfiable { start, size: total });
@@ -176,24 +146,17 @@ impl BlobStore for FsBlobStore {
         let available = total - start;
         let limit = len.map_or(available, |len| len.min(available));
         file.seek(io::SeekFrom::Start(start)).await?;
-        Ok(file.take(limit))
+        Ok(Box::new(file.take(limit)))
     }
 
     async fn put_stream(
         &self,
         expected: Option<(Oid, u64)>,
-        mut stream: ByteStream,
+        stream: ByteStream,
     ) -> Result<(Oid, u64), StoreError> {
-        // The guard removes the temporary file on error and when this future is
-        // dropped mid-write; after a successful rename the path no longer exists.
-        let guard = TmpGuard(self.tmp_path());
-        let (oid, size) = self.stage(&guard.0, expected, &mut stream).await?;
-        self.commit(&guard.0, &oid).await?;
+        let (path, oid, size) = stage(&self.tmp_dir(), expected, stream).await?;
+        self.commit(&path, &oid, size).await?;
         Ok((oid, size))
-    }
-
-    fn path(&self, oid: &Oid) -> PathBuf {
-        Self::blob_path(&self.root, oid)
     }
 
     async fn delete(&self, oid: &Oid) -> Result<bool, StoreError> {
@@ -247,15 +210,6 @@ impl BlobStore for FsBlobStore {
         }
         out.sort();
         Ok(out)
-    }
-}
-
-/// Removes a staged temporary file when dropped.
-struct TmpGuard(PathBuf);
-
-impl Drop for TmpGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
     }
 }
 

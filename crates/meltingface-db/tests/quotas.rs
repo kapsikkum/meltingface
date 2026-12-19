@@ -140,3 +140,52 @@ async fn expired_holds_release_quota_but_indeterminate_publications_do_not() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn releasing_one_identical_upload_keeps_the_other_hold_and_a_move_follows_the_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = sqlite_url(dir.path().join("quota.db"));
+    let db = Db::connect(&url).await.unwrap();
+    let other = Db::connect(&url).await.unwrap();
+    let repo = repo(&db, "one/a").await;
+    db.set_quota_limit(Some("one"), Some(8)).await.unwrap();
+    db.set_quota_limit(Some("two"), Some(0)).await.unwrap();
+    let objects = object('a');
+    let (first, second) = tokio::join!(
+        db.reserve_lfs("first", &repo.id, &objects, now() + 60, false),
+        other.reserve_lfs("second", &repo.id, &objects, now() + 60, false),
+    );
+    first.unwrap();
+    second.unwrap();
+    db.release_lfs_reservation("first").await.unwrap();
+    assert_eq!(db.quota_usage(Some("one")).await.unwrap().reserved_bytes, 8);
+    other
+        .finish_lfs_reservation(
+            "second",
+            &repo.id,
+            &objects,
+            ReservationFinish::UploadGrant {
+                expires_at: now() + 60,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.rename_repo(&repo.id, Some("two"), "a").await,
+        Err(DbError::QuotaExceeded)
+    ));
+    db.set_quota_limit(Some("two"), Some(8)).await.unwrap();
+    db.rename_repo(&repo.id, Some("two"), "a").await.unwrap();
+    assert_eq!(db.quota_usage(Some("one")).await.unwrap().reserved_bytes, 0);
+    assert_eq!(db.quota_usage(Some("two")).await.unwrap().reserved_bytes, 8);
+    assert!(db
+        .push_lfs_claim(&repo.id, &objects[0].0, 8, now())
+        .await
+        .unwrap());
+    db.delete_repo(&repo.id).await.unwrap();
+    assert_eq!(db.quota_usage(Some("two")).await.unwrap().reserved_bytes, 0);
+    assert!(!db
+        .push_lfs_claim(&repo.id, &objects[0].0, 8, now())
+        .await
+        .unwrap());
+}

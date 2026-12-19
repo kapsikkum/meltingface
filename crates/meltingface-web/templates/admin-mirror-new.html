@@ -66,13 +66,13 @@
   <dl class="mirror-stats mirror-fields">
     <div><dt>Total LFS bytes (deduped)</dt><dd>{{ view.plan.total_bytes }} B</dd></div>
     <div><dt>Missing LFS bytes</dt><dd>{{ view.plan.missing_bytes }} B · {{ view.plan.missing_objects }} objects</dd></div>
-    <div><dt>Local LFS hits</dt><dd>{{ view.plan.local_objects }} objects</dd></div>
+    <div><dt>Verified for this mirror</dt><dd>{{ view.plan.local_objects }} objects</dd></div>
     <div><dt>Temporary LFS copies</dt><dd>{{ view.plan.temporary_bytes }} B</dd></div>
     <div><dt>Free disk</dt><dd>{{ view.plan.free_bytes }} B</dd></div>
     <div><dt>Disk reserve</dt><dd>{{ view.plan.reserve_bytes }} B</dd></div>
   </dl>
   <div class="mirror-form stack">
-    <p class="muted">LFS totals do not include Git history or metadata. Excluding a path skips its download; it does not hide content already on disk. Free space is checked again before queuing and before LFS downloads.</p>
+    <p class="muted">LFS totals do not include Git history or metadata. A shared cache entry does not replace upstream verification for a new mirror. Excluding a path skips its download; it does not hide content already published by this mirror. Free space is checked again before queuing and before LFS downloads.</p>
     {% if view.plan.fits() %}
     <form method="post" action="/admin/mirrors/enqueue">
       <input type="hidden" name="csrf" value="{{ ctx.csrf }}">

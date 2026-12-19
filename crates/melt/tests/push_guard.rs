@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use meltingface_api::AppState;
 use meltingface_auth::AuthConfig;
-use meltingface_core::{Config, RepoId, RepoType};
+use meltingface_core::{Config, HfError, RepoId, RepoType, S3Config};
 use meltingface_service::{push_check::PushHook, users, Hub};
 use sha2::{Digest, Sha256};
 
@@ -45,13 +45,21 @@ struct TestRepo {
 
 impl Server {
     async fn start() -> Self {
-        Self::start_with_import(None).await
+        Self::start_with_backend(None).await
     }
 
-    async fn start_with_import(source: Option<&Path>) -> Self {
+    async fn start_with_backend(s3_addr: Option<SocketAddr>) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = Config {
             data_dir: dir.path().join("data"),
+            lfs_s3: s3_addr.map(|addr| S3Config {
+                bucket: "melt-test".to_owned(),
+                region: "us-east-1".to_owned(),
+                prefix: format!("push/{}", dir.path().file_name().unwrap().to_str().unwrap()),
+                endpoint: Some(format!("http://{addr}")),
+                allow_http: true,
+                virtual_hosted_style: false,
+            }),
             ..Config::default()
         };
         let hub = Arc::new(Hub::open(&config).await.expect("open hub"));
@@ -62,22 +70,12 @@ impl Server {
         let token = users::create_token(&hub, "alice", "push", "write")
             .await
             .expect("create token");
-        if let Some(source) = source {
-            hub.import_repo(
-                RepoType::Model,
-                &RepoId::parse("acme/imported").unwrap(),
-                source,
-            )
-            .await
-            .expect("import before enabling Git writes");
-        }
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let base = format!("http://{addr}");
-        let hook = PushHook::install(PathBuf::from(env!("CARGO_BIN_EXE_melt")))
+        let hook = PushHook::install(PathBuf::from(env!("CARGO_BIN_EXE_melt")), hub.store.clone())
             .await
             .expect("install push hook");
         let state = Arc::new(
@@ -239,6 +237,10 @@ fn pointer_for(bytes: &[u8]) -> (String, u64, Vec<u8>) {
 
 /// Upload `bytes` through the real LFS batch + signed PUT endpoints.
 async fn upload_lfs(server: &Server, repo: &TestRepo, bytes: &[u8]) {
+    upload_lfs_with_precheck(server, repo, bytes, false).await;
+}
+
+async fn upload_lfs_with_precheck(server: &Server, repo: &TestRepo, bytes: &[u8], precheck: bool) {
     let oid = sha256_hex(bytes);
     let body = serde_json::json!({
         "operation": "upload",
@@ -269,7 +271,27 @@ async fn upload_lfs(server: &Server, repo: &TestRepo, bytes: &[u8]) {
     let href = object["actions"]["upload"]["href"]
         .as_str()
         .expect("repo-scoped upload action");
+    let verify_href = object["actions"]["verify"]["href"]
+        .as_str()
+        .expect("repo-scoped verify action");
     assert!(href.starts_with(&server.base));
+    assert!(verify_href.starts_with(&server.base));
+    let verify = || {
+        client
+            .post(verify_href)
+            .json(&serde_json::json!({ "oid": oid, "size": bytes.len() }))
+            .send()
+    };
+    if precheck {
+        assert_eq!(
+            verify()
+                .await
+                .expect("signed verify before upload")
+                .status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "another repo's upload must not satisfy verification"
+        );
+    }
     client
         .put(href)
         .body(bytes.to_vec())
@@ -278,6 +300,11 @@ async fn upload_lfs(server: &Server, repo: &TestRepo, bytes: &[u8]) {
         .expect("signed PUT")
         .error_for_status()
         .expect("upload accepted");
+    verify()
+        .await
+        .expect("signed verify after upload")
+        .error_for_status()
+        .expect("verification accepted");
 }
 
 /// Incompressible bytes so the push cannot be compressed away.
@@ -468,7 +495,131 @@ async fn intermediate_commits_are_validated_too() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_blob_uploaded_by_another_repository_cannot_be_claimed() {
+    exercise_repo_isolation(Server::start().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable loopback S3-compatible service; see docs/storage.md"]
+async fn s3_push_upload_download_and_repo_isolation() {
+    let server = Server::start_with_backend(Some(s3_test_addr())).await;
+    assert!(server.hub.data_dir().join(".lfs-s3").is_file());
+    assert!(!server.hub.data_dir().join("blobs").exists());
+    let mut wrong = server.hub.cfg.clone();
+    wrong.lfs_s3.as_mut().unwrap().prefix.push_str("-other");
+    assert!(Hub::open(&wrong).await.is_err());
+    wrong.lfs_s3 = None;
+    assert!(Hub::open(&wrong).await.is_err());
+    exercise_repo_isolation(server).await;
+}
+
+fn s3_test_addr() -> SocketAddr {
+    let addr: SocketAddr = std::env::var("MELTFACE_TEST_S3_ADDR")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(addr.ip().is_loopback());
+    assert!(std::env::var("AWS_ACCESS_KEY_ID").is_ok_and(|s| s == "melt-test-key"));
+    assert!(std::env::var("AWS_SECRET_ACCESS_KEY").is_ok_and(|s| s == "melt-test-secret"));
+    assert!(std::env::var_os("AWS_SESSION_TOKEN").is_none());
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn git_lfs_quota_rejection_can_retry() {
+    exercise_git_lfs_quota(&Server::start().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_branch_creation_does_not_write_to_a_moved_repository() {
     let server = Server::start().await;
+    let repo = server.create_repo("acme/before-move").await;
+    let local = server.scratch("move-branch");
+    init_repo(&local);
+    commit_files(&local, &[("README.md", b"fixture")], "initial ref");
+    assert_accepted(&push(
+        &local,
+        &server.remote(&repo),
+        &["HEAD:refs/heads/main"],
+    ));
+
+    let guard = server.hub.lock_push(&repo.uuid).await;
+    let req = reqwest::Client::new()
+        .post(format!("{}/api/models/{}/branch/new", server.base, repo.id))
+        .bearer_auth(&server.token)
+        .json(&serde_json::json!({}))
+        .send();
+    tokio::pin!(req);
+    assert!(tokio::time::timeout(Duration::from_millis(100), &mut req)
+        .await
+        .is_err());
+    // The mover owns the same lock until the database rename commits.
+    server
+        .hub
+        .db
+        .rename_repo(&repo.uuid, Some("acme"), "after-move")
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(req.await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(server_ref(&repo.path, "refs/heads/new"), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable loopback S3-compatible service; see docs/storage.md"]
+async fn s3_git_lfs_quota_and_import_can_retry() {
+    let server = Server::start_with_backend(Some(s3_test_addr())).await;
+    exercise_git_lfs_quota(&server).await;
+    exercise_import(&server).await;
+}
+
+async fn exercise_git_lfs_quota(server: &Server) {
+    let repo = server.create_repo("gitquota/lfs").await;
+    let local = server.scratch("git-lfs-quota");
+    init_repo(&local);
+    git_ok(&local, &["lfs", "install", "--local"]);
+    git_ok(&local, &["config", "lfs.transfer.maxretries", "1"]);
+    git_ok(&local, &["config", "lfs.locksverify", "false"]);
+    git_ok(&local, &["lfs", "track", "*.bin"]);
+    let payload = noise(64 * 1024, 72);
+    let oid = sha256_hex(&payload);
+    git_ok(&local, &["add", ".gitattributes"]);
+    let head = commit_files(&local, &[("weights.bin", &payload)], "quota fixture");
+    let remote = server.remote(&repo);
+    git_ok(&local, &["remote", "add", "origin", &remote]);
+    let send = || push(&local, "origin", &["HEAD:refs/heads/main"]);
+    let usage = || server.hub.db.quota_usage(Some("gitquota"));
+    server
+        .hub
+        .db
+        .set_quota_limit(Some("gitquota"), Some(0))
+        .await
+        .unwrap();
+    assert_refused(&send(), &HfError::QuotaExceeded.message());
+    assert_eq!(server_ref(&repo.path, "refs/heads/main"), None);
+    assert_eq!(usage().await.unwrap().reserved_bytes, 0);
+    assert!(server.hub.db.lfs_object(&oid).await.unwrap().is_none());
+    server
+        .hub
+        .db
+        .set_quota_limit(Some("gitquota"), Some(payload.len() as i64))
+        .await
+        .unwrap();
+    assert_accepted(&send());
+    assert_eq!(server_ref(&repo.path, "refs/heads/main"), Some(head));
+    assert!(server
+        .hub
+        .db
+        .repo_references_lfs_oid(&repo.uuid, &oid)
+        .await
+        .unwrap());
+    let usage = usage().await.unwrap();
+    assert_eq!(
+        (usage.used_bytes, usage.reserved_bytes),
+        (payload.len() as i64, 0)
+    );
+}
+
+async fn exercise_repo_isolation(server: Server) {
     let first = server.create_repo("acme/first").await;
     let second = server.create_repo("acme/second").await;
 
@@ -495,7 +646,7 @@ async fn a_blob_uploaded_by_another_repository_cannot_be_claimed() {
 
     // Uploading the same bytes through the second repository grants its claim
     // (the store already has the bytes, so the PUT is idempotent).
-    upload_lfs(&server, &second, &payload).await;
+    upload_lfs_with_precheck(&server, &second, &payload, true).await;
     let accepted = push(&thief, &server.remote(&second), &["HEAD:refs/heads/main"]);
     assert_accepted(&accepted);
     assert!(server
@@ -504,6 +655,58 @@ async fn a_blob_uploaded_by_another_repository_cannot_be_claimed() {
         .repo_references_lfs_oid(&second.uuid, &oid)
         .await
         .expect("ref lookup"));
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let resolve = format!("{}/acme/second/resolve/main/weights.bin", server.base);
+    let response = client
+        .head(&resolve)
+        .bearer_auth(&server.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()["content-length"].to_str().unwrap(),
+        payload.len().to_string()
+    );
+    assert_eq!(
+        response.headers()["etag"].to_str().unwrap(),
+        format!("\"{oid}\"")
+    );
+    let response = client
+        .get(&resolve)
+        .bearer_auth(&server.token)
+        .header("Range", "bytes=-19")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 206);
+    assert_eq!(
+        response.bytes().await.unwrap().as_ref(),
+        &payload[payload.len() - 19..]
+    );
+    let response = client
+        .get(&resolve)
+        .bearer_auth(&server.token)
+        .header("Range", "bytes=999999-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 416);
+    let download = format!("{}/acme/second.git/lfs/objects/{oid}", server.base);
+    let response = client
+        .get(download)
+        .bearer_auth(&server.token)
+        .header("Range", "bytes=2-5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 206);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), &payload[2..6]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -630,6 +833,10 @@ async fn direct_blob_tags_are_validated_and_do_not_break_later_pushes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn imported_repositories_can_push_existing_and_new_objects() {
+    exercise_import(&Server::start().await).await;
+}
+
+async fn exercise_import(server: &Server) {
     // A source repository with one pointer and its LFS object in the local LFS
     // cache, exactly what `melt import` expects.
     let source = tempfile::tempdir().expect("import source");
@@ -647,17 +854,49 @@ async fn imported_repositories_can_push_existing_and_new_objects() {
     std::fs::create_dir_all(lfs_path.parent().expect("lfs dir")).expect("lfs dirs");
     std::fs::write(&lfs_path, &payload).expect("lfs object");
     commit_files(source.path(), &[("weights.bin", &pointer)], "seed import");
+    remove_files(source.path(), &["weights.bin"]);
+    commit_files(
+        source.path(),
+        &[("README.md", b"history only")],
+        "remove from tip",
+    );
 
-    let server = Server::start_with_import(Some(source.path())).await;
-    let imported = server
+    let id = RepoId::parse("acme/imported").unwrap();
+    let import = || server.hub.import_repo(RepoType::Model, &id, source.path());
+    let quota = |limit| server.hub.db.set_quota_limit(Some("acme"), Some(limit));
+    quota(payload.len() as i64 - 1).await.unwrap();
+    assert!(matches!(import().await, Err(HfError::QuotaExceeded)));
+    assert!(server
         .hub
-        .find_repo(
-            RepoType::Model,
-            &RepoId::parse("acme/imported").expect("id"),
-        )
+        .find_repo(RepoType::Model, &id)
         .await
-        .expect("repo lookup")
-        .expect("imported repo");
+        .unwrap()
+        .is_none());
+    quota(payload.len() as i64).await.unwrap();
+    std::fs::write(&lfs_path, vec![0; payload.len()]).unwrap();
+    assert!(matches!(import().await, Err(HfError::BadRequest(_))));
+    assert_eq!(
+        server
+            .hub
+            .db
+            .quota_usage(Some("acme"))
+            .await
+            .unwrap()
+            .reserved_bytes,
+        0
+    );
+    std::fs::write(&lfs_path, &payload).unwrap();
+    let imported = import().await.expect("import after retry");
+    assert_eq!(
+        server
+            .hub
+            .db
+            .quota_usage(Some("acme"))
+            .await
+            .unwrap()
+            .used_bytes,
+        payload.len() as i64
+    );
     let repo = TestRepo {
         path: server.hub.repo_path(&imported),
         uuid: imported.id.clone(),
@@ -678,11 +917,7 @@ async fn imported_repositories_can_push_existing_and_new_objects() {
     let url = server.remote(&repo);
     git_ok(&clone, &["clone", "-q", &url, "checkout"]);
     let checkout = clone.join("checkout");
-    let accepted = commit_files(
-        &checkout,
-        &[("notes.txt", b"still the same weights\n")],
-        "reuse the object",
-    );
+    let accepted = commit_files(&checkout, &[("weights.bin", &pointer)], "reuse the object");
     assert_accepted(&push(
         &checkout,
         &server.remote(&repo),

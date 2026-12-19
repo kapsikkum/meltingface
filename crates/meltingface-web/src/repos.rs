@@ -484,9 +484,15 @@ async fn blob(
             }
             // A mirror may not have downloaded this object yet.
             let mut data = Vec::new();
-            match state.app.hub.store.open_read(pointer.oid()).await {
-                Ok(file) => {
-                    file.take(PREVIEW_CAP as u64 + 1)
+            match state
+                .app
+                .hub
+                .store
+                .open_range(pointer.oid(), 0, Some(PREVIEW_CAP as u64 + 1))
+                .await
+            {
+                Ok(mut reader) => {
+                    reader
                         .read_to_end(&mut data)
                         .await
                         .map_err(WebError::internal)?;

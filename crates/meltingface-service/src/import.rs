@@ -3,8 +3,8 @@
 //! The source may be a working tree (with `.git/lfs/objects`) or a bare repo
 //! (with `lfs/objects`). The bare repository is a `git clone --mirror`, so every
 //! commit sha, branch, and tag survives untouched. LFS objects are streamed
-//! into the content-addressed blob store with their declared sha256 verified,
-//! then every ref tip is scanned so the database knows which blobs are live.
+//! into the content-addressed blob store with their declared SHA-256 verified.
+//! Only pointers in the imported refs' history are charged and made available.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -63,6 +63,7 @@ impl Hub {
         let mut new = NewRepo::new(repo_type, id, false);
         new.default_branch = default_branch;
         let repo = self.insert_repo(&new).await?;
+        let _guard = self.lock_push(&repo.id).await;
 
         match self.import_worktree(&repo, &src).await {
             Ok(()) => match self.reindex_card(&repo).await {

@@ -13,7 +13,7 @@ use meltingface_core::{Config, HfError};
 use meltingface_db::{Db, LfsObject, Mirror, Repo};
 use meltingface_git::GitRepo;
 use meltingface_mirror::MirrorFilter;
-use meltingface_store::{BlobStore, FsBlobStore, Oid};
+use meltingface_store::{FsBlobStore, Oid};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
@@ -315,6 +315,7 @@ struct Inventory {
 
 impl Inventory {
     async fn open(cfg: &Config) -> Result<Self, HfError> {
+        crate::storage_backend::require_local(&cfg.data_dir, Some(cfg))?;
         if !paths::directory(&cfg.data_dir).map_err(io_error)? {
             return Err(io_error(paths::invalid(
                 "the data directory does not exist",
@@ -1384,7 +1385,7 @@ mod tests {
         let staging = staging.join(format!("shard-{}", uuid::Uuid::new_v4()));
         std::fs::write(&staging, b"partial").expect("write");
         age_file(&staging);
-        age_file(&hub.store.path(&orphan));
+        age_file(&FsBlobStore::blob_path(hub.data_dir(), &orphan));
         hub.db.close().await;
         drop(hub);
 
@@ -1441,7 +1442,7 @@ mod tests {
 
         let hub = Hub::open(&cfg).await.expect("hub");
         let orphan = store_bytes(&hub, b"deferred").await;
-        age_file(&hub.store.path(&orphan));
+        age_file(&FsBlobStore::blob_path(hub.data_dir(), &orphan));
         hub.db
             .enqueue_job("mirror_sync", "{}", None, None)
             .await
@@ -1499,7 +1500,7 @@ mod tests {
         let tip = commit(tip, "main").await;
 
         let retained = store_bytes(&hub, b"unreachable").await;
-        age_file(&hub.store.path(&retained));
+        age_file(&FsBlobStore::blob_path(hub.data_dir(), &retained));
         let mut off_branch = git.commit_builder(None);
         off_branch
             .put_lfs(
@@ -1510,7 +1511,7 @@ mod tests {
         commit(off_branch, "discarded").await;
         git.delete_branch("discarded").await.unwrap();
         let orphan = store_bytes(&hub, b"orphan").await;
-        age_file(&hub.store.path(&orphan));
+        age_file(&FsBlobStore::blob_path(hub.data_dir(), &orphan));
         let young = store_bytes(&hub, b"young").await;
         hub.db.close().await;
         drop(hub);

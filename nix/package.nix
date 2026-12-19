@@ -4,6 +4,7 @@
   lib,
   rustPlatform,
   pkg-config,
+  cmake,
   makeWrapper,
   runtimeShell,
   git,
@@ -39,6 +40,7 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [
     pkg-config
+    cmake # aws-lc-sys fallback builder for S3 TLS
     makeWrapper
   ];
 

@@ -21,6 +21,7 @@ use meltingface_service::maintenance::{self, FsckOptions, HashVerify};
 use meltingface_service::Hub;
 use meltingface_store::{ByteStream, LfsPointer, Oid};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 
 fn config(dir: &Path) -> Config {
     Config {
@@ -208,11 +209,9 @@ async fn restore_preserves_secret_database_and_blob_hashes() {
     assert_eq!(pointers.len(), 1);
     assert_eq!(pointers[0].1.oid(), &oid);
 
-    let stored = restored_hub.store.open_read(&oid).await.expect("open blob");
-    drop(stored);
-    let bytes = tokio::fs::read(restored_hub.store.path(&oid))
-        .await
-        .expect("read blob");
+    let mut stored = restored_hub.store.open_read(&oid).await.expect("open blob");
+    let mut bytes = Vec::new();
+    stored.read_to_end(&mut bytes).await.expect("read blob");
     assert_eq!(bytes, contents);
 }
 

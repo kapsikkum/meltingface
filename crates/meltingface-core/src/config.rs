@@ -43,8 +43,35 @@ pub struct Config {
     pub mirror_concurrency: usize,
     /// Free space kept on the data filesystem, in bytes.
     pub storage_reserve_bytes: u64,
+    /// Optional private S3-compatible backend for LFS blobs only.
+    pub lfs_s3: Option<S3Config>,
     /// Advertise native Xet downloads for verified, locally ingested files.
     pub xet_reads_enabled: bool,
+    /// Serve the read-only MCP endpoint.
+    pub mcp_enabled: bool,
+    /// Exact HTTP(S) origins accepted if an MCP request includes `Origin`.
+    pub mcp_allowed_origins: Vec<String>,
+}
+
+/// Non-secret S3 settings. Credentials are supplied separately to the process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3Config {
+    /// Existing private bucket.
+    pub bucket: String,
+    /// Signing region.
+    pub region: String,
+    /// Optional key namespace ahead of `blobs/sha256`.
+    #[serde(default)]
+    pub prefix: String,
+    /// Custom HTTP(S) origin. Defaults to AWS.
+    pub endpoint: Option<String>,
+    /// Allow a plaintext custom endpoint, for isolated test environments only.
+    #[serde(default)]
+    pub allow_http: bool,
+    /// Use bucket-as-host addressing instead of path style.
+    #[serde(default)]
+    pub virtual_hosted_style: bool,
 }
 
 impl Default for Config {
@@ -63,7 +90,10 @@ impl Default for Config {
             upstream_token_env: BTreeMap::new(),
             mirror_concurrency: 4,
             storage_reserve_bytes: 0,
+            lfs_s3: None,
             xet_reads_enabled: false,
+            mcp_enabled: false,
+            mcp_allowed_origins: Vec::new(),
         }
     }
 }
@@ -77,7 +107,7 @@ impl Config {
             figment = figment.merge(Toml::file(path));
         }
         figment
-            .merge(Env::prefixed("MELT_"))
+            .merge(Env::prefixed("MELT_").split("__"))
             .extract()
             .map_err(Box::new)
     }
@@ -117,7 +147,10 @@ mod tests {
         assert!(cfg.upstream_token_env.is_empty());
         assert_eq!(cfg.mirror_concurrency, 4);
         assert_eq!(cfg.storage_reserve_bytes, 0);
+        assert!(cfg.lfs_s3.is_none());
         assert!(!cfg.xet_reads_enabled);
+        assert!(!cfg.mcp_enabled);
+        assert!(cfg.mcp_allowed_origins.is_empty());
         assert_eq!(cfg.public_url, None);
         assert_eq!(
             cfg.database_url(),
@@ -147,6 +180,8 @@ allow_registration = true
 mirror_concurrency = 16
 storage_reserve_bytes = 1073741824
 xet_reads_enabled = true
+mcp_enabled = true
+mcp_allowed_origins = ["https://hf.example.com"]
 upstream_allowlist = ["https://huggingface.co", "https://hf.example.net"]
 
 [upstream_token_env]
@@ -164,6 +199,8 @@ upstream_allowlist = ["https://huggingface.co", "https://hf.example.net"]
         assert_eq!(cfg.mirror_concurrency, 16);
         assert_eq!(cfg.storage_reserve_bytes, 1_073_741_824);
         assert!(cfg.xet_reads_enabled);
+        assert!(cfg.mcp_enabled);
+        assert_eq!(cfg.mcp_allowed_origins, ["https://hf.example.com"]);
         assert_eq!(cfg.upstream_allowlist.len(), 2);
         assert_eq!(cfg.upstream_token_env["https://huggingface.co"], "HF_TOKEN");
         assert_eq!(

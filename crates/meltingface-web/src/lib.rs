@@ -49,6 +49,7 @@ struct Lanes {
     ui: Router,
     api: Router,
     resolve_with_session: Router,
+    mcp_enabled: bool,
 }
 
 /// Serve the browser and Hub API on one origin. Only matched browser paths
@@ -84,6 +85,7 @@ pub async fn router(app: Arc<AppState>) -> anyhow::Result<Router> {
         metadata_checks: Arc::new(Semaphore::new(METADATA_CONCURRENCY)),
         mirror_plans: Arc::new(Semaphore::new(2)),
     };
+    let mcp_enabled = app.hub.cfg.mcp_enabled;
     let api = meltingface_api::router(app);
     let ui = Router::new()
         .fallback(dispatch)
@@ -98,13 +100,20 @@ pub async fn router(app: Arc<AppState>) -> anyhow::Result<Router> {
         ui,
         api,
         resolve_with_session,
+        mcp_enabled,
     }))
 }
 
 async fn select_lane(State(lanes): State<Lanes>, mut request: Request) -> Response {
     let path = request.uri().path();
     let head = request.method() == Method::HEAD;
-    if let Some(page) = routes::page(request.method(), path) {
+    // `/mcp` would otherwise look like a legacy model card to the browser lane.
+    let page = if lanes.mcp_enabled && path == meltingface_api::MCP_PATH {
+        None
+    } else {
+        routes::page(request.method(), path)
+    };
+    if let Some(page) = page {
         let mut response = if page == Page::Static {
             static_asset(path)
         } else {

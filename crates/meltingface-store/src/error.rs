@@ -9,6 +9,10 @@ pub enum StoreError {
     /// Filesystem error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// Remote store request failed. Do not include provider response text,
+    /// request URLs, signed headers or credentials in the error chain.
+    #[error("S3 blob store: {0}")]
+    Remote(&'static str),
     /// Blob not present.
     #[error("blob {0} not found")]
     NotFound(Oid),

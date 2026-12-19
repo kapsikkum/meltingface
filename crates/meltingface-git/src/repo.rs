@@ -166,6 +166,15 @@ impl GitRepo {
             .await
     }
 
+    /// Resolve only the named branch, without revision syntax or tag fallback.
+    /// Does blocking I/O, including opening the repo.
+    pub fn read_branch_commit(path: &Path, name: &str) -> Result<Option<String>, HfError> {
+        validate_short_name(name)?;
+        let repo = open_repo(path)?;
+        let full_name = format!("refs/heads/{name}");
+        Ok(refs::ref_commit(&repo, &full_name)?.map(|oid| oid.to_string()))
+    }
+
     /// List the tree of `rev` at `path`.
     ///
     /// `path` is `""` for the repository root. With `recursive` the whole

@@ -16,6 +16,9 @@ use meltingface_service::maintenance::{self, FsckOptions, GcOptions, HashVerify}
 /// `melt fsck`
 #[derive(Debug, Args)]
 pub struct FsckArgs {
+    /// Server TOML, to detect a configured remote store.
+    #[arg(long, env = "MELT_CONFIG")]
+    config: Option<PathBuf>,
     /// Data directory of the target server.
     #[arg(long)]
     data_dir: PathBuf,
@@ -36,6 +39,9 @@ pub struct FsckArgs {
 /// `melt gc`
 #[derive(Debug, Args)]
 pub struct GcArgs {
+    /// Server TOML, to detect a configured remote store.
+    #[arg(long, env = "MELT_CONFIG")]
+    config: Option<PathBuf>,
     /// Confirm all servers, workers, import and admin processes are stopped.
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     offline: bool,
@@ -76,6 +82,9 @@ pub struct BackupArgs {
 /// `melt restore`
 #[derive(Debug, Args)]
 pub struct RestoreArgs {
+    /// Target server TOML, to detect a configured remote store.
+    #[arg(long, env = "MELT_CONFIG")]
+    config: Option<PathBuf>,
     /// Snapshot directory made by `melt backup`.
     #[arg(long = "from")]
     from: PathBuf,
@@ -90,9 +99,13 @@ pub struct RestoreArgs {
     json: bool,
 }
 
-fn config(data_dir: PathBuf, db_url: Option<String>) -> anyhow::Result<Config> {
+fn config(
+    path: Option<&std::path::Path>,
+    data_dir: PathBuf,
+    db_url: Option<String>,
+) -> anyhow::Result<Config> {
     let mut config =
-        Config::load(None).map_err(|err| anyhow::anyhow!("loading configuration: {err}"))?;
+        Config::load(path).map_err(|err| anyhow::anyhow!("loading configuration: {err}"))?;
     config.data_dir = data_dir;
     if let Some(db_url) = db_url {
         config.db_url = Some(db_url);
@@ -102,7 +115,7 @@ fn config(data_dir: PathBuf, db_url: Option<String>) -> anyhow::Result<Config> {
 
 /// Run a `melt fsck` command, including the non-zero exit on errors.
 pub async fn fsck(args: FsckArgs) -> anyhow::Result<()> {
-    let cfg = config(args.data_dir, args.db_url)?;
+    let cfg = config(args.config.as_deref(), args.data_dir, args.db_url)?;
     let verify = match args.verify.as_str() {
         "none" => HashVerify::None,
         "all" => HashVerify::All,
@@ -186,7 +199,7 @@ pub async fn fsck(args: FsckArgs) -> anyhow::Result<()> {
 /// Run a `melt gc` dry-run report. It never deletes.
 pub async fn gc(args: GcArgs) -> anyhow::Result<()> {
     anyhow::ensure!(args.offline, "all storage writers must be stopped");
-    let cfg = config(args.data_dir, args.db_url)?;
+    let cfg = config(args.config.as_deref(), args.data_dir, args.db_url)?;
     let options = GcOptions {
         grace_secs: args.grace_hours.saturating_mul(60 * 60).max(0),
     };
@@ -288,6 +301,7 @@ pub async fn backup(args: BackupArgs) -> anyhow::Result<()> {
     }
     let config = Config::load(args.config.as_deref())
         .map_err(|err| anyhow::anyhow!("loading configuration: {err}"))?;
+    meltingface_service::storage_backend::require_local(&args.data_dir, Some(&config))?;
     anyhow::ensure!(
         config.db_url.is_none() && config.secret_key_file.is_none(),
         "backup requires the default database and secret paths; see docs/storage.md"
@@ -320,7 +334,9 @@ pub async fn backup(args: BackupArgs) -> anyhow::Result<()> {
 
 /// Run `melt restore` into an empty directory, then verify the snapshot.
 pub async fn restore(args: RestoreArgs) -> anyhow::Result<()> {
-    let report = backup::restore_data_dir(&args.from, &args.data_dir, !args.quick)
+    let cfg = config(args.config.as_deref(), args.data_dir, None)?;
+    meltingface_service::storage_backend::require_local(&cfg.data_dir, Some(&cfg))?;
+    let report = backup::restore_data_dir(&args.from, &cfg.data_dir, !args.quick)
         .await
         .context("restoring the data directory")?;
     if args.json {

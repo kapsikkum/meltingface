@@ -1,7 +1,7 @@
 //! Router, fallback dispatcher, and method guards.
 //!
-//! Every non-`/healthz` request lands in [`dispatch`], which parses the path
-//! with [`route::parse`] and hands the typed route to a handler. Unimplemented
+//! Requests not matched by a dedicated route land in [`dispatch`], which parses
+//! the path with [`route::parse`] and hands the typed route to a handler. Unimplemented
 //! HF routes answer `501` with a TODO instead of a misleading `404`.
 
 use std::sync::Arc;
@@ -36,13 +36,18 @@ use crate::{
 /// `mfx1.…` bearer that is *not* a Hub token and is verified by
 /// [`xet::verify_write_token`] inside the handler.
 pub fn router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/api/validate-yaml", axum::routing::post(validate_yaml))
         .route("/xet", any(cas_entry))
         .route("/xet/{*rest}", any(cas_entry))
-        .fallback(dispatch)
-        .with_state(state)
+        .fallback(dispatch);
+    let router = if state.hub.cfg.mcp_enabled {
+        router.route(crate::MCP_PATH, any(crate::mcp::handle))
+    } else {
+        router
+    };
+    router.with_state(state)
 }
 
 async fn validate_yaml(
