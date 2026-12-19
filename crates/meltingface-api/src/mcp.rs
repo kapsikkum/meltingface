@@ -9,9 +9,10 @@ use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use http::{header, uri::Authority, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use meltingface_auth::{authenticate_required, Action, Actor, AuthConfig, AuthDenied, Scope};
+use meltingface_auth::{authenticate_bearer_without_touch, Action, Actor, AuthDenied, Scope};
 use meltingface_core::{HfError, RepoId, RepoType};
 use meltingface_db::{has_search_terms, Repo, RepoViewer};
+use meltingface_git::GitRepo;
 use serde_json::{json, Map, Value};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -27,16 +28,19 @@ const RESULT_LIMIT: i64 = 25;
 const WORK_TIMEOUT: Duration = Duration::from_secs(5);
 const RATE_WINDOW: Duration = Duration::from_secs(1);
 const REQUESTS_PER_WINDOW: u32 = 60;
+const MAX_IN_FLIGHT: usize = 8;
 
 pub(crate) struct Limits {
     in_flight: Semaphore,
+    git_reads: Arc<Semaphore>,
     window: Mutex<RateWindow>,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            in_flight: Semaphore::new(8),
+            in_flight: Semaphore::new(MAX_IN_FLIGHT),
+            git_reads: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             window: Mutex::new(RateWindow {
                 start: Instant::now(),
                 count: 0,
@@ -141,29 +145,23 @@ async fn process(state: &AppState, request: Request, audit: &mut Audit) -> Reply
     let authorization = single_header(headers, header::AUTHORIZATION)
         .ok()
         .flatten()
-        .filter(|value| {
-            value.len() <= 256
-                && value
-                    .split_once(' ')
-                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        });
-    let actor =
-        match authenticate_required(&state.hub.db, authorization, &AuthConfig::default()).await {
-            Ok(actor) => actor,
-            Err(AuthDenied::Internal) => {
-                return ("internal", StatusCode::SERVICE_UNAVAILABLE.into_response());
-            }
-            Err(_) => {
-                return (
-                    "unauthorized",
-                    (
-                        StatusCode::UNAUTHORIZED,
-                        [(header::WWW_AUTHENTICATE, "Bearer")],
-                    )
-                        .into_response(),
-                );
-            }
-        };
+        .filter(|value| value.len() <= 256);
+    let actor = match authenticate_bearer_without_touch(&state.hub.db, authorization).await {
+        Ok(actor) => actor,
+        Err(AuthDenied::Internal) => {
+            return ("internal", StatusCode::SERVICE_UNAVAILABLE.into_response());
+        }
+        Err(_) => {
+            return (
+                "unauthorized",
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, "Bearer")],
+                )
+                    .into_response(),
+            );
+        }
+    };
     audit.actor_id = actor.id();
     // Do not let clients accidentally hand an MCP integration a push credential.
     if actor.scope() != Scope::Read {
@@ -393,6 +391,7 @@ async fn call_tool(
                 ToolError::Missing => ("not_found", "Repository not found."),
                 ToolError::Denied => ("repo_denied", "Repository access denied."),
                 ToolError::Internal => ("internal", "Local metadata unavailable."),
+                ToolError::Busy => ("busy", "Local repository inspection is busy."),
                 ToolError::Invalid => (
                     "invalid_arguments",
                     "Tool arguments do not match its input schema or limits.",
@@ -409,6 +408,7 @@ enum ToolError {
     Missing,
     Denied,
     Internal,
+    Busy,
 }
 
 impl From<HfError> for ToolError {
@@ -447,8 +447,10 @@ async fn run_tool(
     let id = RepoId::parse(id).map_err(|_| ToolError::Invalid)?;
     let repo = state
         .hub
-        .find_repo(kind, &id)
-        .await?
+        .db
+        .repo_by_full_id_without_card(kind, &id)
+        .await
+        .map_err(|_| ToolError::Internal)?
         .ok_or(ToolError::Missing)?;
     state.hub.authorize(actor, &repo, Action::Read).await?;
 
@@ -473,8 +475,18 @@ async fn run_tool(
         return Ok(json!({"repo_id":id.to_string(), "repo_type":kind.as_str(), "mirror":mirror}));
     }
 
-    let git = state.hub.open_git(&repo)?;
-    let sha = git.branch_commit(&repo.default_branch).await?;
+    let path = state.hub.repo_path(&repo);
+    let branch = repo.default_branch.clone();
+    let permit = Arc::clone(&state.mcp_limits.git_reads)
+        .try_acquire_owned()
+        .map_err(|_| ToolError::Busy)?;
+    let sha = tokio::task::spawn_blocking(move || {
+        // A timed-out request cannot cancel blocking I/O. Hold its Git slot until the work exits.
+        let _permit = permit;
+        GitRepo::read_branch_commit(&path, &branch)
+    })
+    .await
+    .map_err(|_| ToolError::Internal)??;
     let mut result = summary(&repo, &id);
     result["sha"] = json!(sha);
     Ok(result)

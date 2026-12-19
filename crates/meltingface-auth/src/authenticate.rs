@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use meltingface_db::{Db, User};
+use meltingface_db::{Db, TokenWithUser, User};
 
 use crate::actor::{Actor, Scope};
 use crate::denied::AuthDenied;
@@ -88,6 +88,22 @@ pub async fn authenticate_required(
     }
 }
 
+/// Authenticate a Bearer token without changing its last-used timestamp.
+/// Checks the live token and account on each call; callers enforce their own scope policy.
+pub async fn authenticate_bearer_without_touch(
+    db: &Db,
+    header: Option<&str>,
+) -> Result<Actor, AuthDenied> {
+    let Some(Ok(Credentials::Bearer(secret))) = header.map(token::parse_authorization) else {
+        return Err(AuthDenied::Unauthorized);
+    };
+    db.token_with_user_by_hash(&hash_token(&secret))
+        .await
+        .map_err(|_| AuthDenied::Internal)?
+        .map(actor_from_token)
+        .ok_or(AuthDenied::Unauthorized)
+}
+
 /// Resolve a plaintext token to an actor, refreshing `last_used_at`.
 async fn token_actor(db: &Db, plaintext: &str) -> Result<Option<Actor>, AuthDenied> {
     let hash = hash_token(plaintext);
@@ -105,13 +121,16 @@ async fn token_actor(db: &Db, plaintext: &str) -> Result<Option<Actor>, AuthDeni
         tracing::debug!(error = %err, "could not refresh token last_used_at");
     }
 
-    let scope = Scope::from_token_scope(&found.token.scope);
-    Ok(Some(Actor::user(
+    Ok(Some(actor_from_token(found)))
+}
+
+fn actor_from_token(found: TokenWithUser) -> Actor {
+    Actor::user(
         found.user.id,
         found.user.username,
         found.user.is_admin,
-        scope,
-    )))
+        Scope::from_token_scope(&found.token.scope),
+    )
 }
 
 /// Resolve a username/password pair for browser login. HTTP Basic callers

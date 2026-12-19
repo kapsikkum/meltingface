@@ -9,7 +9,7 @@
 //! not exist, with `anonymous` deciding 401 vs 404 downstream.
 
 use meltingface_core::HfError;
-use meltingface_db::{Db, DbError, Namespace, OrgRole, Repo};
+use meltingface_db::{Db, Namespace, OrgRole, Repo};
 
 use crate::actor::{Action, Actor};
 use crate::denied::{AuthDenied, AuthResult};
@@ -87,7 +87,7 @@ async fn explicit_permission(
         let namespace = db
             .resolve_namespace(name)
             .await
-            .map_err(|err| internal(err, "namespace"))?;
+            .map_err(|_| internal("namespace"))?;
         if let Some(namespace) = namespace {
             if namespace.is_user() {
                 if namespace.owner_id == user_id {
@@ -97,7 +97,7 @@ async fn explicit_permission(
                 let role = db
                     .org_member_role(namespace.owner_id, user_id)
                     .await
-                    .map_err(|err| internal(err, "org membership"))?;
+                    .map_err(|_| internal("org membership"))?;
                 best = strongest(best, role.and_then(|role| Action::from_role(&role)));
             }
         }
@@ -107,7 +107,7 @@ async fn explicit_permission(
     let role = db
         .collaborator_role(&repo.id, user_id)
         .await
-        .map_err(|err| internal(err, "collaborator"))?;
+        .map_err(|_| internal("collaborator"))?;
     best = strongest(best, role.and_then(|role| Action::from_role(&role)));
 
     Ok(best)
@@ -144,7 +144,7 @@ pub async fn can_create_in(db: &Db, actor: &Actor, namespace: &Namespace) -> Aut
         let role = db
             .org_member_role(namespace.owner_id, user_id)
             .await
-            .map_err(|err| internal(err, "org membership"))?;
+            .map_err(|_| internal("org membership"))?;
         let Some(role) = role.and_then(|role| OrgRole::parse(&role)) else {
             return Err(AuthDenied::Forbidden);
         };
@@ -169,7 +169,7 @@ fn strongest(left: Option<Action>, right: Option<Action>) -> Option<Action> {
     }
 }
 
-fn internal(err: DbError, what: &'static str) -> AuthDenied {
-    tracing::error!(error = %err, lookup = what, "authorization backend lookup failed");
+fn internal(what: &'static str) -> AuthDenied {
+    tracing::error!(lookup = what, "authorization backend lookup failed");
     AuthDenied::Internal
 }

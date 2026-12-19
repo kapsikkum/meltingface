@@ -232,6 +232,7 @@ def test_endpoint_is_off_by_default(tmp_path):
     try:
         server.start()
         assert server.post(init()).status_code == 404
+        assert server.http.get(server.endpoint + "/mcp").status_code == 404
         assert server.db("SELECT count(*) FROM audit_log WHERE action = 'mcp.request'") == [(0,)]
     finally:
         server.stop()
@@ -268,9 +269,14 @@ def test_streamable_http_protocol_and_limits(server):
     bad = server.http.post(server.endpoint + "/mcp", content=b"{ malformed",
                            headers={**headers(token), "Content-Type": "application/json"})
     assert bad.status_code == 400 and bad.json()["error"]["code"] == -32700
-    assert server.post(rpc("ping", {"huge": "a" * 16384}), token).status_code == 413
-    huge_search = rpc("tools/call", {"name": "local_search", "arguments": {"query": "a" * 257}})
-    assert server.post(huge_search, token).json()["result"]["isError"]
+    body = json.dumps(rpc("ping")).encode().ljust(16 * 1024, b" ")
+    content_headers = {**headers(token), "Content-Type": "application/json"}
+    assert server.http.post(server.endpoint + "/mcp", content=body, headers=content_headers).status_code == 200
+    assert server.http.post(server.endpoint + "/mcp", content=iter((body, b" ")),
+                            headers=content_headers).status_code == 413
+    for args in ({"query": "a" * 257}, {"query": "é" * 129}, {"query": "tiny", "limit": 26}):
+        assert server.tool("local_search", args)["isError"]
+    assert server.post(rpc("ping", request_id="a" * 129), token).json()["error"]["code"] == -32600
     mutation = rpc("tools/call", {"name": "mirror_sync", "arguments": {}})
     assert server.post(mutation, token).json()["error"]["code"] == -32602
     assert len(unpack(server.tool("local_search", {"query": "many", "limit": 25}))["repositories"]) == 25
@@ -278,7 +284,17 @@ def test_streamable_http_protocol_and_limits(server):
 
 def test_sdk_and_visibility(server):
     async def exercise_client():
-        async with httpx.AsyncClient(headers=headers(server.tokens["reader"]), trust_env=False) as http:
+        requests = []
+
+        async def record(request):
+            if request.method == "POST":
+                requests.append((json.loads(request.content)["method"],
+                                 request.headers.get("MCP-Protocol-Version")))
+
+        # Configure only credentials. The official SDK must handle transport and version headers.
+        authorization = {"Authorization": f"Bearer {server.tokens['reader']}"}
+        async with httpx.AsyncClient(headers=authorization, trust_env=False,
+                                     event_hooks={"request": [record]}) as http:
             async with streamable_http_client(server.endpoint + "/mcp", http_client=http) as (read, write, session_id):
                 async with ClientSession(read, write) as session:
                     negotiated = await session.initialize()
@@ -296,6 +312,10 @@ def test_sdk_and_visibility(server):
                     mirrored = unpack((await session.call_tool("mirror_status", args)).model_dump())
                     assert mirrored == {"repo_id": "owner/tiny-public", "repo_type": "model",
                                         "mirror": {"state": "ready", "last_sync_at": 42}}
+        assert requests[0] == ("initialize", None)
+        assert set(requests[1:]) == {
+            ("notifications/initialized", VERSION), ("tools/list", VERSION), ("tools/call", VERSION),
+        }
 
     asyncio.run(asyncio.wait_for(exercise_client(), timeout=25))
     visible = unpack(server.tool("local_search", {"query": "tiny"}))["repositories"]
@@ -314,6 +334,36 @@ def test_sdk_and_visibility(server):
     assert unpack(server.repo_tool("mirror_status", "owner/tiny-granted"))["mirror"] is None
 
 
+def test_live_repo_grant_and_account_changes(server):
+    token = server.tokens["reader"]
+    assert not server.repo_tool("repo_inspect", "owner/tiny-granted")["isError"]
+    assert not server.repo_tool("mirror_status", "team/tiny-dataset", repo_type="dataset")["isError"]
+    server.db("DELETE FROM repo_collaborators")
+    server.db("DELETE FROM org_members")
+    assert server.repo_tool("repo_inspect", "owner/tiny-granted")["isError"]
+    assert server.repo_tool("mirror_status", "team/tiny-dataset", repo_type="dataset")["isError"]
+    visible = unpack(server.tool("local_search", {"query": "tiny"}))["repositories"]
+    assert [repo["repo_id"] for repo in visible] == ["owner/tiny-public"]
+    server.db("UPDATE users SET disabled = 1 WHERE username = 'reader'")
+    assert server.post(rpc("tools/list"), token).status_code == 401
+
+
+def test_only_audit_state_changes(server):
+    tables = ("users", "tokens", "repos", "mirrors", "jobs")
+    before = {table: server.db(f"SELECT * FROM {table} ORDER BY id") for table in tables}
+    [(count,)] = server.db("SELECT count(*) FROM audit_log WHERE action = 'mcp.request'")
+    bare = server.data / "repos"
+    before_git = {file.relative_to(bare): file.read_bytes() for file in bare.rglob("*") if file.is_file()}
+    assert server.post(init(), server.tokens["reader"]).status_code == 200
+    assert not server.tool("local_search", {"query": "tiny"})["isError"]
+    assert not server.repo_tool("repo_inspect", "owner/tiny-public")["isError"]
+    assert not server.repo_tool("mirror_status", "owner/tiny-public")["isError"]
+    assert server.post(init(), server.tokens["write"]).status_code == 403
+    assert {table: server.db(f"SELECT * FROM {table} ORDER BY id") for table in tables} == before
+    assert {file.relative_to(bare): file.read_bytes() for file in bare.rglob("*") if file.is_file()} == before_git
+    assert server.db("SELECT count(*) FROM audit_log WHERE action = 'mcp.request'") == [(count + 5,)]
+
+
 def test_auth_revocation_and_secret_safe_audit(server):
     token = server.tokens["reader"]
     basic = base64.b64encode(f"reader:{token}".encode()).decode()
@@ -324,6 +374,11 @@ def test_auth_revocation_and_secret_safe_audit(server):
     for name in ("expired", "disabled"):
         assert server.post(init(), server.tokens[name]).status_code == 401
     assert server.post(init(), server.tokens["write"]).status_code == 403
+    assert server.post(init(), suffix=f"?token={token}").status_code == 401
+    duplicated = server.http.post(server.endpoint + "/mcp", json=init(), headers=[
+        *headers(token).items(), ("Authorization", f"Bearer {token}"),
+    ])
+    assert duplicated.status_code == 401
     for origin in ("null", f"https://{REQUEST_SECRET}.test", ORIGIN + ".other.test"):
         assert server.post(init(), token, extra={"Origin": origin}).status_code == 403
     mixed = server.http.post(server.endpoint + "/mcp", json=init(), headers=[

@@ -69,12 +69,15 @@ None fetches upstream, updates a repo or changes a mirror.
 Requests are capped at 16 KiB, search queries at 256 bytes, and search results at
 25 repos (default 10). There is one global budget of 60 requests per second and
 eight concurrent requests, with a five-second processing deadline and a
-separate audit deadline.
+separate audit deadline of five seconds. A timed-out blocking Git read keeps
+its Git slot until it exits; at most eight Git reads can run or wait for a worker.
 The endpoint uses the existing `audit_log` (`action = 'mcp.request'`), recording
 a numeric account ID when known, a fixed operation category, outcome and HTTP
 status. It does not log tokens, request IDs, arguments or repo names. Over-budget
 requests are logged in the process log instead of queuing more audit writes.
 Successful responses require a successful audit write.
+Audit records are the only persistent changes made by the endpoint; it does
+not update token last-used timestamps.
 
 ## Verify with an isolated fixture
 

@@ -21,6 +21,10 @@ const REPO_COLUMNS_QUALIFIED: &str = r#"r.id, r."type", r.namespace, r.name, r.p
     r.disabled, r.created_at, r.updated_at, r.default_branch, r.mirror_id, r.card_data, r.tags,
     r.pipeline_tag, r.library_name, r.downloads, r.likes"#;
 
+const REPO_COLUMNS_WITHOUT_CARD: &str = r#"r.id, r."type", r.namespace, r.name, r.private,
+    r.gated, r.disabled, r.created_at, r.updated_at, r.default_branch, r.mirror_id,
+    NULL AS card_data, '[]' AS tags, NULL AS pipeline_tag, NULL AS library_name, r.downloads, r.likes"#;
+
 /// Default page size for listings.
 pub const DEFAULT_LIMIT: i64 = 30;
 /// Hard cap for listings (HF clients happily ask for 1000).
@@ -317,9 +321,29 @@ impl Db {
     /// Matching is case-insensitive and treats a legacy id's missing namespace
     /// as the empty string, mirroring the uniqueness index.
     pub async fn repo_by_full_id(&self, repo_type: RepoType, id: &RepoId) -> Result<Option<Repo>> {
+        self.repo_by_full_id_select(repo_type, id, REPO_COLUMNS_QUALIFIED)
+            .await
+    }
+
+    /// Look up a repository for authorization or inspection without loading its card.
+    pub async fn repo_by_full_id_without_card(
+        &self,
+        repo_type: RepoType,
+        id: &RepoId,
+    ) -> Result<Option<Repo>> {
+        self.repo_by_full_id_select(repo_type, id, REPO_COLUMNS_WITHOUT_CARD)
+            .await
+    }
+
+    async fn repo_by_full_id_select(
+        &self,
+        repo_type: RepoType,
+        id: &RepoId,
+        columns: &'static str,
+    ) -> Result<Option<Repo>> {
         let namespace = id.namespace().unwrap_or("").to_owned();
         let sql = format!(
-            r#"SELECT {REPO_COLUMNS} FROM repos
+            r#"SELECT {columns} FROM repos r
                WHERE "type" = ?
                  AND IFNULL(lower(namespace), '') = lower(?)
                  AND lower(name) = lower(?)"#
@@ -372,9 +396,7 @@ impl Db {
     ) -> Result<Vec<Repo>> {
         let mut qb = QueryBuilder::<Sqlite>::new("SELECT ");
         qb.push(if readable_ids_only {
-            r#"r.id, r."type", r.namespace, r.name, r.private, r.gated, r.disabled,
-               r.created_at, r.updated_at, r.default_branch, r.mirror_id, NULL AS card_data,
-               '[]' AS tags, NULL AS pipeline_tag, NULL AS library_name, r.downloads, r.likes"#
+            REPO_COLUMNS_WITHOUT_CARD
         } else {
             REPO_COLUMNS_QUALIFIED
         });
