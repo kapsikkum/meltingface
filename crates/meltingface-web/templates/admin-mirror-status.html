@@ -13,10 +13,9 @@
       {% for mirror in mirrors %}
       <tr>
         <td>
-          {% if mirror.kind == "dataset" %}
-          <a class="repo-link mono" href="/datasets/{{ mirror.local }}">{{ mirror.local }}</a>
-          {% else %}
-          <a class="repo-link mono" href="/{{ mirror.local }}">{{ mirror.local }}</a>
+          {% if let Some(url) = mirror.local_url %}
+          <a class="repo-link mono" href="{{ url }}">{{ mirror.local }}</a>
+          {% else %}<strong class="mono">{{ mirror.local }}</strong>
           {% endif %}
           <span class="pill">{{ mirror.kind }}</span>
           <div class="muted">{{ mirror.upstream }} · {{ mirror.endpoint }}</div>

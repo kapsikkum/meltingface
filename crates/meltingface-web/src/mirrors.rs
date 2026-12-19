@@ -351,6 +351,7 @@ struct MirrorStatus {
 struct MirrorRow {
     id: i64,
     local: String,
+    local_url: Option<String>,
     upstream: String,
     endpoint: String,
     kind: String,
@@ -404,6 +405,13 @@ pub(crate) async fn dashboard(
         mirrors.push(MirrorRow {
             id: view.id,
             local: view.local_repo,
+            local_url: hub
+                .db
+                .repo_by_id(&view.repo_id)
+                .await
+                .map_err(db_error)?
+                .as_ref()
+                .map(crate::routes::repo_url),
             upstream: view.upstream_repo,
             endpoint: if mirror::browser_endpoint(&view.upstream_endpoint) {
                 view.upstream_endpoint
