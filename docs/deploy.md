@@ -174,6 +174,8 @@ git clone https://hf.example.com/gpt2
 Disable Xet where the server has not implemented it yet:
 `export HF_HUB_DISABLE_XET=1`.
 
+For opt-in read-only access from MCP clients, see [MCP setup and limits](mcp.md).
+
 ## Mirroring upstream repositories
 
 `melt mirror` runs against the data directory directly, like `melt import`; only
