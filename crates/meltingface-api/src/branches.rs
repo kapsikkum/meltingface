@@ -58,12 +58,29 @@ async fn create_branch_inner(
         .map_err(|_| ApiError::new(HfError::BadRequest("request body is too large".into())))?;
     let start = parse_starting_point(&bytes)?.unwrap_or_else(|| repo.default_branch.clone());
 
-    let _guard = state.hub.lock_push(&repo.id).await;
-    let git = state.hub.open_git(&repo).map_err(ApiError::from)?;
-    let resolved = git.resolve_rev(&start).await.map_err(ApiError::from)?;
-    git.create_branch(branch, &resolved.commit)
+    let guard = state.hub.lock_push(&repo.id).await;
+    state
+        .hub
+        .recover_quota_publications(Some(&repo.id))
         .await
         .map_err(ApiError::from)?;
+    let git = state.hub.open_git(&repo).map_err(ApiError::from)?;
+    let resolved = git.resolve_rev(&start).await.map_err(ApiError::from)?;
+    let hub = state.hub.clone();
+    let branch = branch.to_owned();
+    tokio::spawn(async move {
+        let _guard = guard;
+        hub.publish_existing_tip(
+            &repo,
+            &git,
+            &resolved.commit,
+            git.create_branch(&branch, &resolved.commit),
+        )
+        .await
+    })
+    .await
+    .map_err(|err| ApiError::from(HfError::Internal(err.into())))?
+    .map_err(ApiError::from)?;
     Ok(Json(json!({})).into_response())
 }
 
@@ -91,6 +108,11 @@ async fn delete_branch_inner(
     let repo = load(state, actor, repo_type, id, Action::Write).await?;
     validate_branch_name(branch).map_err(ApiError::from)?;
     let _guard = state.hub.lock_push(&repo.id).await;
+    state
+        .hub
+        .recover_quota_publications(Some(&repo.id))
+        .await
+        .map_err(ApiError::from)?;
     let git = state.hub.open_git(&repo).map_err(ApiError::from)?;
     git.delete_branch(branch).await.map_err(ApiError::from)?;
     Ok(Json(json!({})).into_response())
@@ -127,7 +149,12 @@ async fn create_tag_inner(
     let (tag, _message) = parse_tag(&bytes)?;
     validate_tag_name(&tag).map_err(ApiError::from)?;
 
-    let _guard = state.hub.lock_push(&repo.id).await;
+    let guard = state.hub.lock_push(&repo.id).await;
+    state
+        .hub
+        .recover_quota_publications(Some(&repo.id))
+        .await
+        .map_err(ApiError::from)?;
     let git = state.hub.open_git(&repo).map_err(ApiError::from)?;
     let resolved = git
         .resolve_rev(revision.as_str())
@@ -135,9 +162,20 @@ async fn create_tag_inner(
         .map_err(ApiError::from)?;
     // `message` is accepted but the ref stays lightweight; the git crate has no
     // annotated tag writer yet.
-    git.create_tag(&tag, &resolved.commit)
+    let hub = state.hub.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        hub.publish_existing_tip(
+            &repo,
+            &git,
+            &resolved.commit,
+            git.create_tag(&tag, &resolved.commit),
+        )
         .await
-        .map_err(ApiError::from)?;
+    })
+    .await
+    .map_err(|err| ApiError::from(HfError::Internal(err.into())))?
+    .map_err(ApiError::from)?;
     Ok(Json(json!({})).into_response())
 }
 
@@ -165,6 +203,11 @@ async fn delete_tag_inner(
     let repo = load(state, actor, repo_type, id, Action::Write).await?;
     validate_tag_name(tag).map_err(ApiError::from)?;
     let _guard = state.hub.lock_push(&repo.id).await;
+    state
+        .hub
+        .recover_quota_publications(Some(&repo.id))
+        .await
+        .map_err(ApiError::from)?;
     let git = state.hub.open_git(&repo).map_err(ApiError::from)?;
     git.delete_tag(tag).await.map_err(ApiError::from)?;
     Ok(Json(json!({})).into_response())

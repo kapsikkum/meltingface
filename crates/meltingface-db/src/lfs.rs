@@ -96,6 +96,10 @@ impl Db {
 
     /// Record that `repo_id` references `oid`. Idempotent.
     pub async fn mark_lfs_ref(&self, repo_id: &str, oid: &str) -> Result<()> {
+        let mut tx = self.write_pool().begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        let namespace = crate::quotas::repo_namespace(&mut tx, repo_id).await?;
+        let before = crate::quotas::baseline(&mut tx, &namespace, at).await?;
         sqlx::query(
             r#"INSERT INTO repo_lfs_refs (repo_id, oid, first_seen) VALUES (?, ?, ?)
                ON CONFLICT (repo_id, oid) DO NOTHING"#,
@@ -103,9 +107,11 @@ impl Db {
         .bind(repo_id)
         .bind(oid)
         .bind(now())
-        .execute(self.write_pool())
+        .execute(&mut *tx)
         .await
         .map_err(|err| DbError::unique_conflict(err, "lfs ref already recorded"))?;
+        crate::quotas::check_growth(&mut tx, &namespace, at, before).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -122,6 +128,10 @@ impl Db {
         size: i64,
         expires_at: i64,
     ) -> Result<()> {
+        let mut tx = self.write_pool().begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        let namespace = crate::quotas::repo_namespace(&mut tx, repo_id).await?;
+        let before = crate::quotas::baseline(&mut tx, &namespace, at).await?;
         sqlx::query(
             r#"INSERT INTO lfs_upload_grants (repo_id, oid, size, created_at, expires_at)
                VALUES (?, ?, ?, ?, ?)
@@ -133,8 +143,10 @@ impl Db {
         .bind(size)
         .bind(now())
         .bind(expires_at)
-        .execute(self.write_pool())
+        .execute(&mut *tx)
         .await?;
+        crate::quotas::check_growth(&mut tx, &namespace, at, before).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -275,6 +287,18 @@ impl Db {
         Ok(rows.into_iter().map(|(oid,)| oid).collect())
     }
 
+    /// Active ingest and indeterminate publication holds, for GC protection.
+    /// This is not an authorization or claim query.
+    pub async fn quota_reserved_oids(&self, at: i64) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT DISTINCT oid FROM lfs_quota_reservations WHERE expires_at >= ? ORDER BY oid",
+        )
+        .bind(at)
+        .fetch_all(self.read_pool())
+        .await?;
+        Ok(rows.into_iter().map(|(oid,)| oid).collect())
+    }
+
     /// Delete object rows that nothing references and that are older than
     /// `grace_secs`. Returns the removed oids so the caller can delete files.
     pub async fn prune_lfs_objects(&self, grace_secs: i64) -> Result<Vec<String>> {
@@ -282,9 +306,13 @@ impl Db {
             r#"DELETE FROM lfs_objects
                WHERE created_at < ?
                  AND oid NOT IN (SELECT oid FROM repo_lfs_refs)
+                 AND oid NOT IN (SELECT oid FROM lfs_upload_grants WHERE expires_at >= ?)
+                 AND oid NOT IN (SELECT oid FROM lfs_quota_reservations WHERE expires_at >= ?)
                RETURNING oid"#,
         )
         .bind(now() - grace_secs.max(0))
+        .bind(now())
+        .bind(now())
         .fetch_all(self.write_pool())
         .await?;
         Ok(rows.into_iter().map(|(oid,)| oid).collect())

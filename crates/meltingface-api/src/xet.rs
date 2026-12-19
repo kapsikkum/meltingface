@@ -39,10 +39,12 @@ use meltingface_auth::{Action, Actor};
 use meltingface_core::{HfError, RepoId, RepoType, Revision};
 use meltingface_db::{now, Repo};
 use meltingface_service::db_error;
+use meltingface_service::quota::{quota_objects, RESERVATION_TTL};
 use meltingface_service::xet::valid_repo_id;
 use meltingface_store::ByteStream;
 use meltingface_xet::format::shard::shard_hash;
-use meltingface_xet::{ingest_shard, MerkleHash, XetError, XetTokenClaims, XetTokens};
+use meltingface_xet::ingest::prepare_shard;
+use meltingface_xet::{MerkleHash, XetError, XetTokenClaims, XetTokens};
 use serde_json::json;
 
 use crate::error::{json_error, method_not_allowed, ApiError, X_ERROR_CODE};
@@ -506,10 +508,39 @@ async fn shard_upload(
     let tmp = store.tmp_dir();
     // Reconstruction reads xorbs from *this repository's* store only, so a
     // shard cannot name chunks another repository uploaded.
-    let ingested = match ingest_shard(&bytes, store.xorbs(), state.hub.store.as_ref(), &tmp).await {
-        Ok(ingested) => ingested,
+    let prepared = match prepare_shard(&bytes, store.xorbs()).await {
+        Ok(prepared) => prepared,
         Err(err) => return xet_error_response(&err),
     };
+    let objects = match quota_objects(prepared.objects()) {
+        Ok(objects) => objects,
+        Err(err) => return hf_error_response(err),
+    };
+    let reservation = match state.hub.reserve_lfs(&repo.id, objects, false).await {
+        Ok(reservation) => reservation,
+        Err(err) => return hf_error_response(err),
+    };
+    let ingested = match tokio::time::timeout(
+        RESERVATION_TTL,
+        prepared.ingest(state.hub.store.as_ref(), &tmp),
+    )
+    .await
+    {
+        Ok(Ok(ingested)) => ingested,
+        Ok(Err(err)) => {
+            reservation.release().await;
+            return xet_error_response(&err);
+        }
+        Err(_) => {
+            reservation.release().await;
+            return xet_error_response(&XetError::BadShard(
+                "Shard reconstruction timed out".into(),
+            ));
+        }
+    };
+    if let Err(err) = reservation.finish_upload().await {
+        return hf_error_response(err);
+    }
 
     // Record the blob inventory plus a *repo-scoped* upload grant for every
     // reconstructed oid. `repo_lfs_refs` stays untouched: the commit that
@@ -517,22 +548,6 @@ async fn shard_upload(
     // downloadable or claimable on its own.
     let mut reconstructed = 0u64;
     for file in &ingested {
-        let size = i64::try_from(file.size).unwrap_or(i64::MAX);
-        if let Err(err) = state
-            .hub
-            .db
-            .upsert_lfs_object(file.sha256.as_str(), size)
-            .await
-        {
-            return hf_error_response(db_error(err));
-        }
-        if let Err(err) = state
-            .hub
-            .record_upload_grant(&repo.id, &file.sha256, file.size)
-            .await
-        {
-            return hf_error_response(err);
-        }
         if let Some(manifest) = &file.read_manifest {
             // The verified receipt is additive. A disk error here must leave
             // ordinary HTTP reads and the existing upload path working.
@@ -615,6 +630,9 @@ fn xet_error_response(err: &XetError) -> Response {
 
 /// Map a Hub error (database, blob store) onto a CAS response.
 fn hf_error_response(err: HfError) -> Response {
+    if matches!(err, HfError::QuotaExceeded) {
+        return ApiError::new(err).into_response();
+    }
     if let HfError::Internal(detail) = &err {
         tracing::error!(error = %detail, "xet backend failure");
     }

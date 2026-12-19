@@ -494,6 +494,15 @@ impl Db {
     /// Rename or move a repo. `updated_at` is deliberately left alone: the
     /// content did not change.
     pub async fn rename_repo(&self, id: &str, namespace: Option<&str>, name: &str) -> Result<Repo> {
+        let mut tx = self.write_pool().begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        let source = crate::quotas::repo_namespace(&mut tx, id).await?;
+        let destination = namespace.unwrap_or_default().to_ascii_lowercase();
+        let before = if source != destination {
+            crate::quotas::baseline(&mut tx, &destination, at).await?
+        } else {
+            None
+        };
         let sql = format!(
             r#"UPDATE repos SET namespace = ?, name = ? WHERE id = ? RETURNING {REPO_COLUMNS}"#
         );
@@ -501,10 +510,12 @@ impl Db {
             .bind(namespace)
             .bind(name)
             .bind(id)
-            .fetch_optional(self.write_pool())
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|err| DbError::unique_conflict(err, "repository already exists"))?
             .ok_or(DbError::NotFound)?;
+        crate::quotas::check_growth(&mut tx, &destination, at, before).await?;
+        tx.commit().await?;
         Ok(repo)
     }
 

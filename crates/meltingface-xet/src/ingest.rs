@@ -54,6 +54,22 @@ pub async fn ingest_shard(
     blobs: &dyn BlobStore,
     tmp: &Path,
 ) -> Result<Vec<IngestedFile>, XetError> {
+    prepare_shard(bytes, xorbs).await?.ingest(blobs, tmp).await
+}
+
+type PreparedFile = (MerkleHash, Vec<BatchSpec>, Oid, u64, Option<ReadManifest>);
+
+/// A validated reconstruction plan, before any files have been stored.
+pub struct PreparedShard<'a> {
+    bytes: &'a [u8],
+    xorbs: &'a XorbStore,
+    files: Vec<PreparedFile>,
+}
+
+pub async fn prepare_shard<'a>(
+    bytes: &'a [u8],
+    xorbs: &'a XorbStore,
+) -> Result<PreparedShard<'a>, XetError> {
     let limits = xorbs.limits();
     if bytes.len() as u64 > limits.max_shard_bytes {
         return Err(XetError::ShardTooLarge {
@@ -94,30 +110,49 @@ pub async fn ingest_shard(
             manifest,
         ));
     }
+    Ok(PreparedShard {
+        bytes,
+        xorbs,
+        files: prepared,
+    })
+}
 
-    // Keep the raw shard for audit and replay, but only once it validated, so
-    // garbage cannot fill the disk.
-    let shard_store = ShardStore::new(xorbs.xet_root());
-    shard_store.put(bytes, tmp, limits.max_shard_bytes).await?;
-
-    // Phase 2: stream each file out of its xorbs into the blob store. The store
-    // recomputes sha256 and size; a lie in the shard is rejected and leaves no
-    // blob behind. Re-running after a partial failure is idempotent.
-    let mut ingested: Vec<IngestedFile> = Vec::with_capacity(prepared.len());
-    for (xet_file_hash, plan, expected_sha256, expected_size, read_manifest) in prepared {
-        let stream = batch_stream(xorbs.clone(), plan);
-        let (sha256, size) = blobs
-            .put_stream(Some((expected_sha256, expected_size)), stream)
-            .await?;
-        ingested.push(IngestedFile {
-            sha256,
-            size,
-            xet_file_hash,
-            read_manifest,
-        });
+impl PreparedShard<'_> {
+    pub fn objects(&self) -> impl Iterator<Item = (&Oid, u64)> {
+        self.files.iter().map(|(_, _, oid, size, _)| (oid, *size))
     }
 
-    Ok(ingested)
+    pub async fn ingest(
+        self,
+        blobs: &dyn BlobStore,
+        tmp: &Path,
+    ) -> Result<Vec<IngestedFile>, XetError> {
+        // Keep the raw shard for audit and replay, but only once it validated, so
+        // garbage cannot fill the disk.
+        let shard_store = ShardStore::new(self.xorbs.xet_root());
+        shard_store
+            .put(self.bytes, tmp, self.xorbs.limits().max_shard_bytes)
+            .await?;
+
+        // Phase 2: stream each file out of its xorbs into the blob store. The store
+        // recomputes sha256 and size; a lie in the shard is rejected and leaves no
+        // blob behind. Re-running after a partial failure is idempotent.
+        let mut ingested: Vec<IngestedFile> = Vec::with_capacity(self.files.len());
+        for (xet_file_hash, plan, expected_sha256, expected_size, read_manifest) in self.files {
+            let stream = batch_stream(self.xorbs.clone(), plan);
+            let (sha256, size) = blobs
+                .put_stream(Some((expected_sha256, expected_size)), stream)
+                .await?;
+            ingested.push(IngestedFile {
+                sha256,
+                size,
+                xet_file_hash,
+                read_manifest,
+            });
+        }
+
+        Ok(ingested)
+    }
 }
 
 fn read_manifest(

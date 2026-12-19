@@ -206,7 +206,7 @@ async fn inspect(
     let (private, gated) = visibility(&info);
     let git = GitRepo::open(staging.path())?;
     let pointers = staged_pointers(&git, &selected).await?;
-    let plan = staged_download_plan(hub, &pointers, &filter).await?;
+    let plan = staged_download_plan(hub, None, &pointers, &filter).await?;
     let temporary_bytes = temporary_copy_bytes(&plan, options.concurrency);
     let local: HashSet<&Oid> = plan.already_have.iter().collect();
     let selected_paths: HashSet<&str> = pointers.iter().map(|(_, path, _)| path.as_str()).collect();

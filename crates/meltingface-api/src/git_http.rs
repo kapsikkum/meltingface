@@ -103,7 +103,16 @@ pub async fn rpc(
     // Serialize pushes to one repository: the ref snapshot must not interleave
     // with another push's receive-pack run.
     let push_lock = if push {
-        Some(state.hub.lock_push(&repo.id).await)
+        let lock = state.hub.lock_push(&repo.id).await;
+        match state.hub.find_repo(repo_type, id).await {
+            Ok(Some(current)) if current == repo => {}
+            Ok(_) => return git_error(HfError::Conflict("Repository changed; retry".into())),
+            Err(err) => return git_error(err),
+        }
+        if let Err(err) = state.hub.recover_quota_publications(Some(&repo.id)).await {
+            return git_error(err);
+        }
+        Some(lock)
     } else {
         None
     };
@@ -130,8 +139,9 @@ pub async fn rpc(
     // whose history needs LFS objects this repository cannot serve is refused
     // while the objects are still in quarantine, so no reference moves.
     let push_hook = if push { state.push_hook.clone() } else { None };
+    let publication = uuid::Uuid::new_v4().to_string();
     let guard = match &push_hook {
-        Some(hook) => Some(hook.spec(&state.hub, &repo)),
+        Some(hook) => Some(hook.spec(&state.hub, &repo, &publication)),
         None if push => {
             return git_error(HfError::Internal(anyhow::anyhow!("push hook unavailable")))
         }
@@ -163,15 +173,17 @@ pub async fn rpc(
     tokio::spawn(async move {
         let _push_lock = push_lock;
         let _push_hook = push_hook;
-        match exit.wait().await {
-            Ok(()) if push => {
-                if let Err(err) = hub.index_pushed_refs(&repo, &git, &before).await {
-                    tracing::warn!(repo = %repo.id, error = %err, "post-push indexing failed");
-                }
-            }
-            Ok(()) => {}
-            Err(err) => {
-                tracing::warn!(repo = %repo.id, service = service.header_name(), error = %err, "git service failed");
+        if let Err(err) = exit.wait().await {
+            tracing::warn!(repo = %repo.id, service = service.header_name(), error = %err, "git service failed");
+        }
+        // Git can update refs before reporting a failure. Reconcile what it
+        // actually changed, regardless of its exit status.
+        if push {
+            if let Err(err) = hub
+                .index_pushed_refs(&repo, &git, &before, &publication)
+                .await
+            {
+                tracing::warn!(repo = %repo.id, error = %err, "post-push indexing failed");
             }
         }
         let _ = done_tx.send(());

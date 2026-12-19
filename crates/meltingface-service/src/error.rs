@@ -10,6 +10,7 @@ pub fn db_error(err: DbError) -> HfError {
     match err {
         DbError::NotFound => HfError::RepoNotFound,
         DbError::Conflict(message) => HfError::Conflict(message),
+        DbError::QuotaExceeded => HfError::QuotaExceeded,
         other => HfError::Internal(anyhow::anyhow!("database: {other}")),
     }
 }

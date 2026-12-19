@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use clap::{Args, Subcommand};
-use meltingface_core::{Config, HfError};
+use meltingface_core::{Config, HfError, RepoId};
 use meltingface_service::users;
 use meltingface_service::Hub;
 
@@ -36,6 +36,38 @@ enum AdminCommand {
     Token(TokenArgs),
     /// Manage organizations and their members.
     Org(OrgArgs),
+    /// Inspect or manage logical storage limits.
+    Quota(QuotaArgs),
+}
+
+#[derive(Debug, Args)]
+struct QuotaArgs {
+    #[command(subcommand)]
+    command: QuotaCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum QuotaCommand {
+    /// Show the limit, committed bytes, and outstanding reserved bytes.
+    Inspect(QuotaTarget),
+    /// Set a byte limit (zero allows no new positive-size objects).
+    Set {
+        #[command(flatten)]
+        target: QuotaTarget,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
+        bytes: i64,
+    },
+    /// Remove the limit, returning the namespace to unlimited.
+    Remove(QuotaTarget),
+}
+
+#[derive(Debug, Args)]
+struct QuotaTarget {
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// User or organization name, or `-` for legacy single-segment repos.
+    #[arg(long)]
+    namespace: String,
 }
 
 #[derive(Debug, Args)]
@@ -192,6 +224,11 @@ pub async fn run(args: AdminArgs) -> anyhow::Result<()> {
             OrgCommand::Create(args) => &args.data_dir,
             OrgCommand::AddMember(args) => &args.data_dir,
         },
+        AdminCommand::Quota(QuotaArgs { command }) => match command {
+            QuotaCommand::Inspect(target)
+            | QuotaCommand::Set { target, .. }
+            | QuotaCommand::Remove(target) => &target.data_dir,
+        },
     };
     let hub = open(data_dir).await?;
     let result = match args.command {
@@ -208,9 +245,42 @@ pub async fn run(args: AdminArgs) -> anyhow::Result<()> {
             OrgCommand::Create(args) => create_org(&hub, args).await,
             OrgCommand::AddMember(args) => add_org_member(&hub, args).await,
         },
+        AdminCommand::Quota(QuotaArgs { command }) => quota(&hub, command).await,
     };
     hub.db.close().await;
     result
+}
+
+async fn quota(hub: &Hub, command: QuotaCommand) -> anyhow::Result<()> {
+    let (target, modification) = match command {
+        QuotaCommand::Inspect(target) => (target, None),
+        QuotaCommand::Set { target, bytes } => (target, Some(Some(bytes))),
+        QuotaCommand::Remove(target) => (target, Some(None)),
+    };
+    let namespace = if target.namespace == "-" {
+        None
+    } else {
+        RepoId::new(
+            Some(target.namespace.clone()),
+            "quota-validation".to_owned(),
+        )?;
+        Some(target.namespace.as_str())
+    };
+    if let Some(bytes) = modification {
+        hub.db.set_quota_limit(namespace, bytes).await?;
+    }
+    let usage = hub.db.quota_usage(namespace).await?;
+    let limit = usage
+        .limit_bytes
+        .map_or_else(|| "unlimited".to_owned(), |bytes| bytes.to_string());
+    println!(
+        "namespace={} limit_bytes={} used_bytes={} reserved_bytes={}",
+        namespace.unwrap_or("-"),
+        limit,
+        usage.used_bytes,
+        usage.reserved_bytes
+    );
+    Ok(())
 }
 
 /// Open the hub for `data_dir`, creating the layout and running migrations.

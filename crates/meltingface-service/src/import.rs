@@ -13,13 +13,14 @@ use std::process::Stdio;
 
 use meltingface_core::{HfError, RepoId, RepoType};
 use meltingface_db::{NewRepo, Repo};
+use meltingface_git::scan::{introduced_pointers, Baseline, ObjectEnvironment};
 use meltingface_git::GitRepo;
 use meltingface_store::{ByteStream, Oid};
 use tokio::process::Command;
 use tokio_util::io::ReaderStream;
 
-use crate::error::db_error;
 use crate::hub::Hub;
+use crate::quota::quota_objects;
 
 /// Read/write buffer for LFS ingest and resolve streaming.
 pub const STREAM_BUFFER: usize = 64 * 1024;
@@ -91,97 +92,84 @@ impl Hub {
             let _ = tokio::fs::remove_dir_all(&staging).await;
             return Err(err);
         }
-        if let Err(err) = tokio::fs::rename(&staging, &dest).await {
+        let result = self.index_imported(repo, src, &staging, &dest).await;
+        if result.is_err() {
             let _ = tokio::fs::remove_dir_all(&staging).await;
-            return Err(HfError::Internal(anyhow::anyhow!(
-                "moving imported repo into {}: {err}",
-                dest.display()
-            )));
         }
-        self.index_imported(repo, src).await
+        result
     }
 
-    /// Ingest the source's LFS objects, then index every ref tip.
-    async fn index_imported(&self, repo: &Repo, src: &Path) -> Result<(), HfError> {
-        let git = GitRepo::open(self.repo_path(repo))?;
-        self.ingest_lfs_objects(src).await?;
-
+    /// Index published history only; an unreferenced cache file never creates a charge or grant.
+    async fn index_imported(
+        &self,
+        repo: &Repo,
+        src: &Path,
+        staging: &Path,
+        dest: &Path,
+    ) -> Result<(), HfError> {
+        let git = GitRepo::open(staging)?;
         let tips = ref_tips(git.path()).await?;
-        let mut live: BTreeMap<Oid, (u64, String)> = BTreeMap::new();
-        for tip in &tips {
-            for (path, pointer) in git.lfs_pointers_at(tip).await? {
-                live.entry(pointer.oid().clone())
-                    .or_insert_with(|| (pointer.size(), path));
-            }
-        }
-
-        let mut missing = Vec::new();
-        for (oid, (size, path)) in &live {
-            if !self.blob_exists(oid).await? {
-                missing.push(format!("{oid} ({path}, {size} bytes)"));
-            }
-        }
-        if !missing.is_empty() {
-            missing.sort();
-            return Err(HfError::BadRequest(format!(
-                "{} LFS object(s) referenced by ref tips are missing from {}: {}",
-                missing.len(),
-                src.display(),
-                missing.join(", ")
-            )));
-        }
-
-        for (oid, (size, _path)) in &live {
-            let size = i64::try_from(*size).map_err(|_| {
-                HfError::BadRequest(format!("LFS object {oid} is too large to record"))
-            })?;
-            self.db
-                .upsert_lfs_object(oid.as_str(), size)
-                .await
-                .map_err(db_error)?;
-            self.db
-                .mark_lfs_ref(&repo.id, oid.as_str())
-                .await
-                .map_err(db_error)?;
-        }
-        Ok(())
-    }
-
-    /// Copy every object under `<src>/.git/lfs/objects` and `<src>/lfs/objects`
-    /// into the blob store, verifying its sha256. Existing blobs are skipped.
-    async fn ingest_lfs_objects(&self, src: &Path) -> Result<usize, HfError> {
-        let src = src.to_owned();
-        let files = tokio::task::spawn_blocking(move || collect_lfs_files(&src))
-            .await
-            .map_err(|err| HfError::Internal(anyhow::anyhow!("scanning LFS objects: {err}")))?;
-
-        let mut ingested = 0usize;
-        for (path, oid) in files {
-            if self.blob_exists(&oid).await? {
-                continue;
-            }
-            let metadata = tokio::fs::metadata(&path)
-                .await
-                .map_err(|err| HfError::Internal(anyhow::anyhow!("{}: {err}", path.display())))?;
-            if !metadata.is_file() {
-                continue;
-            }
-            let file = tokio::fs::File::open(&path)
-                .await
-                .map_err(|err| HfError::Internal(anyhow::anyhow!("{}: {err}", path.display())))?;
-            let stream: ByteStream = Box::pin(ReaderStream::with_capacity(file, STREAM_BUFFER));
-            self.store
-                .put_stream(Some((oid.clone(), metadata.len())), stream)
-                .await
-                .map_err(|err| {
+        let pointers = introduced_pointers(
+            git.path(),
+            &tips,
+            Baseline::Snapshot(&BTreeMap::new()),
+            &ObjectEnvironment::default(),
+        )
+        .await?;
+        let objects = quota_objects(
+            pointers
+                .iter()
+                .map(|pointer| (pointer.oid(), pointer.size())),
+        )?;
+        let root = src.to_owned();
+        let files: BTreeMap<Oid, PathBuf> = tokio::task::spawn_blocking(move || {
+            collect_lfs_files(&root)
+                .into_iter()
+                .map(|(path, oid)| (oid, path))
+                .collect()
+        })
+        .await
+        .map_err(|err| HfError::Internal(anyhow::anyhow!("scanning LFS objects: {err}")))?;
+        let mut reservation = self.reserve_lfs(&repo.id, objects, false).await?;
+        let ingest = async {
+            for pointer in pointers {
+                let oid = pointer.oid();
+                let path = files.get(oid).ok_or_else(|| {
                     HfError::BadRequest(format!(
-                        "ingesting LFS object {oid} from {}: {err}",
-                        path.display()
+                        "LFS object {oid} is missing from {}",
+                        src.display()
                     ))
                 })?;
-            ingested += 1;
+                let file = tokio::fs::File::open(path).await.map_err(|err| {
+                    HfError::Internal(anyhow::anyhow!("{}: {err}", path.display()))
+                })?;
+                let stream: ByteStream = Box::pin(ReaderStream::with_capacity(file, STREAM_BUFFER));
+                self.store
+                    .put_stream(Some((oid.clone(), pointer.size())), stream)
+                    .await
+                    .map_err(|err| {
+                        HfError::BadRequest(format!(
+                            "ingesting LFS object {oid} from {}: {err}",
+                            path.display()
+                        ))
+                    })?;
+            }
+            Ok(())
+        };
+        if let Err(err) = ingest.await {
+            reservation.release().await;
+            return Err(err);
         }
-        Ok(ingested)
+        reservation
+            .publish(self, "import", &BTreeMap::new(), async {
+                tokio::fs::rename(staging, dest).await.map_err(|err| {
+                    HfError::Internal(anyhow::anyhow!(
+                        "moving imported repo into {}: {err}",
+                        dest.display()
+                    ))
+                })
+            })
+            .await
     }
 }
 

@@ -23,6 +23,8 @@
 //! `updated_at` plus the audit log are updated. The per-repository push lock
 //! serialises commits against `git receive-pack`.
 
+use std::collections::BTreeMap;
+
 use meltingface_auth::Actor;
 use meltingface_core::HfError;
 use meltingface_db::Repo;
@@ -30,6 +32,7 @@ use meltingface_git::{CommitBuilder, GitRepo, RefExpect, Signature, SERVER_EMAIL
 use meltingface_store::{LfsPointer, Oid};
 
 use crate::hub::Hub;
+use crate::quota::quota_objects;
 
 /// Path of the model card inside a repository.
 const README: &str = "README.md";
@@ -150,10 +153,24 @@ impl Hub {
         let git = self.open_git(repo)?;
         // Serialise against `git receive-pack` for this repository.
         let _guard = self.lock_push(&repo.id).await;
+        let current = self
+            .db
+            .repo_by_id(&repo.id)
+            .await
+            .map_err(crate::db_error)?
+            .ok_or(HfError::RepoNotFound)?;
+        if current.namespace != repo.namespace || current.name != repo.name {
+            return Err(HfError::Conflict("Repository changed; retry".into()));
+        }
+        crate::repo_admin::ensure_writable(&current)?;
+        self.recover_quota_publications(Some(&repo.id)).await?;
 
         let branch = branch_name(rev)?;
         let base = self.base_commit(repo, &git, &branch).await?;
         let lfs_objects = self.check_lfs_objects(repo, plan).await?;
+        let published = published_lfs(plan, &lfs_objects);
+        let objects = quota_objects(published.values().map(|object| (&object.oid, object.size)))?;
+        let mut reservation = self.reserve_lfs(&repo.id, objects, true).await?;
 
         let author_name = actor.name().ok_or(HfError::Unauthorized)?.to_owned();
         let author = Signature::now(
@@ -163,36 +180,45 @@ impl Hub {
         let committer = Signature::now(SERVER_NAME, SERVER_EMAIL);
         let message = plan.message();
 
-        let (commit, pull_request, no_change) = if create_pr {
-            self.commit_pull_request(
-                &git,
-                plan,
-                &lfs_objects,
-                base.as_deref(),
-                &author,
-                &committer,
-                &message,
-            )
-            .await?
+        let before = if published.is_empty() {
+            BTreeMap::new()
         } else {
-            let expect = match plan.header.parent_commit.as_deref() {
-                Some(parent) => RefExpect::MustMatch(parent.to_owned()),
-                None => RefExpect::CurrentTip,
-            };
-            // `CurrentTip` insists on having no explicit parent; an explicit or
-            // matching commit builds on the branch tip resolved above.
-            let parent = match plan.header.parent_commit {
-                None => None,
-                Some(_) => base.clone(),
-            };
-            let mut builder = git.commit_builder(parent.as_deref());
-            apply_ops(&mut builder, plan, &lfs_objects)?;
-            let outcome = builder
-                .commit(author, committer, &message, &branch, expect)
-                .await
-                .map_err(cas_conflict)?;
-            (outcome.commit, None, outcome.no_change)
+            git.snapshot_refs().await?
         };
+        let (commit, pull_request, no_change) = reservation
+            .publish(self, "commit", &before, async {
+                if create_pr {
+                    self.commit_pull_request(
+                        &git,
+                        plan,
+                        &lfs_objects,
+                        base.as_deref(),
+                        &author,
+                        &committer,
+                        &message,
+                    )
+                    .await
+                } else {
+                    let expect = match plan.header.parent_commit.as_deref() {
+                        Some(parent) => RefExpect::MustMatch(parent.to_owned()),
+                        None => RefExpect::CurrentTip,
+                    };
+                    // `CurrentTip` insists on having no explicit parent; an explicit or
+                    // matching commit builds on the branch tip resolved above.
+                    let parent = match plan.header.parent_commit {
+                        None => None,
+                        Some(_) => base.clone(),
+                    };
+                    let mut builder = git.commit_builder(parent.as_deref());
+                    apply_ops(&mut builder, plan, &lfs_objects)?;
+                    let outcome = builder
+                        .commit(author, committer, &message, &branch, expect)
+                        .await
+                        .map_err(cas_conflict)?;
+                    Ok((outcome.commit, None, outcome.no_change))
+                }
+            })
+            .await?;
 
         self.after_commit(repo, plan, &commit, actor, pull_request)
             .await?;
@@ -201,8 +227,8 @@ impl Hub {
             commit,
             branch,
             pull_request,
-            lfs_objects: lfs_objects
-                .into_iter()
+            lfs_objects: published
+                .into_values()
                 .map(|object| (object.oid.as_str().to_owned(), object.size))
                 .collect(),
             no_change,
@@ -250,40 +276,52 @@ impl Hub {
         &self,
         repo: &Repo,
         plan: &CommitPlan,
-    ) -> Result<Vec<ResolvedLfs>, HfError> {
-        let mut out = Vec::new();
+    ) -> Result<Vec<Option<ResolvedLfs>>, HfError> {
+        let mut out = Vec::with_capacity(plan.ops.len());
         for op in &plan.ops {
-            let CommitOp::LfsFile { path, oid, size } = op else {
-                continue;
+            let (path, parsed, size) = match op {
+                CommitOp::LfsFile { path, oid, size } => {
+                    let parsed = Oid::from_hex(oid).map_err(|_| {
+                        HfError::BadRequest(format!(
+                            "lfsFile {path:?} has an invalid sha256 oid {oid:?}"
+                        ))
+                    })?;
+                    (path, parsed, *size)
+                }
+                CommitOp::File { path, content } => {
+                    let Ok(pointer) = LfsPointer::parse(content) else {
+                        out.push(None);
+                        continue;
+                    };
+                    (path, pointer.oid().clone(), Some(pointer.size()))
+                }
+                _ => {
+                    out.push(None);
+                    continue;
+                }
             };
-            let parsed = Oid::from_hex(oid).map_err(|_| {
-                HfError::BadRequest(format!(
-                    "lfsFile {path:?} has an invalid sha256 oid {oid:?}"
-                ))
-            })?;
-            if !self.blob_exists(&parsed).await? {
-                return Err(HfError::BadRequest(format!(
-                    "lfsFile {path:?} references oid {oid}, which is not in the blob store"
-                )));
-            }
             if !self.blob_claimable(&repo.id, &parsed).await? {
                 return Err(HfError::BadRequest(format!(
-                    "lfsFile {path:?} references oid {oid}, which this repository did not upload and does not already reference"
+                    "lfsFile {path:?} references oid {parsed}, which this repository did not upload and does not already reference"
+                )));
+            }
+            if !self.blob_exists(&parsed).await? {
+                return Err(HfError::BadRequest(format!(
+                    "lfsFile {path:?} references oid {parsed}, which is not in the blob store"
                 )));
             }
             let stored = self.blob_size(&parsed).await?;
             if let Some(declared) = size {
-                if *declared != stored {
+                if declared != stored {
                     return Err(HfError::BadRequest(format!(
-                        "lfsFile {path:?} declares {declared} bytes but oid {oid} is {stored} bytes"
+                        "lfsFile {path:?} declares {declared} bytes but oid {parsed} is {stored} bytes"
                     )));
                 }
             }
-            out.push(ResolvedLfs {
-                path: path.clone(),
+            out.push(Some(ResolvedLfs {
                 oid: parsed,
                 size: stored,
-            });
+            }));
         }
         Ok(out)
     }
@@ -295,7 +333,7 @@ impl Hub {
         &self,
         git: &GitRepo,
         plan: &CommitPlan,
-        lfs_objects: &[ResolvedLfs],
+        lfs_objects: &[Option<ResolvedLfs>],
         base: Option<&str>,
         author: &Signature,
         committer: &Signature,
@@ -336,28 +374,6 @@ impl Hub {
         actor: &Actor,
         pull_request: Option<u64>,
     ) -> Result<(), HfError> {
-        for op in &plan.ops {
-            let CommitOp::LfsFile { oid, .. } = op else {
-                continue;
-            };
-            let Ok(parsed) = Oid::from_hex(oid) else {
-                continue;
-            };
-            let Ok(size) = self.blob_size(&parsed).await else {
-                continue;
-            };
-            let Ok(size) = i64::try_from(size) else {
-                continue;
-            };
-            if let Err(err) = self.db.upsert_lfs_object(parsed.as_str(), size).await {
-                tracing::warn!(repo = %repo.id, oid = %parsed, error = %err, "could not record LFS object");
-                continue;
-            }
-            if let Err(err) = self.db.mark_lfs_ref(&repo.id, parsed.as_str()).await {
-                tracing::warn!(repo = %repo.id, oid = %parsed, error = %err, "could not record LFS reference");
-            }
-        }
-
         if plan.touches_readme() && pull_request.is_none() {
             if let Err(err) = self.reindex_card(repo).await {
                 tracing::warn!(repo = %repo.id, error = %err, "could not re-index the model card");
@@ -392,12 +408,46 @@ impl Hub {
 /// An `lfsFile` whose oid the store confirmed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedLfs {
-    /// Path it will be written to.
-    path: String,
     /// Validated oid.
     oid: Oid,
     /// Real byte size from the store.
     size: u64,
+}
+
+/// Only new pointers that survive all operations enter the durable index.
+fn published_lfs<'a>(
+    plan: &'a CommitPlan,
+    objects: &'a [Option<ResolvedLfs>],
+) -> BTreeMap<String, &'a ResolvedLfs> {
+    let mut pointers = BTreeMap::new();
+    for (op, object) in plan.ops.iter().zip(objects) {
+        match op {
+            CommitOp::File { path, .. } | CommitOp::LfsFile { path, .. } => {
+                if let Some(object) = object {
+                    pointers.insert(path.clone(), object);
+                } else {
+                    pointers.remove(path);
+                }
+            }
+            CommitOp::DeletedFile { path } => {
+                pointers.remove(path);
+            }
+            CommitOp::DeletedFolder { path } if path.is_empty() => pointers.clear(),
+            CommitOp::DeletedFolder { path } => {
+                let prefix = format!("{path}/");
+                // Slash and '0' are consecutive ASCII bytes: this range
+                // is exactly the descendants of the directory.
+                let descendants: Vec<_> = pointers
+                    .range(prefix..format!("{path}0"))
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                for path in descendants {
+                    pointers.remove(&path);
+                }
+            }
+        }
+    }
+    pointers
 }
 
 /// Short branch name for a revision, rejecting everything that is not a branch.
@@ -430,18 +480,15 @@ async fn next_pr_number(git: &GitRepo) -> Result<u64, HfError> {
 fn apply_ops(
     builder: &mut CommitBuilder,
     plan: &CommitPlan,
-    lfs_objects: &[ResolvedLfs],
+    lfs_objects: &[Option<ResolvedLfs>],
 ) -> Result<(), HfError> {
-    for op in &plan.ops {
+    for (op, object) in plan.ops.iter().zip(lfs_objects) {
         match op {
             CommitOp::File { path, content } => {
                 builder.put_file(path, content.clone())?;
             }
             CommitOp::LfsFile { path, .. } => {
-                let resolved = lfs_objects
-                    .iter()
-                    .find(|object| object.path == *path)
-                    .ok_or(HfError::EntryNotFound)?;
+                let resolved = object.as_ref().ok_or(HfError::EntryNotFound)?;
                 builder.put_lfs(path, &LfsPointer::new(resolved.oid.clone(), resolved.size))?;
             }
             CommitOp::DeletedFile { path } => {

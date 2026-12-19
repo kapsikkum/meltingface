@@ -62,6 +62,7 @@ use url::Url;
 
 use crate::error::db_error;
 use crate::hub::Hub;
+use crate::quota::quota_objects;
 
 /// Job kind of a mirror sync.
 pub const JOB_KIND: &str = "mirror_sync";
@@ -667,7 +668,7 @@ async fn sync_mirror(
             if flags_ok
                 && mirror.last_upstream_sha.as_deref() == Some(upstream_sha.as_str())
                 && local.as_deref() == Some(upstream_sha.as_str())
-                && local_tree_complete(hub, &repo_path, &upstream_sha).await?
+                && local_tree_complete(hub, &repo, &repo_path, &upstream_sha).await?
             {
                 hub.db
                     .record_mirror_sync(mirror.id, Some(upstream_sha.as_str()), None)
@@ -743,247 +744,261 @@ async fn sync_mirror(
     let staging_git = GitRepo::open(staging.path())?;
     let filter = MirrorFilter::new(&include, &exclude).map_err(mirror_error)?;
     let pointers = staged_pointers(&staging_git, &selected).await?;
-    let plan = staged_download_plan(hub, &pointers, &filter).await?;
-    // Index by OID, not path: a path can hold different objects on two refs.
-    let mut source_by_oid = HashMap::new();
-    for (sha, path, pointer) in &pointers {
-        if filter.accepts(path) {
-            source_by_oid.entry(pointer.oid()).or_insert((sha, path));
+    let plan = staged_download_plan(hub, Some(&repo.id), &pointers, &filter).await?;
+    let objects = quota_objects(
+        pointers
+            .iter()
+            .filter(|(_, path, _)| filter.accepts(path))
+            .map(|(_, _, pointer)| (pointer.oid(), pointer.size())),
+    )?;
+    let mut reservation = hub.reserve_lfs(&repo.id, objects, false).await?;
+    let result = async {
+        // Index by OID, not path: a path can hold different objects on two refs.
+        let mut source_by_oid = HashMap::new();
+        for (sha, path, pointer) in &pointers {
+            if filter.accepts(path) {
+                source_by_oid.entry(pointer.oid()).or_insert((sha, path));
+            }
         }
-    }
 
-    // (f) Disk guard, then progress totals.
-    let reserve = options.reserve_bytes.max(hub.cfg.storage_reserve_bytes);
-    let required = plan
-        .total_bytes
-        .saturating_add(temporary_copy_bytes(&plan, options.concurrency));
-    check_free_space(&hub.cfg.data_dir, required, reserve).map_err(mirror_error)?;
-    if let Some(progress) = progress {
-        progress.set_totals(plan.total_bytes, plan.wanted.len());
-        progress.set_current(format!(
-            "{} revision(s) fetched into staging",
-            selected.len()
-        ));
-    }
+        // (f) Disk guard, then progress totals.
+        let reserve = options.reserve_bytes.max(hub.cfg.storage_reserve_bytes);
+        let required = plan
+            .total_bytes
+            .saturating_add(temporary_copy_bytes(&plan, options.concurrency));
+        check_free_space(&hub.cfg.data_dir, required, reserve).map_err(mirror_error)?;
+        if let Some(progress) = progress {
+            progress.set_totals(plan.total_bytes, plan.wanted.len());
+            progress.set_current(format!(
+                "{} revision(s) fetched into staging",
+                selected.len()
+            ));
+        }
 
-    let mut objects_downloaded = 0usize;
-    let mut bytes_downloaded = 0u64;
+        let mut objects_downloaded = 0usize;
+        let mut bytes_downloaded = 0u64;
 
-    if !plan.is_empty() {
-        // LFS batch pre-resolution: one request per chunk, per-object errors
-        // fall through to the resolve URL.
-        let mut batch_sources: HashMap<String, DownloadSource> = HashMap::new();
-        for chunk in plan.wanted.chunks(options.batch_size.max(1)) {
-            let objects: Vec<(Oid, u64)> = chunk
-                .iter()
-                .map(|object| (object.oid.clone(), object.size))
-                .collect();
-            match client
-                .lfs_batch_download(kind, &upstream_id, &objects)
-                .await
-            {
-                Ok(response) => {
-                    for item in &response.objects {
-                        if let Ok(source) = client.batch_item_source(item, None) {
-                            batch_sources.insert(item.oid.clone(), source);
+        if !plan.is_empty() {
+            // LFS batch pre-resolution: one request per chunk, per-object errors
+            // fall through to the resolve URL.
+            let mut batch_sources: HashMap<String, DownloadSource> = HashMap::new();
+            for chunk in plan.wanted.chunks(options.batch_size.max(1)) {
+                let objects: Vec<(Oid, u64)> = chunk
+                    .iter()
+                    .map(|object| (object.oid.clone(), object.size))
+                    .collect();
+                match client
+                    .lfs_batch_download(kind, &upstream_id, &objects)
+                    .await
+                {
+                    Ok(response) => {
+                        for item in &response.objects {
+                            if let Ok(source) = client.batch_item_source(item, None) {
+                                batch_sources.insert(item.oid.clone(), source);
+                            }
                         }
                     }
+                    Err(err) => tracing::warn!(
+                        mirror = mirror.id,
+                        error = %err,
+                        "LFS batch request failed; falling back to resolve URLs"
+                    ),
                 }
-                Err(err) => tracing::warn!(
-                    mirror = mirror.id,
-                    error = %err,
-                    "LFS batch request failed; falling back to resolve URLs"
-                ),
+            }
+
+            // Resolve every download source up front: building URLs is cheap and it
+            // keeps the download tasks free of shared mutable state.
+            let mut failures: Vec<String> = Vec::new();
+            let mut pending: Vec<(Oid, u64, Vec<DownloadSource>)> =
+                Vec::with_capacity(plan.wanted.len());
+            for object in &plan.wanted {
+                let mut sources: Vec<DownloadSource> = Vec::new();
+                if let Some(source) = batch_sources.get(object.oid.as_str()) {
+                    sources.push(source.clone());
+                }
+                match source_by_oid.get(&object.oid) {
+                    Some((sha, path)) => match client.resolve_url(kind, &upstream_id, sha, path) {
+                        Ok(url) => {
+                            sources.push(DownloadSource::new(url, "resolve").with_authorized(true))
+                        }
+                        Err(err) => failures.push(format!("{}: {err}", object.oid)),
+                    },
+                    None => failures.push(format!(
+                        "{}: no mirrored revision references this object",
+                        object.oid
+                    )),
+                }
+                if sources.is_empty() {
+                    failures.push(format!("{}: no download source", object.oid));
+                    continue;
+                }
+                pending.push((object.oid.clone(), object.size, sources));
+            }
+
+            let downloader = Arc::new(
+                Downloader::new(Arc::clone(&client), hub.cfg.data_dir.clone())
+                    .with_retry(options.retry.clone()),
+            );
+            let repo_id = repo.id.as_str();
+            let mut results = stream::iter(pending)
+                .map(|(oid, size, sources)| {
+                    let downloader = Arc::clone(&downloader);
+                    async move {
+                        match downloader
+                            .download_for_repo(&*hub.store, (oid.clone(), size), &sources, repo_id)
+                            .await
+                        {
+                            Ok(report) => (oid, report.size, Ok(())),
+                            Err(err) => (oid, size, Err(err.to_string())),
+                        }
+                    }
+                })
+                .buffer_unordered(options.concurrency.max(1));
+
+            while let Some((oid, size, result)) = results.next().await {
+                match result {
+                    Ok(()) => {
+                        objects_downloaded += 1;
+                        bytes_downloaded = bytes_downloaded.saturating_add(size);
+                        if let Some(progress) = progress {
+                            progress.file_done(oid.as_str(), size);
+                        }
+                    }
+                    Err(message) => failures.push(format!("{oid}: {message}")),
+                }
+            }
+            if !failures.is_empty() {
+                // Verified blobs stay in the store for retries. No repository LFS
+                // grants or refs have been published for this attempt yet.
+                failures.sort();
+                return Err(HfError::Internal(anyhow::anyhow!(
+                    "{} LFS object(s) could not be downloaded: {}",
+                    failures.len(),
+                    failures.join("; ")
+                )));
             }
         }
 
-        // Resolve every download source up front: building URLs is cheap and it
-        // keeps the download tasks free of shared mutable state.
-        let mut failures: Vec<String> = Vec::new();
-        let mut pending: Vec<(Oid, u64, Vec<DownloadSource>)> =
-            Vec::with_capacity(plan.wanted.len());
+        // (g) Every wanted object must be present before any selected tip is
+        // published. This is the completeness gate, not a best-effort check.
+        let mut missing_objects = Vec::new();
         for object in &plan.wanted {
-            let mut sources: Vec<DownloadSource> = Vec::new();
-            if let Some(source) = batch_sources.get(object.oid.as_str()) {
-                sources.push(source.clone());
-            }
-            match source_by_oid.get(&object.oid) {
-                Some((sha, path)) => match client.resolve_url(kind, &upstream_id, sha, path) {
-                    Ok(url) => {
-                        sources.push(DownloadSource::new(url, "resolve").with_authorized(true))
-                    }
-                    Err(err) => failures.push(format!("{}: {err}", object.oid)),
-                },
-                None => failures.push(format!(
-                    "{}: no mirrored revision references this object",
-                    object.oid
-                )),
-            }
-            if sources.is_empty() {
-                failures.push(format!("{}: no download source", object.oid));
-                continue;
-            }
-            pending.push((object.oid.clone(), object.size, sources));
-        }
-
-        let downloader = Arc::new(
-            Downloader::new(Arc::clone(&client), hub.cfg.data_dir.clone())
-                .with_retry(options.retry.clone()),
-        );
-        let mut results = stream::iter(pending)
-            .map(|(oid, size, sources)| {
-                let downloader = Arc::clone(&downloader);
-                async move {
-                    match downloader
-                        .download(&*hub.store, (oid.clone(), size), &sources, None)
-                        .await
-                    {
-                        Ok(report) => (oid, report.size, Ok(())),
-                        Err(err) => (oid, size, Err(err.to_string())),
-                    }
-                }
-            })
-            .buffer_unordered(options.concurrency.max(1));
-
-        while let Some((oid, size, result)) = results.next().await {
-            match result {
-                Ok(()) => {
-                    objects_downloaded += 1;
-                    bytes_downloaded = bytes_downloaded.saturating_add(size);
-                    if let Some(progress) = progress {
-                        progress.file_done(oid.as_str(), size);
-                    }
-                }
-                Err(message) => failures.push(format!("{oid}: {message}")),
+            if !hub.blob_exists(&object.oid).await? {
+                missing_objects.push(object.oid.to_string());
             }
         }
-        if !failures.is_empty() {
-            // Verified blobs stay in the store for retries. No repository LFS
-            // grants or refs have been published for this attempt yet.
-            failures.sort();
+        if !missing_objects.is_empty() {
+            missing_objects.sort();
             return Err(HfError::Internal(anyhow::anyhow!(
-                "{} LFS object(s) could not be downloaded: {}",
-                failures.len(),
-                failures.join("; ")
+                "refusing to publish mirror {}: {} LFS object(s) still missing: {}",
+                mirror.id,
+                missing_objects.len(),
+                missing_objects.join(", ")
             )));
         }
-    }
 
-    // (g) Every wanted object must be present before any selected tip is
-    // published. This is the completeness gate, not a best-effort check.
-    let mut missing_objects = Vec::new();
-    for object in &plan.wanted {
-        if !hub.blob_exists(&object.oid).await? {
-            missing_objects.push(object.oid.to_string());
+        if configured {
+            // Downloads may take hours. Recheck before granting access to objects
+            // or importing Git commits (which the API can address by SHA).
+            let sha = upstream_head_sha.as_deref().ok_or_else(planner::drift)?;
+            let info = planner::pinned_repo_info(&client, kind, &upstream_id, sha).await?;
+            repo = protect_visibility(hub, repo, &info, approved).await?;
         }
-    }
-    if !missing_objects.is_empty() {
-        missing_objects.sort();
-        return Err(HfError::Internal(anyhow::anyhow!(
-            "refusing to publish mirror {}: {} LFS object(s) still missing: {}",
-            mirror.id,
-            missing_objects.len(),
-            missing_objects.join(", ")
-        )));
-    }
 
-    if configured {
-        // Downloads may take hours. Recheck before granting access to objects
-        // or importing Git commits (which the API can address by SHA).
-        let sha = upstream_head_sha.as_deref().ok_or_else(planner::drift)?;
-        let info = planner::pinned_repo_info(&client, kind, &upstream_id, sha).await?;
-        repo = protect_visibility(hub, repo, &info, approved).await?;
-    }
-
-    // (h) Import the selected histories into the served repo without writing
-    // any public ref, then publish in one transaction.
-    if let Some(progress) = progress {
-        progress.check_lease(hub).await?;
-    }
-    for oid in &plan.already_have {
-        let size = hub.blob_size(oid).await?;
-        record_object(hub, &repo.id, oid, size).await?;
-    }
-    for object in &plan.wanted {
-        record_object(hub, &repo.id, &object.oid, object.size).await?;
-    }
-    let imports: Vec<(String, String)> = selected
-        .iter()
-        .enumerate()
-        .map(|(index, item)| {
-            (
-                item.staging.clone(),
-                format!("{STAGING_LIVE_PREFIX}{index}"),
-            )
-        })
-        .collect();
-    import_selected_objects(&repo_path, staging.path(), &imports, &git_options)
-        .await
-        .map_err(mirror_error)?;
-
-    let live = GitRepo::open(&repo_path)?;
-    let previous = live.snapshot_refs().await.unwrap_or_default();
-    let updates: BTreeMap<String, String> = selected
-        .iter()
-        .map(|item| (item.name.clone(), item.sha.clone()))
-        .collect();
-    let default_ref = format!("refs/heads/{default_branch}");
-    let default_commit = updates.get(&default_ref).cloned().ok_or_else(|| {
-        HfError::Internal(anyhow::anyhow!(
-            "mirror {}: the default branch did not resolve to a selected ref",
-            mirror.id
-        ))
-    })?;
-    if let Some(progress) = progress {
-        progress.check_lease(hub).await?;
-    }
-    publish_selected_refs(
-        &repo_path,
-        &updates,
-        &previous,
-        &default_ref,
-        &default_commit,
-        &git_options,
-    )
-    .await
-    .map_err(mirror_error)?;
-    if repo.default_branch != default_branch {
-        set_default_branch(hub, &repo.id, &default_branch).await?;
-        repo.default_branch = default_branch;
-    }
-
-    // (i) Card + counters. The refs are public now, so this must not fail the
-    // job: a stale card is a smaller problem than a failed sync.
-    let repo = match hub.reindex_card(&repo).await {
-        Ok(repo) => repo,
-        Err(err) => {
-            tracing::warn!(repo = %repo.id, error = %err, "card indexing failed");
-            repo
+        // (h) Import the selected histories into the served repo without writing
+        // any public ref, then publish in one transaction.
+        let _publication_lock = hub.lock_push(&repo.id).await;
+        hub.recover_quota_publications(Some(&repo.id)).await?;
+        if let Some(progress) = progress {
+            progress.check_lease(hub).await?;
         }
-    };
-    let recorded_sha = Some(default_commit);
-    hub.db
-        .record_mirror_sync(mirror.id, recorded_sha.as_deref(), None)
-        .await
-        .map_err(db_error)?;
-
-    Ok(SyncOutcome {
-        mirror_id: mirror.id,
-        repo_id: repo.id.clone(),
-        skipped: false,
-        upstream_sha: recorded_sha,
-        revisions: selected
-            .into_iter()
-            .map(|item| MirroredRevision {
-                name: item.name,
-                sha: item.sha,
+        let imports: Vec<(String, String)> = selected
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                (
+                    item.staging.clone(),
+                    format!("{STAGING_LIVE_PREFIX}{index}"),
+                )
             })
-            .collect(),
-        objects_downloaded,
-        bytes_downloaded,
-        objects_present: plan.already_have_count(),
-        paths_filtered: plan.skipped_by_filter.len(),
-    })
+            .collect();
+        import_selected_objects(&repo_path, staging.path(), &imports, &git_options)
+            .await
+            .map_err(mirror_error)?;
+
+        let live = GitRepo::open(&repo_path)?;
+        let previous = live.snapshot_refs().await?;
+        let updates: BTreeMap<String, String> = selected
+            .iter()
+            .map(|item| (item.name.clone(), item.sha.clone()))
+            .collect();
+        let default_ref = format!("refs/heads/{default_branch}");
+        let default_commit = updates.get(&default_ref).cloned().ok_or_else(|| {
+            HfError::Internal(anyhow::anyhow!(
+                "mirror {}: the default branch did not resolve to a selected ref",
+                mirror.id
+            ))
+        })?;
+        if let Some(progress) = progress {
+            progress.check_lease(hub).await?;
+        }
+        reservation
+            .publish(hub, "mirror", &previous, async {
+                publish_selected_refs(
+                    &repo_path,
+                    &updates,
+                    &previous,
+                    &default_ref,
+                    &default_commit,
+                    &git_options,
+                )
+                .await
+                .map_err(mirror_error)
+            })
+            .await?;
+        if repo.default_branch != default_branch {
+            set_default_branch(hub, &repo.id, &default_branch).await?;
+            repo.default_branch = default_branch;
+        }
+
+        // (i) Card + counters. The refs are public now, so this must not fail the
+        // job: a stale card is a smaller problem than a failed sync.
+        let repo = match hub.reindex_card(&repo).await {
+            Ok(repo) => repo,
+            Err(err) => {
+                tracing::warn!(repo = %repo.id, error = %err, "card indexing failed");
+                repo
+            }
+        };
+        let recorded_sha = Some(default_commit);
+        hub.db
+            .record_mirror_sync(mirror.id, recorded_sha.as_deref(), None)
+            .await
+            .map_err(db_error)?;
+
+        Ok(SyncOutcome {
+            mirror_id: mirror.id,
+            repo_id: repo.id.clone(),
+            skipped: false,
+            upstream_sha: recorded_sha,
+            revisions: selected
+                .into_iter()
+                .map(|item| MirroredRevision {
+                    name: item.name,
+                    sha: item.sha,
+                })
+                .collect(),
+            objects_downloaded,
+            bytes_downloaded,
+            objects_present: plan.already_have_count(),
+            paths_filtered: plan.skipped_by_filter.len(),
+        })
+    }
+    .await;
+    if result.is_err() {
+        reservation.release().await;
+    }
+    result
 }
 
 async fn protect_visibility(
@@ -1022,6 +1037,7 @@ async fn staged_pointers(git: &GitRepo, refs: &[MirrorRef]) -> Result<Vec<Staged
 
 async fn staged_download_plan(
     hub: &Hub,
+    repo: Option<&str>,
     pointers: &[StagedPointer],
     filter: &MirrorFilter,
 ) -> Result<SyncPlan, HfError> {
@@ -1040,7 +1056,15 @@ async fn staged_download_plan(
             }
             continue;
         }
-        if hub.blob_exists(pointer.oid()).await? {
+        let claimed = match repo {
+            Some(repo) => hub
+                .db
+                .repo_references_lfs_oid(repo, pointer.oid().as_str())
+                .await
+                .map_err(db_error)?,
+            None => false,
+        };
+        if claimed && hub.blob_exists(pointer.oid()).await? {
             if hub.blob_size(pointer.oid()).await? != size {
                 return Err(HfError::Conflict(
                     "A local LFS object has a different size than the selected pointer.".into(),
@@ -1068,7 +1092,12 @@ fn temporary_copy_bytes(plan: &SyncPlan, concurrency: usize) -> u64 {
 }
 
 /// Whether every LFS pointer at `rev` already has its blob in the store.
-async fn local_tree_complete(hub: &Hub, repo_path: &Path, rev: &str) -> Result<bool, HfError> {
+async fn local_tree_complete(
+    hub: &Hub,
+    repo: &Repo,
+    repo_path: &Path,
+    rev: &str,
+) -> Result<bool, HfError> {
     let git = match GitRepo::open(repo_path) {
         Ok(git) => git,
         Err(_) => return Ok(false),
@@ -1076,7 +1105,13 @@ async fn local_tree_complete(hub: &Hub, repo_path: &Path, rev: &str) -> Result<b
     match git.lfs_pointers_at(rev).await {
         Ok(pointers) => {
             for (_, pointer) in pointers {
-                if !hub.blob_exists(pointer.oid()).await? {
+                if !hub
+                    .db
+                    .repo_references_lfs_oid(&repo.id, pointer.oid().as_str())
+                    .await
+                    .map_err(db_error)?
+                    || !hub.blob_exists(pointer.oid()).await?
+                {
                     return Ok(false);
                 }
             }
@@ -1084,21 +1119,6 @@ async fn local_tree_complete(hub: &Hub, repo_path: &Path, rev: &str) -> Result<b
         }
         Err(_) => Ok(false),
     }
-}
-
-async fn record_object(hub: &Hub, repo_id: &str, oid: &Oid, size: u64) -> Result<(), HfError> {
-    let size = i64::try_from(size).map_err(|_| {
-        HfError::Internal(anyhow::anyhow!("LFS object {oid} is too large to record"))
-    })?;
-    hub.db
-        .upsert_lfs_object(oid.as_str(), size)
-        .await
-        .map_err(db_error)?;
-    hub.db
-        .mark_lfs_ref(repo_id, oid.as_str())
-        .await
-        .map_err(db_error)?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1957,6 +1977,27 @@ mod tests {
             ..MirrorSyncOptions::from_hub(&hub)
         };
 
+        let limit = content.len() as i64;
+        hub.db
+            .set_quota_limit(Some("acme"), Some(limit - 1))
+            .await
+            .unwrap();
+        assert!(matches!(
+            sync_mirror_now(&hub, mirror.id, &options).await,
+            Err(HfError::QuotaExceeded)
+        ));
+        assert!(!hub.blob_exists(&oid).await.unwrap());
+        assert!(hub
+            .open_git(&repo)
+            .unwrap()
+            .snapshot_refs()
+            .await
+            .unwrap()
+            .is_empty());
+        hub.db
+            .set_quota_limit(Some("acme"), Some(limit))
+            .await
+            .unwrap();
         let outcome = sync_mirror_now(&hub, mirror.id, &options)
             .await
             .expect("sync");
@@ -1964,6 +2005,10 @@ mod tests {
         assert_eq!(outcome.revisions.len(), 1);
         assert_eq!(outcome.revisions[0].sha, tip);
         assert_eq!(outcome.objects_downloaded, 1, "weights.bin");
+        assert_eq!(
+            hub.db.quota_usage(Some("acme")).await.unwrap().used_bytes,
+            limit
+        );
 
         let local = hub.repo_path(&repo);
         assert_eq!(
@@ -2143,6 +2188,12 @@ mod tests {
         assert!(
             !hub.blob_exists(&second_oid).await.expect("blob check"),
             "the unservable object must not be recorded as mirrored"
+        );
+        let usage = hub.db.quota_usage(Some("acme")).await.unwrap();
+        assert_eq!(usage.used_bytes, content.len() as i64);
+        assert_eq!(
+            usage.reserved_bytes, 0,
+            "failed sync must release its holds"
         );
         let stored = hub
             .db

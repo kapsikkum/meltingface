@@ -21,6 +21,9 @@ pub enum DbError {
     /// A value could not be encoded for storage.
     #[error("invalid value: {0}")]
     Invalid(String),
+    /// The namespace cannot take on new logical storage.
+    #[error("Namespace storage quota exceeded.")]
+    QuotaExceeded,
 }
 
 impl DbError {

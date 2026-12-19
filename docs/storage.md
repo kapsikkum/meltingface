@@ -1,5 +1,7 @@
 # Storage integrity and offline recovery
 
+For namespace limits and logical byte usage, see [Namespace storage quotas](storage-quotas.md).
+
 Stop the HTTP service, mirror workers, and any `melt import`, `melt mirror`,
 admin, or direct Git/SQLite writers before running these commands. Keep writers
 stopped until the command finishes. Use the same database and data directory

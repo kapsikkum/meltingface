@@ -21,6 +21,7 @@
 
 use std::future::poll_fn;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use axum::body::{Body, HttpBody};
 use axum::response::{IntoResponse, Response};
@@ -495,16 +496,26 @@ async fn commit(
     } else {
         read_plan(body).await.map_err(ApiError::from)?
     };
-    let applied = state
-        .hub
-        .apply_commit(&repo, revision.as_str(), &plan, actor, create_pr)
-        .await
-        .map_err(ApiError::from)?;
+    // Git writes in a blocking task. Client disconnect must not cancel the
+    // database half of publication while Git is still moving the ref.
+    let plan = Arc::new(plan);
+    let pending = Arc::clone(&plan);
+    let hub = Arc::clone(&state.hub);
+    let actor = actor.clone();
+    let revision = revision.as_str().to_owned();
+    let repo_id = repo.full_id();
+    let applied = tokio::spawn(async move {
+        hub.apply_commit(&repo, &revision, &pending, &actor, create_pr)
+            .await
+    })
+    .await
+    .map_err(|err| ApiError::from(HfError::Internal(err.into())))?
+    .map_err(ApiError::from)?;
 
     Ok(Json(commit_json(
         &state.public_url,
         repo_type,
-        &repo.full_id(),
+        &repo_id,
         &applied,
         &plan,
     ))

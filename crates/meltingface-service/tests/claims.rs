@@ -7,8 +7,9 @@
 
 use meltingface_auth::{Actor, Scope};
 use meltingface_core::{Config, HfError, RepoId, RepoType};
+use meltingface_git::{RefExpect, Signature};
 use meltingface_service::{CommitHeader, CommitOp, CommitPlan, Hub};
-use meltingface_store::Oid;
+use meltingface_store::{LfsPointer, Oid};
 use sha2::{Digest, Sha256};
 
 /// A hub over a fresh temporary data directory.
@@ -147,6 +148,57 @@ async fn a_repository_cannot_claim_another_repository_blob() {
         .await
         .expect_err("still refused");
     assert!(matches!(err, HfError::BadRequest(_)));
+}
+
+#[tokio::test]
+async fn quota_recovery_finishes_refs_after_git_publication() {
+    let (_dir, hub) = test_hub().await;
+    let repo = hub
+        .create_repo(
+            None,
+            RepoType::Model,
+            &RepoId::parse("recovery").unwrap(),
+            true,
+            "main",
+        )
+        .await
+        .unwrap();
+    let payload = b"recovery quota bytes";
+    let size = payload.len() as i64;
+    let oid = store_blob(&hub, payload).await;
+    hub.db.set_quota_limit(None, Some(size)).await.unwrap();
+    hub.record_upload_grant(&repo.id, &oid, size as u64)
+        .await
+        .unwrap();
+    let git = hub.open_git(&repo).unwrap();
+    let before = git.snapshot_refs().await.unwrap();
+    hub.db
+        .reserve_git_publication("unfinished", &repo.id, &[(oid.to_string(), size)], &before)
+        .await
+        .unwrap();
+
+    let mut builder = git.commit_builder(None);
+    builder
+        .put_lfs("weights.bin", &LfsPointer::new(oid.clone(), size as u64))
+        .unwrap();
+    let sig = Signature::now("Tester", "test@example.test");
+    builder
+        .commit(sig.clone(), sig, "publish", "main", RefExpect::MustNotExist)
+        .await
+        .unwrap();
+    assert_eq!(hub.db.quota_usage(None).await.unwrap().used_bytes, 0);
+    assert_eq!(hub.db.quota_usage(None).await.unwrap().reserved_bytes, size);
+
+    hub.recover_quota_publications(None).await.unwrap();
+    let usage = hub.db.quota_usage(None).await.unwrap();
+    assert_eq!(usage.used_bytes, size);
+    assert_eq!(usage.reserved_bytes, 0);
+    assert!(hub
+        .db
+        .repo_references_lfs_oid(&repo.id, oid.as_str())
+        .await
+        .unwrap());
+    assert!(hub.db.git_publications(None).await.unwrap().is_empty());
 }
 
 #[tokio::test]

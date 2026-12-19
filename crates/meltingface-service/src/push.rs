@@ -1,4 +1,4 @@
-//! Post-push indexing: diff refs after `git receive-pack` succeeded.
+//! Post-push indexing: diff refs after `git receive-pack` exits.
 //!
 //! Pre-receive is the acceptance gate. Afterwards, index pointers from the
 //! refs Git actually moved: even after a successful hook, Git can refuse some
@@ -9,18 +9,19 @@
 //! the guard until `receive-pack` exits so two concurrent pushes cannot
 //! interleave their ref snapshots.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use meltingface_core::HfError;
-use meltingface_db::Repo;
+use meltingface_db::{Repo, ReservationFinish};
 use meltingface_git::scan::{introduced_pointers, Baseline, ObjectEnvironment};
 use meltingface_git::GitRepo;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::error::db_error;
 use crate::hub::Hub;
-use crate::push_check::{valid_pointer, SCAN_TIMEOUT};
+use crate::push_check::SCAN_TIMEOUT;
+use crate::quota::{quota_error, quota_objects};
 
 /// Path of the model card inside a repository.
 const README: &str = "README.md";
@@ -65,33 +66,28 @@ impl Hub {
         mutex.lock_owned().await
     }
 
-    /// Index a repository after a successful `git receive-pack`.
+    /// Index a repository after `git receive-pack` exits.
     ///
     /// `before` is the ref snapshot taken before the push. Failures are logged
-    /// per step and never fail the push: the objects are already in the
-    /// repository, and a follow-up `fsck`/reindex can repair the database.
+    /// by the caller: refs may already be live, and the intent remains charged
+    /// until recovery can finish indexing it.
     pub async fn index_pushed_refs(
         &self,
         repo: &Repo,
         git: &GitRepo,
         before: &BTreeMap<String, String>,
+        publication: &str,
     ) -> Result<(), HfError> {
         let after = git.snapshot_refs().await?;
         let changed = diff_refs(before, &after);
+        tokio::time::timeout(
+            SCAN_TIMEOUT,
+            self.index_lfs(repo, git, before, &changed, publication, false),
+        )
+        .await
+        .map_err(|err| HfError::Internal(err.into()))??;
         if changed.is_empty() {
             return Ok(());
-        }
-
-        let tips = changed
-            .iter()
-            .map(|change| change.new.clone())
-            .collect::<Vec<_>>();
-        match tokio::time::timeout(SCAN_TIMEOUT, self.index_lfs(repo, git, before, &tips)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                tracing::warn!(repo = %repo.id, error = %err, "could not index pushed LFS objects")
-            }
-            Err(_) => tracing::warn!(repo = %repo.id, "indexing pushed LFS objects timed out"),
         }
 
         let head = format!("refs/heads/{}", repo.default_branch);
@@ -111,41 +107,84 @@ impl Hub {
         repo: &Repo,
         git: &GitRepo,
         before: &BTreeMap<String, String>,
-        tips: &[String],
+        changed: &[RefChange],
+        publication: &str,
+        recover: bool,
     ) -> Result<(), HfError> {
+        let tips: Vec<_> = changed.iter().map(|change| change.new.clone()).collect();
         let pointers = introduced_pointers(
             git.path(),
-            tips,
+            &tips,
             Baseline::Snapshot(before),
             &ObjectEnvironment::default(),
         )
         .await?;
-        let now = meltingface_db::now();
-        for pointer in pointers {
-            let oid = pointer.oid();
-            let Ok(size) = i64::try_from(pointer.size()) else {
-                continue;
-            };
-            if !valid_pointer(&self.db, self.data_dir(), &repo.id, &pointer, now).await? {
-                tracing::warn!(repo = %repo.id, %oid, "pushed LFS object no longer claimable");
-                continue;
-            }
-            if self
+        let mut objects = quota_objects(
+            pointers
+                .iter()
+                .map(|pointer| (pointer.oid(), pointer.size())),
+        )?;
+        if recover {
+            let pending: HashSet<_> = self
                 .db
-                .repo_references_lfs_oid(&repo.id, oid.as_str())
+                .publication_objects(publication)
                 .await
                 .map_err(db_error)?
-            {
+                .into_iter()
+                .collect();
+            objects.retain(|object| pending.contains(object));
+        }
+        self.db
+            .finish_lfs_reservation(
+                publication,
+                &repo.id,
+                &objects,
+                ReservationFinish::Reference,
+            )
+            .await
+            .map_err(quota_error)
+    }
+
+    /// Recover indeterminate publications before serving requests (or retrying
+    /// a write to one repository under its push lock).
+    /// A scan failure leaves the charged intent intact (fail closed).
+    pub async fn recover_quota_publications(&self, repo_id: Option<&str>) -> Result<(), HfError> {
+        for intent in self.db.git_publications(repo_id).await.map_err(db_error)? {
+            let Some(repo) = self
+                .db
+                .repo_by_id(&intent.repo_id)
+                .await
+                .map_err(db_error)?
+            else {
+                continue;
+            };
+            let before = serde_json::from_str(&intent.before_refs).map_err(HfError::from)?;
+            if intent.kind == "import" && !tokio::fs::try_exists(self.repo_path(&repo)).await? {
+                // Import records its intent before the staging directory becomes live.
+                self.rollback(&repo).await;
                 continue;
             }
-            self.db
-                .upsert_lfs_object(oid.as_str(), size)
-                .await
-                .map_err(db_error)?;
-            self.db
-                .mark_lfs_ref(&repo.id, oid.as_str())
-                .await
-                .map_err(db_error)?;
+            let git = self.open_git(&repo)?;
+            let mut after = git.snapshot_refs().await?;
+            if intent.kind == "import" {
+                if let Ok(head) = git.resolve_rev("HEAD").await {
+                    after.insert("HEAD".into(), head.commit);
+                }
+            }
+            let changed = diff_refs(&before, &after);
+            tokio::time::timeout(
+                SCAN_TIMEOUT,
+                self.index_lfs(
+                    &repo,
+                    &git,
+                    &before,
+                    &changed,
+                    &intent.id,
+                    intent.kind != "push",
+                ),
+            )
+            .await
+            .map_err(|err| HfError::Internal(err.into()))??;
         }
         Ok(())
     }

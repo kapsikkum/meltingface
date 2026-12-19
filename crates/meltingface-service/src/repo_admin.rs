@@ -166,7 +166,12 @@ impl Hub {
         repo_type: RepoType,
         id: &RepoId,
     ) -> Result<Repo, HfError> {
+        let requested = self.require_repo(actor, repo_type, id).await?;
+        let _guard = self.lock_push(&requested.id).await;
         let repo = self.require_repo(actor, repo_type, id).await?;
+        if repo.id != requested.id {
+            return Err(HfError::Conflict("Repository changed; retry".into()));
+        }
         self.authorize(actor, &repo, Action::Admin).await?;
         ensure_writable(&repo)?;
 
@@ -190,7 +195,12 @@ impl Hub {
         from: &RepoId,
         to: &RepoId,
     ) -> Result<Repo, HfError> {
+        let requested = self.require_repo(actor, repo_type, from).await?;
+        let _guard = self.lock_push(&requested.id).await;
         let repo = self.require_repo(actor, repo_type, from).await?;
+        if repo.id != requested.id {
+            return Err(HfError::Conflict("Repository changed; retry".into()));
+        }
         self.authorize(actor, &repo, Action::Admin).await?;
         ensure_writable(&repo)?;
 

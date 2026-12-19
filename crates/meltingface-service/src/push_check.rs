@@ -9,10 +9,12 @@ use meltingface_core::HfError;
 use meltingface_db::{Db, Repo};
 use meltingface_git::scan::{self, Baseline, ObjectEnvironment};
 use meltingface_git::smart_http::{PushGuardSpec, PRE_RECEIVE_HOOK};
+use meltingface_git::GitRepo;
 use meltingface_store::{FsBlobStore, LfsPointer};
 use tokio::io::AsyncReadExt as _;
 
 use crate::error::db_error;
+use crate::quota::{quota_error, quota_objects};
 use crate::Hub;
 
 const HOOK_EXE_ENV: &str = "MELT_PUSH_HOOK_EXE";
@@ -20,6 +22,7 @@ const SERVER_CWD_ENV: &str = "MELT_PUSH_SERVER_CWD";
 const REPO_ID_ENV: &str = "MELT_PUSH_REPO_ID";
 const DATA_DIR_ENV: &str = "MELT_PUSH_DATA_DIR";
 const DB_URL_ENV: &str = "MELT_PUSH_DB_URL";
+const PUBLICATION_ENV: &str = "MELT_PUSH_PUBLICATION";
 const ZERO: &str = "0000000000000000000000000000000000000000";
 const MAX_UPDATES: usize = 4096;
 const MAX_UPDATE_BYTES: usize = 2 * 1024 * 1024;
@@ -106,7 +109,7 @@ impl PushHook {
 
     /// Pass only trusted repository/storage locators, not request credentials
     /// or the server's environment/secret keys.
-    pub fn spec(&self, hub: &Hub, repo: &Repo) -> PushGuardSpec {
+    pub fn spec(&self, hub: &Hub, repo: &Repo, publication: &str) -> PushGuardSpec {
         PushGuardSpec {
             hooks_path: self.dir.clone(),
             env: vec![
@@ -118,6 +121,7 @@ impl PushHook {
                     self.server_cwd.join(hub.data_dir()).into_os_string(),
                 ),
                 (DB_URL_ENV, hub.cfg.database_url().into()),
+                (PUBLICATION_ENV, publication.into()),
             ],
         }
     }
@@ -136,6 +140,7 @@ pub async fn pre_receive() -> anyhow::Result<()> {
     match tokio::time::timeout(SCAN_TIMEOUT, check_push()).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(HfError::BadRequest(message))) => Err(anyhow::anyhow!(message)),
+        Ok(Err(HfError::QuotaExceeded)) => Err(anyhow::anyhow!(HfError::QuotaExceeded.message())),
         Ok(Err(_)) => Err(anyhow::anyhow!("Could not validate Git push LFS objects")),
         Err(_) => Err(anyhow::anyhow!(
             "Git push LFS validation timed out; try smaller pushes"
@@ -160,7 +165,9 @@ async fn check_push() -> Result<(), HfError> {
     let repo = std::env::current_dir()?;
     let objects = ObjectEnvironment::from_receive_pack();
     std::env::set_current_dir(PathBuf::from(env(SERVER_CWD_ENV)?))?;
-    let pointers = scan::introduced_pointers(&repo, &tips, Baseline::Current, &objects).await?;
+    let before = GitRepo::open(&repo)?.snapshot_refs().await?;
+    let pointers =
+        scan::introduced_pointers(&repo, &tips, Baseline::Snapshot(&before), &objects).await?;
     if pointers.is_empty() {
         return Ok(());
     }
@@ -172,7 +179,10 @@ async fn check_push() -> Result<(), HfError> {
         .into_string()
         .map_err(|_| invalid_input())?;
     let root = PathBuf::from(env(DATA_DIR_ENV)?);
-    let db = Db::connect_live_read_only(&url).await.map_err(db_error)?;
+    let publication = env(PUBLICATION_ENV)?
+        .into_string()
+        .map_err(|_| invalid_input())?;
+    let db = Db::connect_live_for_push(&url).await.map_err(db_error)?;
     let now = meltingface_db::now();
     for pointer in &pointers {
         if !valid_pointer(&db, &root, &repo_id, pointer, now).await? {
@@ -183,6 +193,14 @@ async fn check_push() -> Result<(), HfError> {
             )));
         }
     }
+    let quota = quota_objects(
+        pointers
+            .iter()
+            .map(|pointer| (pointer.oid(), pointer.size())),
+    )?;
+    db.reserve_git_publication(&publication, &repo_id, &quota, &before)
+        .await
+        .map_err(quota_error)?;
     Ok(())
 }
 

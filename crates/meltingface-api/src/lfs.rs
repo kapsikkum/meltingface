@@ -39,6 +39,7 @@ use http::{HeaderMap, Method, StatusCode};
 use meltingface_auth::{Action, Actor};
 use meltingface_core::{HfError, RepoId, RepoType};
 use meltingface_db::Repo;
+use meltingface_service::quota::{quota_objects, RESERVATION_TTL};
 use meltingface_service::secret::{
     sign_lfs_upload, verify_lfs_upload, LfsGrantError, LfsUploadGrant,
 };
@@ -407,29 +408,35 @@ async fn upload_entries(state: &AppState, repo: &Repo, objects: &[BatchObject]) 
         }
         match state.hub.blob_claimable(&repo.id, &oid).await {
             Ok(true) => {
-                let size = state.hub.store.size(&oid).await.unwrap_or(declared);
-                entries.push(BatchEntry {
-                    oid: object.oid.clone(),
-                    outcome: BatchOutcome::Present { size },
-                });
+                if let Ok(size) = state.hub.store.size(&oid).await {
+                    if size == declared {
+                        entries.push(BatchEntry {
+                            oid: object.oid.clone(),
+                            outcome: BatchOutcome::Present { size },
+                        });
+                    } else {
+                        entries.push(failure(object, 422, "object size does not match"));
+                    }
+                    continue;
+                }
             }
-            Ok(false) => {
-                let (upload_href, verify_href) = upload_urls(state, repo, &oid, declared);
-                entries.push(BatchEntry {
-                    oid: object.oid.clone(),
-                    outcome: BatchOutcome::Upload {
-                        upload_href,
-                        verify_href,
-                        size: declared,
-                        expires_in: UPLOAD_URL_LIFETIME_SECS,
-                    },
-                });
-            }
+            Ok(false) => {}
             Err(err) => {
                 tracing::error!(oid = %oid, error = %err, "could not check the blob store");
                 entries.push(failure(object, 500, "Object store unavailable"));
+                continue;
             }
         }
+        let (upload_href, verify_href) = upload_urls(state, repo, &oid, declared);
+        entries.push(BatchEntry {
+            oid: object.oid.clone(),
+            outcome: BatchOutcome::Upload {
+                upload_href,
+                verify_href,
+                size: declared,
+                expires_in: UPLOAD_URL_LIFETIME_SECS,
+            },
+        });
     }
     entries
 }
@@ -524,47 +531,48 @@ pub async fn upload(
         }
     }
 
+    let objects = match quota_objects([(&oid, grant.size)]) {
+        Ok(objects) => objects,
+        Err(err) => return lfs_error(err.status(), &err.message()),
+    };
+    let reservation = match state.hub.reserve_lfs(&repo.id, objects, false).await {
+        Ok(reservation) => reservation,
+        Err(err) => return lfs_hf_error(err),
+    };
     let reader = BodyReader::new(body);
     let stream = meltingface_store::read_stream(reader, UPLOAD_BUFFER);
-    match state
-        .hub
-        .store
-        .put_stream(Some((oid.clone(), grant.size)), stream)
-        .await
+    match tokio::time::timeout(
+        RESERVATION_TTL,
+        state
+            .hub
+            .store
+            .put_stream(Some((oid.clone(), grant.size)), stream),
+    )
+    .await
     {
-        Ok(_) => {}
-        Err(err @ (StoreError::SizeMismatch { .. } | StoreError::HashMismatch { .. })) => {
+        Ok(Ok(_)) => {}
+        Ok(Err(err @ (StoreError::SizeMismatch { .. } | StoreError::HashMismatch { .. }))) => {
+            reservation.release().await;
             return lfs_error(
                 StatusCode::BAD_REQUEST,
                 &format!("upload did not match the declared object: {err}"),
-            )
+            );
         }
-        Err(err) => {
+        Ok(Err(err)) => {
+            reservation.release().await;
             tracing::error!(oid = %oid, error = %err, "LFS upload failed");
             return lfs_error(StatusCode::INTERNAL_SERVER_ERROR, "Upload failed");
         }
-    }
-
-    if let Ok(size) = i64::try_from(grant.size) {
-        if let Err(err) = state.hub.db.upsert_lfs_object(oid.as_str(), size).await {
-            tracing::warn!(oid = %oid, error = %err, "could not record the uploaded LFS object");
-        }
-        if let Err(err) = state.hub.db.verify_lfs_object(oid.as_str(), size).await {
-            tracing::warn!(oid = %oid, error = %err, "could not mark the LFS object verified");
+        Err(_) => {
+            reservation.release().await;
+            return lfs_error(StatusCode::REQUEST_TIMEOUT, "Upload timed out");
         }
     }
     // Repo-scoped proof of upload: the only thing that lets this repository's
     // commit or push claim the blob (the store itself is shared).
-    if let Err(err) = state
-        .hub
-        .record_upload_grant(&repo.id, &oid, grant.size)
-        .await
-    {
+    if let Err(err) = reservation.finish_upload().await {
         tracing::error!(repo = %repo.id, oid = %oid, error = %err, "could not record the upload grant");
-        return lfs_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Upload stored but could not be recorded",
-        );
+        return lfs_error(err.status(), &err.message());
     }
 
     axum::response::IntoResponse::into_response(StatusCode::OK)
@@ -630,6 +638,12 @@ pub async fn verify(state: &AppState, oid: &str, query: Option<&str>, body: Body
         }
     }
 
+    if !matches!(
+        state.hub.blob_claimable(&grant.repo_id, &oid).await,
+        Ok(true)
+    ) {
+        return lfs_error(StatusCode::NOT_FOUND, "Object does not exist");
+    }
     match state.hub.store.size(&oid).await {
         Ok(size) if size == grant.size => json_response(StatusCode::OK, &json!({})),
         Ok(_) => lfs_error(
@@ -860,7 +874,13 @@ fn lfs_hf_error(err: HfError) -> Response {
     }
     let status = err.status();
     let message = err.message();
-    lfs_error(status, &message)
+    let mut response = lfs_error(status, &message);
+    if let Some(code) = err.code().filter(|_| matches!(err, HfError::QuotaExceeded)) {
+        response
+            .headers_mut()
+            .insert(crate::error::X_ERROR_CODE, HeaderValue::from_static(code));
+    }
+    response
 }
 
 /// JSON body with the LFS content type.

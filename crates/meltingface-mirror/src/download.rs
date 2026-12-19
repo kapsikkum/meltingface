@@ -221,13 +221,41 @@ impl Downloader {
         sources: &[DownloadSource],
         progress: Option<&ProgressFn>,
     ) -> MirrorResult<DownloadReport> {
+        self.download_inner(store, expected, sources, progress, None)
+            .await
+    }
+
+    /// Verify bytes independently of global blob presence. A repository's
+    /// partial file can resume, but never a partial file from another repo.
+    pub async fn download_for_repo(
+        &self,
+        store: &dyn BlobStore,
+        expected: (Oid, u64),
+        sources: &[DownloadSource],
+        repo: &str,
+    ) -> MirrorResult<DownloadReport> {
+        if repo.is_empty() || !repo.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            return Err(MirrorError::Config("invalid mirror repository id".into()));
+        }
+        self.download_inner(store, expected, sources, None, Some(repo))
+            .await
+    }
+
+    async fn download_inner(
+        &self,
+        store: &dyn BlobStore,
+        expected: (Oid, u64),
+        sources: &[DownloadSource],
+        progress: Option<&ProgressFn>,
+        repo: Option<&str>,
+    ) -> MirrorResult<DownloadReport> {
         let (oid, size) = expected;
         if sources.is_empty() {
             return Err(MirrorError::Config(format!(
                 "no download sources for {oid}"
             )));
         }
-        if store.exists(&oid).await? {
+        if repo.is_none() && store.exists(&oid).await? {
             return Ok(DownloadReport {
                 oid,
                 size,
@@ -237,9 +265,15 @@ impl Downloader {
             });
         }
 
-        let part = self.part_path(&oid);
+        let part = match repo {
+            Some(repo) => self
+                .tmp_root
+                .join("mirror")
+                .join(format!("{repo}-{oid}.part")),
+            None => self.part_path(&oid),
+        };
         let _guard = lock_part(&part).await;
-        if store.exists(&oid).await? {
+        if repo.is_none() && store.exists(&oid).await? {
             return Ok(DownloadReport {
                 oid,
                 size,

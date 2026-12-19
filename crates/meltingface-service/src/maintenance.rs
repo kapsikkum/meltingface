@@ -254,7 +254,7 @@ pub struct GcSkipped {
     pub referenced_database: usize,
     /// Referenced by a git pointer in reachable history.
     pub referenced_git: usize,
-    /// Protected by an unexpired upload grant.
+    /// Protected by an unexpired upload grant or quota reservation.
     pub upload_grants: usize,
     /// Younger than the retention window.
     pub young: usize,
@@ -1051,6 +1051,14 @@ pub async fn gc_report(cfg: &Config, options: &GcOptions) -> Result<GcReport, Hf
         .into_iter()
         .collect();
 
+    let reservations: HashSet<String> = inventory
+        .db
+        .quota_reserved_oids(now)
+        .await
+        .map_err(|err| HfError::Internal(anyhow::anyhow!("listing quota reservations: {err}")))?
+        .into_iter()
+        .collect();
+
     for (parsed, meta) in &disk_blobs {
         let oid = parsed.as_str();
         if inventory.refs_by_oid.contains_key(oid) {
@@ -1061,7 +1069,7 @@ pub async fn gc_report(cfg: &Config, options: &GcOptions) -> Result<GcReport, Hf
             report.skipped.referenced_git += 1;
             continue;
         }
-        if grants.contains(oid) {
+        if grants.contains(oid) || reservations.contains(oid) {
             report.skipped.upload_grants += 1;
             continue;
         }

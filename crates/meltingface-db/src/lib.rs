@@ -24,6 +24,7 @@ mod lfs;
 mod mirrors;
 mod namespaces;
 mod orgs;
+mod quotas;
 mod repos;
 mod search;
 mod time;
@@ -38,6 +39,7 @@ pub use lfs::LfsObject;
 pub use mirrors::{Mirror, NewMirror};
 pub use namespaces::{Namespace, NamespaceKind};
 pub use orgs::{Org, OrgMember, OrgRole};
+pub use quotas::{QuotaObject, QuotaPublication, QuotaUsage, ReservationFinish};
 pub use repos::{
     CardMeta, NewRepo, Repo, RepoFilter, RepoSort, RepoViewer, DEFAULT_LIMIT, MAX_LIMIT,
 };
@@ -95,11 +97,9 @@ impl Db {
     /// Open an **existing** database read-only, without creating it or running
     /// migrations.
     ///
-    /// This is what the server-side push guard uses: it runs while
-    /// `git receive-pack` waits for the pre-receive hook, so it must never take
-    /// the migration lock, create a file, or write anything. The connection is
-    /// opened with SQLite's read-only flag, so a bug in the caller cannot turn a
-    /// push check into a mutation.
+    /// Read a live WAL database without taking the migration lock or allowing
+    /// any mutation. The admission hook uses `connect_live_for_push` instead
+    /// because it must reserve capacity before opening the publication gate.
     pub async fn connect_live_read_only(url: &str) -> Result<Self> {
         let options = SqliteConnectOptions::from_str(url)?
             .create_if_missing(false)
@@ -117,6 +117,24 @@ impl Db {
         Ok(Self {
             write: read.clone(),
             read,
+        })
+    }
+
+    /// Open the existing server database for the Git quota hook, without
+    /// creating the file or attempting migrations from the child process.
+    pub async fn connect_live_for_push(url: &str) -> Result<Self> {
+        let options = SqliteConnectOptions::from_str(url)?
+            .create_if_missing(false)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with(options)
+            .await?;
+        Ok(Self {
+            write: pool.clone(),
+            read: pool,
         })
     }
 

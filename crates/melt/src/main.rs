@@ -169,6 +169,9 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             .await
             .context("opening the data directory")?,
     );
+    hub.recover_quota_publications(None)
+        .await
+        .context("recovering Git quota publications")?;
     let public_url = config
         .public_url
         .clone()
