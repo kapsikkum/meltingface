@@ -4,7 +4,7 @@
   lib,
   rustPlatform,
   pkg-config,
-  cmake,
+  aws-lc,
   makeWrapper,
   runtimeShell,
   git,
@@ -40,14 +40,16 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [
     pkg-config
-    cmake # aws-lc-sys fallback builder for S3 TLS
     makeWrapper
   ];
 
   # Keep SQLite available to the linker even though SQLx enables its bundled
   # feature. Without this input `sqlx-macros` fails with "cannot find -lsqlite3";
   # the packaged binary also links to this library.
-  buildInputs = [ sqlite ];
+  buildInputs = [
+    sqlite
+    aws-lc # nixpkgs requires system AWS-LC for the S3 TLS client.
+  ];
 
   # The unit and integration tests want git, network, and a writable TMPDIR;
   # they are exercised separately (`cargo nextest run`) rather than at build time.
