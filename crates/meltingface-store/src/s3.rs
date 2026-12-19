@@ -29,8 +29,8 @@ const MAX_PARTS: u64 = 10_000;
 const STRIPES: usize = 128;
 
 // Delegate all transport and retry behavior to the SDK and reqwest. The
-// transport hook prevents signed headers from being redirected to another host
-// or included in HTTP header debug output.
+// transport hook keeps signed headers off proxies and redirects and out of
+// HTTP header debug output.
 #[derive(Clone, Debug)]
 struct PrivateTransport(reqwest::Client);
 
@@ -39,6 +39,7 @@ impl PrivateTransport {
         reqwest::Client::builder()
             .https_only(!allow_http)
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .no_gzip()
             .no_brotli()
             .no_zstd()
@@ -60,6 +61,20 @@ impl HttpConnector for PrivateTransport {
 #[async_trait]
 impl HttpService for PrivateTransport {
     async fn call(&self, mut request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        // The SDK's public MultipartUpload::complete always overwrites.
+        // Its own conditional-completion path also adds this standard S3
+        // header after signing. Leave initiation and all other requests alone.
+        if request.method() == reqwest::Method::POST
+            && request
+                .uri()
+                .query()
+                .is_some_and(|query| query.starts_with("uploadId="))
+        {
+            request.headers_mut().insert(
+                "if-none-match",
+                reqwest::header::HeaderValue::from_static("*"),
+            );
+        }
         for name in ["authorization", "x-amz-security-token"] {
             if let Some(value) = request.headers_mut().get_mut(name) {
                 value.set_sensitive(true);
@@ -217,28 +232,34 @@ impl S3BlobStore {
         })
         .await
         .map_err(|_| StoreError::Remote("multipart initiation interrupted"))??;
-        let mut remaining = size;
-        while remaining != 0 {
-            let len = remaining.min(PART_BYTES as u64) as usize;
-            let mut part = vec![0; len];
-            file.read_exact(&mut part).await?;
+        let result = async {
+            let mut remaining = size;
+            while remaining != 0 {
+                let len = remaining.min(PART_BYTES as u64) as usize;
+                let mut part = vec![0; len];
+                file.read_exact(&mut part).await?;
+                upload
+                    .active()
+                    .put_part(part.into())
+                    .await
+                    .map_err(|_| StoreError::Remote("multipart part failed"))?;
+                remaining -= len as u64;
+            }
             upload
                 .active()
-                .put_part(part.into())
+                .complete()
                 .await
-                .map_err(|_| StoreError::Remote("multipart part failed"))?;
-            remaining -= len as u64;
+                .map_err(|_| StoreError::Remote("multipart completion failed"))?;
+            Ok(())
         }
-        // At this point the whole verified file was transferred. S3 makes it
-        // visible atomically at completion. Writers in this process serialize
-        // per key; a separate trusted writer could complete identical bytes.
-        upload
-            .active()
-            .complete()
-            .await
-            .map_err(|_| StoreError::Remote("multipart completion failed"))?;
+        .await;
+        // Await cleanup on ordinary failures, including one-shot CLI commands.
+        // Keep the guard armed across the await in case the caller cancels it.
+        if result.is_err() {
+            abort_upload(upload.active()).await;
+        }
         upload.0 = None;
-        Ok(())
+        result
     }
 }
 
@@ -385,12 +406,18 @@ impl Drop for PendingUpload {
     fn drop(&mut self) {
         if let Some(mut upload) = self.0.take() {
             tokio::spawn(async move {
-                if upload.abort().await.is_err() {
-                    tracing::warn!(
-                        "S3 multipart abort failed; bucket lifecycle must clean up abandoned parts"
-                    );
-                }
+                abort_upload(upload.as_mut()).await;
             });
+        }
+    }
+}
+
+async fn abort_upload(upload: &mut dyn MultipartUpload) {
+    if let Err(err) = upload.abort().await {
+        if !matches!(err, object_store::Error::NotFound { .. }) {
+            tracing::warn!(
+                "S3 multipart abort failed; bucket lifecycle must clean up abandoned parts"
+            );
         }
     }
 }
@@ -398,48 +425,121 @@ impl Drop for PendingUpload {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
     use axum::extract::{Request, State};
     use axum::http::{Method, StatusCode};
+    use axum::response::{IntoResponse, Response};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
     use tokio::sync::Notify;
 
-    #[derive(Default)]
+    const TEST_SIZE: usize = PART_BYTES + 1;
+    const COMPLETE_QUERY: &str = "uploadId=test-upload";
+    const INIT_RESULT: &str =
+        "<InitiateMultipartUploadResult><UploadId>test-upload</UploadId></InitiateMultipartUploadResult>";
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Fault {
+        PartError,
+        DelayInitiation,
+        CompletionRace,
+    }
+
     struct Faults {
+        mode: Fault,
         heads: AtomicUsize,
         completions: AtomicUsize,
+        parts: AtomicUsize,
+        initiating: Notify,
+        release_initiation: Notify,
         aborted: Notify,
     }
 
-    async fn fault_server(
-        State(faults): State<Arc<Faults>>,
-        request: Request,
-    ) -> (StatusCode, &'static str) {
+    async fn fault_server(State(faults): State<Arc<Faults>>, request: Request) -> Response {
         let query = request.uri().query().unwrap_or_default();
-        match *request.method() {
-            Method::HEAD if faults.heads.fetch_add(1, Ordering::Relaxed) == 0 => (StatusCode::SERVICE_UNAVAILABLE, ""),
-            Method::HEAD => (StatusCode::NOT_FOUND, ""),
-            Method::POST if query.starts_with("uploads") => (
-                StatusCode::OK,
-                "<InitiateMultipartUploadResult><UploadId>test-upload</UploadId></InitiateMultipartUploadResult>",
-            ),
-            Method::PUT if query.contains("partNumber=") => (StatusCode::FORBIDDEN, "<Error><Code>AccessDenied</Code></Error>"),
-            Method::DELETE if query.contains("uploadId=test-upload") => {
+        let response = match *request.method() {
+            Method::HEAD => {
+                let heads = faults.heads.fetch_add(1, Ordering::Relaxed);
+                if faults.mode == Fault::CompletionRace
+                    && faults.completions.load(Ordering::Relaxed) != 0
+                {
+                    return Response::builder()
+                        .header("content-length", TEST_SIZE.to_string())
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                if heads == 0 && faults.mode == Fault::PartError {
+                    (StatusCode::SERVICE_UNAVAILABLE, "")
+                } else {
+                    (StatusCode::NOT_FOUND, "")
+                }
+            }
+            Method::POST if query.starts_with("uploads") => {
+                if faults.mode == Fault::DelayInitiation {
+                    faults.initiating.notify_one();
+                    faults.release_initiation.notified().await;
+                }
+                (StatusCode::OK, INIT_RESULT)
+            }
+            Method::PUT if query.contains("partNumber=") => {
+                faults.parts.fetch_add(1, Ordering::Relaxed);
+                if faults.mode == Fault::CompletionRace {
+                    // Consume the entire body before acknowledging the part.
+                    axum::body::to_bytes(request.into_body(), PART_BYTES)
+                        .await
+                        .unwrap();
+                    return Response::builder()
+                        .header("etag", "\"test-part\"")
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                (
+                    StatusCode::FORBIDDEN,
+                    "<Error><Code>AccessDenied</Code></Error>",
+                )
+            }
+            Method::DELETE if query == COMPLETE_QUERY => {
                 faults.aborted.notify_one();
                 (StatusCode::NO_CONTENT, "")
             }
-            Method::POST => {
+            Method::POST
+                if query == COMPLETE_QUERY
+                    && faults.mode == Fault::CompletionRace
+                    && request
+                        .headers()
+                        .get("if-none-match")
+                        .is_some_and(|value| value == "*") =>
+            {
                 faults.completions.fetch_add(1, Ordering::Relaxed);
-                (StatusCode::BAD_REQUEST, "unexpected completion")
+                (
+                    StatusCode::PRECONDITION_FAILED,
+                    "<Error><Code>PreconditionFailed</Code></Error>",
+                )
             }
             _ => (StatusCode::BAD_REQUEST, "unexpected operation"),
-        }
+        };
+        response.into_response()
     }
 
-    #[tokio::test]
-    async fn retries_transient_head_and_aborts_failed_multipart() {
+    async fn fault_fixture(
+        mode: Fault,
+    ) -> (
+        S3BlobStore,
+        TempDir,
+        Arc<Faults>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let faults = Arc::new(Faults::default());
+        let faults = Arc::new(Faults {
+            mode,
+            heads: 0.into(),
+            completions: 0.into(),
+            parts: 0.into(),
+            initiating: Notify::new(),
+            release_initiation: Notify::new(),
+            aborted: Notify::new(),
+        });
         let app = axum::Router::new()
             .fallback(fault_server)
             .with_state(faults.clone());
@@ -451,6 +551,7 @@ mod tests {
             .with_allow_http(true)
             .with_access_key_id("fixture")
             .with_secret_access_key("fixture")
+            .with_http_connector(PrivateTransport::new(true).unwrap())
             .with_retry(RetryConfig {
                 max_retries: 1,
                 retry_timeout: Duration::from_secs(5),
@@ -465,9 +566,18 @@ mod tests {
             tmp: tmp.path().to_owned(),
             locks: std::array::from_fn(|_| Mutex::new(())),
         };
-        let stream = crate::read_stream(io::Cursor::new(vec![7_u8; PART_BYTES + 1]), 64 * 1024);
+        (store, tmp, faults, server)
+    }
+
+    fn multipart_stream() -> ByteStream {
+        crate::read_stream(io::Cursor::new(vec![7_u8; TEST_SIZE]), 64 * 1024)
+    }
+
+    #[tokio::test]
+    async fn retries_transient_head_and_aborts_failed_multipart() {
+        let (store, tmp, faults, server) = fault_fixture(Fault::PartError).await;
         assert!(matches!(
-            store.put_stream(None, stream).await,
+            store.put_stream(None, multipart_stream()).await,
             Err(StoreError::Remote("multipart part failed"))
         ));
         tokio::time::timeout(Duration::from_secs(5), faults.aborted.notified())
@@ -475,6 +585,38 @@ mod tests {
             .unwrap();
         assert!(faults.heads.load(Ordering::Relaxed) >= 3);
         assert_eq!(faults.completions.load(Ordering::Relaxed), 0);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn aborts_when_initiation_finishes_after_cancellation() {
+        let (store, tmp, faults, server) = fault_fixture(Fault::DelayInitiation).await;
+        let put = tokio::spawn(async move { store.put_stream(None, multipart_stream()).await });
+        tokio::time::timeout(Duration::from_secs(5), faults.initiating.notified())
+            .await
+            .unwrap();
+        put.abort();
+        assert!(put.await.unwrap_err().is_cancelled());
+        faults.release_initiation.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), faults.aborted.notified())
+            .await
+            .unwrap();
+        assert_eq!(faults.parts.load(Ordering::Relaxed), 0);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn conditional_completion_preserves_another_writers_blob() {
+        let (store, tmp, faults, server) = fault_fixture(Fault::CompletionRace).await;
+        let (_, size) = store.put_stream(None, multipart_stream()).await.unwrap();
+        assert_eq!(size, TEST_SIZE as u64);
+        assert_eq!(faults.parts.load(Ordering::Relaxed), 2);
+        assert_eq!(faults.completions.load(Ordering::Relaxed), 1);
+        tokio::time::timeout(Duration::from_secs(5), faults.aborted.notified())
+            .await
+            .unwrap();
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
         server.abort();
     }

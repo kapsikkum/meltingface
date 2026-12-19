@@ -602,8 +602,8 @@ async fn upload_repo(state: &AppState, repo_id: &str) -> Result<Repo, Response> 
 /// `POST /lfs/verify/{oid}?repo=&size=&expires=&token=`.
 ///
 /// The client posts `{"oid","size"}` here with auth headers; only the status
-/// matters, but the signed query is checked as well so the endpoint cannot be
-/// used to probe arbitrary oids.
+/// matters. The signed query and the repo's claim are both required: batch
+/// can mint a verify URL before this repo has uploaded the object.
 pub async fn verify(state: &AppState, oid: &str, query: Option<&str>, body: Body) -> Response {
     let Ok(oid) = Oid::from_hex(oid) else {
         return lfs_error(StatusCode::NOT_FOUND, "Object does not exist");
@@ -632,9 +632,10 @@ pub async fn verify(state: &AppState, oid: &str, query: Option<&str>, body: Body
     if let Err(response) = grant.authorize(&state.hub.lfs_upload_key, &oid) {
         return response;
     }
-    if let Err(response) = upload_repo(state, &grant.repo_id).await {
-        return response;
-    }
+    let repo = match upload_repo(state, &grant.repo_id).await {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
     if let Some((body_oid, body_size)) = body_fields {
         if body_oid != oid.as_str() || body_size != grant.size {
             return lfs_error(
@@ -644,6 +645,11 @@ pub async fn verify(state: &AppState, oid: &str, query: Option<&str>, body: Body
         }
     }
 
+    match state.hub.blob_claimable(&repo.id, &oid).await {
+        Ok(true) => {}
+        Ok(false) => return lfs_error(StatusCode::NOT_FOUND, "Object does not exist"),
+        Err(err) => return lfs_hf_error(err),
+    }
     match state.hub.store.size(&oid).await {
         Ok(size) if size == grant.size => json_response(StatusCode::OK, &json!({})),
         Ok(_) => lfs_error(

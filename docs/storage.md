@@ -49,8 +49,9 @@ Use an environment injection mechanism for `AWS_ACCESS_KEY_ID`,
 values in TOML, `services.meltingface.settings`, deployment arguments, or Git.
 For NixOS, inject them with `services.meltingface.environmentFile` from your
 secret manager outside the Nix store. The process reads explicit credentials,
-not credential files or IAM metadata. Restart to rotate credentials. The
-non-secret config can also be injected with `MELT_LFS_S3__BUCKET`,
+not credential files or IAM metadata. S3 requests go directly to the configured
+endpoint without following redirects or using ambient HTTP proxies. Restart to
+rotate credentials. The non-secret config can also be injected with `MELT_LFS_S3__BUCKET`,
 `MELT_LFS_S3__REGION`, `MELT_LFS_S3__PREFIX`, `MELT_LFS_S3__ENDPOINT`, etc.
 When running `import`, `mirror` or `admin` against this data directory, pass the
 same `MELT_CONFIG` and credential environment to the CLI.
@@ -60,10 +61,10 @@ The identity needs object `GetObject` and `PutObject` (including multipart),
 return `404`, not `403`. Scope object permissions to the dedicated prefix.
 The production server does not need `DeleteObject`; the disposable parity
 fixture exercises deletion explicitly. The endpoint must support path- or
-host-style SigV4, conditional `PutObject` (`If-None-Match: *`), ranged GETs,
-and atomic multipart completion. The hub serves downloads itself; it never
-returns bucket URLs or S3 credentials to clients. Repo authorization and
-logical LFS references work the same way as for local storage.
+host-style SigV4, ranged GETs, and conditional writes (`If-None-Match: *`) on
+both `PutObject` and `CompleteMultipartUpload`. The hub serves downloads itself;
+it never returns bucket URLs or S3 credentials to clients. Repo authorization
+and logical LFS references work the same way as for local storage.
 
 Use a fresh data directory: enabling S3 does not migrate local blobs. Keep
 `.lfs-s3` with the data directory; it binds the data to the selected S3
@@ -88,27 +89,43 @@ hash on each reuse. The deployment model remains single-server.
 ### Local S3 parity fixture
 
 Run from the repository root. Use a disposable local service and dummy keys
-only. The tests refuse endpoints that do not point at loopback.
+only. The tests refuse endpoints that do not point at loopback. The example
+pins a Nixpkgs revision with MinIO and its CLI for a local test only. Make sure
+ports 19090 and 19091 are unused before starting.
 
 ```sh
-docker run --rm -d --name melt-s3-fixture -p 127.0.0.1:19090:9000 \
-  -e MINIO_ROOT_USER=melt-test-key -e MINIO_ROOT_PASSWORD=melt-test-secret \
-  quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z server /data
-export MELTFACE_TEST_S3_ADDR=127.0.0.1:19090
+nixpkgs=github:NixOS/nixpkgs/ac62194c3917d5f474c1a844b6fd6da2db95077d
+nix shell "$nixpkgs#minio" "$nixpkgs#minio-client" -c bash <<'SH'
+set -eu
+fixture=$(mktemp -d)
+mkdir "$fixture/data" "$fixture/home"
+env -i HOME="$fixture/home" MINIO_UPDATE=off MINIO_BROWSER=off \
+  MINIO_ROOT_USER=melt-test-key MINIO_ROOT_PASSWORD=melt-test-secret \
+  "$(command -v minio)" server --address 127.0.0.1:19090 \
+  --console-address 127.0.0.1:19091 "$fixture/data" >"$fixture/minio.log" 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -r -- "$fixture"' EXIT
+
+endpoint=http://127.0.0.1:19090
+curl --noproxy '*' --fail --retry 10 --retry-connrefused "$endpoint/minio/health/ready"
+kill -0 "$pid"
+env -i HOME="$fixture/home" "$(command -v mc)" --config-dir "$fixture/mc" \
+  alias set fixture "$endpoint" melt-test-key melt-test-secret
+env -i HOME="$fixture/home" "$(command -v mc)" --config-dir "$fixture/mc" mb fixture/melt-test
+
+export MELTFACE_TEST_S3_ADDR=127.0.0.1:19090 GIT_CONFIG_GLOBAL=/dev/null
 export AWS_ACCESS_KEY_ID=melt-test-key AWS_SECRET_ACCESS_KEY=melt-test-secret
-export AWS_DEFAULT_REGION=us-east-1
-unset AWS_SESSION_TOKEN
-curl --fail --retry 10 --retry-connrefused http://127.0.0.1:19090/minio/health/ready
-aws --endpoint-url http://127.0.0.1:19090 s3api create-bucket --bucket melt-test
+export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
+unset AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE MELT_CONFIG
 nix develop -c cargo test --locked -p meltingface-store --test backend_parity
 nix develop -c cargo test --locked -p meltingface-store --test backend_parity s3_parity -- --ignored --exact
 nix develop -c cargo test --locked -p melt --test push_guard s3_push_upload_download_and_repo_isolation -- --ignored --exact
-docker stop melt-s3-fixture
-unset MELTFACE_TEST_S3_ADDR AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION
+SH
 ```
 
-Run those exports in a disposable shell so they cannot replace production
-credentials. Container data is discarded when the fixture stops.
+The dummy credentials live only in the fixture shell. The exit trap stops the
+test service and discards its data. Add any quota integration test commands in
+the same shell before `SH`, using the same endpoint and a unique key prefix.
 
 ## Inspect storage
 

@@ -251,6 +251,10 @@ fn pointer_for(bytes: &[u8]) -> (String, u64, Vec<u8>) {
 
 /// Upload `bytes` through the real LFS batch + signed PUT endpoints.
 async fn upload_lfs(server: &Server, repo: &TestRepo, bytes: &[u8]) {
+    upload_lfs_with_precheck(server, repo, bytes, false).await;
+}
+
+async fn upload_lfs_with_precheck(server: &Server, repo: &TestRepo, bytes: &[u8], precheck: bool) {
     let oid = sha256_hex(bytes);
     let body = serde_json::json!({
         "operation": "upload",
@@ -281,7 +285,27 @@ async fn upload_lfs(server: &Server, repo: &TestRepo, bytes: &[u8]) {
     let href = object["actions"]["upload"]["href"]
         .as_str()
         .expect("repo-scoped upload action");
+    let verify_href = object["actions"]["verify"]["href"]
+        .as_str()
+        .expect("repo-scoped verify action");
     assert!(href.starts_with(&server.base));
+    assert!(verify_href.starts_with(&server.base));
+    let verify = || {
+        client
+            .post(verify_href)
+            .json(&serde_json::json!({ "oid": oid, "size": bytes.len() }))
+            .send()
+    };
+    if precheck {
+        assert_eq!(
+            verify()
+                .await
+                .expect("signed verify before upload")
+                .status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "another repo's upload must not satisfy verification"
+        );
+    }
     client
         .put(href)
         .body(bytes.to_vec())
@@ -290,6 +314,11 @@ async fn upload_lfs(server: &Server, repo: &TestRepo, bytes: &[u8]) {
         .expect("signed PUT")
         .error_for_status()
         .expect("upload accepted");
+    verify()
+        .await
+        .expect("signed verify after upload")
+        .error_for_status()
+        .expect("verification accepted");
 }
 
 /// Incompressible bytes so the push cannot be compressed away.
@@ -532,7 +561,7 @@ async fn exercise_repo_isolation(server: Server) {
 
     // Uploading the same bytes through the second repository grants its claim
     // (the store already has the bytes, so the PUT is idempotent).
-    upload_lfs(&server, &second, &payload).await;
+    upload_lfs_with_precheck(&server, &second, &payload, true).await;
     let accepted = push(&thief, &server.remote(&second), &["HEAD:refs/heads/main"]);
     assert_accepted(&accepted);
     assert!(server

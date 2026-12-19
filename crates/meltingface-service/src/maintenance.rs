@@ -13,7 +13,7 @@ use meltingface_core::{Config, HfError};
 use meltingface_db::{Db, LfsObject, Mirror, Repo};
 use meltingface_git::GitRepo;
 use meltingface_mirror::MirrorFilter;
-use meltingface_store::{BlobStore, FsBlobStore, Oid};
+use meltingface_store::{FsBlobStore, Oid};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;

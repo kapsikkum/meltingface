@@ -146,7 +146,10 @@ async fn a_repository_cannot_claim_another_repository_blob() {
         )
         .await
         .expect_err("still refused");
-    assert!(matches!(err, HfError::BadRequest(_)));
+    let HfError::BadRequest(message) = err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert!(message.contains("did not upload"));
 }
 
 #[tokio::test]
@@ -167,5 +170,5 @@ async fn unknown_oids_are_still_rejected() {
         .apply_commit(&repo, "main", &claim_plan(&phantom, 1), &admin(), false)
         .await
         .expect_err("phantom blob");
-    assert!(matches!(err, HfError::BadRequest(_)));
+    assert!(matches!(err, HfError::BadRequest(message) if message.contains("did not upload")));
 }

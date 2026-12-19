@@ -55,9 +55,7 @@ impl PushHook {
 
         let server_cwd = std::env::current_dir()?;
         let executable = server_cwd.join(executable);
-        let dir = server_cwd
-            .join(std::env::temp_dir())
-            .join(format!("melt-hooks-{}", uuid::Uuid::new_v4()));
+        let dir = hook_directory(&server_cwd.join(std::env::temp_dir()))?;
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let listener = match UnixListener::bind(dir.join(SOCKET)) {
             Ok(listener) => listener,
@@ -135,6 +133,22 @@ impl PushHook {
             ],
         }
     }
+}
+
+#[cfg(unix)]
+fn hook_directory(tmp_dir: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::net::SocketAddr;
+
+    let name = format!("melt-hooks-{}", uuid::Uuid::new_v4());
+    let mut dir = tmp_dir.join(&name);
+    // A valid TMPDIR can be too long for sockaddr_un, including the socket
+    // name. Use the normal system temp mount in that case; install still
+    // creates an exclusive 0700 directory before binding the socket.
+    if SocketAddr::from_pathname(dir.join(SOCKET)).is_err() {
+        dir = Path::new("/tmp").join(name);
+        SocketAddr::from_pathname(dir.join(SOCKET))?;
+    }
+    Ok(dir)
 }
 
 impl Drop for PushHook {
@@ -351,6 +365,19 @@ fn invalid_input() -> HfError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_socket_path_fits_when_tmpdir_is_deeply_nested() {
+        use std::os::unix::net::SocketAddr;
+
+        let short = Path::new("/tmp/preferred");
+        assert!(hook_directory(short).unwrap().starts_with(short));
+        let long = short.join("nested/".repeat(30));
+        let fallback = hook_directory(&long).unwrap();
+        assert_eq!(fallback.parent(), Some(Path::new("/tmp")));
+        assert!(SocketAddr::from_pathname(fallback.join(SOCKET)).is_ok());
+    }
 
     #[test]
     fn parses_ref_updates_and_ignores_deletions() {

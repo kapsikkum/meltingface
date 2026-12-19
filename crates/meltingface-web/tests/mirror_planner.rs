@@ -375,11 +375,22 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
         assert!(!html(response).await.contains("Queue sync"));
     }
     visibility.store(0, Ordering::Relaxed);
+    // Simulate damage to the local cache without trying to write through the
+    // store's read-only blob file.
+    let cache_path = meltingface_store::FsBlobStore::blob_path(hub.data_dir(), cached.oid());
+    assert!(hub.store.delete(cached.oid()).await.unwrap());
     std::fs::write(&cache_path, b"hell").unwrap();
     let bad_cache = browser.request(Method::POST, PREVIEW, &admin, &args).await;
     assert_eq!(bad_cache.status(), StatusCode::CONFLICT);
     assert!(html(bad_cache).await.contains("different size"));
-    std::fs::write(&cache_path, b"hello").unwrap();
+    assert!(hub.store.delete(cached.oid()).await.unwrap());
+    hub.store
+        .put_stream(
+            Some((cached.oid().clone(), 5)),
+            meltingface_store::read_stream(&b"hello"[..], 5),
+        )
+        .await
+        .unwrap();
     let response = browser.request(Method::POST, PREVIEW, &admin, &args).await;
     assert_eq!(response.status(), StatusCode::OK);
     let page = html(response).await;

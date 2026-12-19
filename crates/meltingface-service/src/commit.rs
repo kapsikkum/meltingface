@@ -27,8 +27,9 @@ use meltingface_auth::Actor;
 use meltingface_core::HfError;
 use meltingface_db::Repo;
 use meltingface_git::{CommitBuilder, GitRepo, RefExpect, Signature, SERVER_EMAIL, SERVER_NAME};
-use meltingface_store::{LfsPointer, Oid};
+use meltingface_store::{LfsPointer, Oid, StoreError};
 
+use crate::error::store_error;
 use crate::hub::Hub;
 
 /// Path of the model card inside a repository.
@@ -261,17 +262,23 @@ impl Hub {
                     "lfsFile {path:?} has an invalid sha256 oid {oid:?}"
                 ))
             })?;
-            if !self.blob_exists(&parsed).await? {
-                return Err(HfError::BadRequest(format!(
-                    "lfsFile {path:?} references oid {oid}, which is not in the blob store"
-                )));
-            }
+            // Check the repo claim before any shared-store lookup. In
+            // particular, return the same rejection for unclaimed OIDs
+            // regardless of their presence in the bucket.
             if !self.blob_claimable(&repo.id, &parsed).await? {
                 return Err(HfError::BadRequest(format!(
                     "lfsFile {path:?} references oid {oid}, which this repository did not upload and does not already reference"
                 )));
             }
-            let stored = self.blob_size(&parsed).await?;
+            let stored = match self.store.size(&parsed).await {
+                Ok(size) => size,
+                Err(StoreError::NotFound(_)) => {
+                    return Err(HfError::BadRequest(format!(
+                        "lfsFile {path:?} references oid {oid}, which is not in the blob store"
+                    )));
+                }
+                Err(err) => return Err(store_error(err)),
+            };
             if let Some(declared) = size {
                 if *declared != stored {
                     return Err(HfError::BadRequest(format!(
