@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use askama::Template;
 use axum::extract::Request;
 use axum::response::{IntoResponse, Redirect, Response};
@@ -5,6 +7,8 @@ use meltingface_auth::Action;
 use meltingface_core::{HfError, RepoId, RepoType};
 use meltingface_db::Repo;
 use meltingface_git::{CommitInfo, EntryKind, FileChange, GitRepo, Refs, TreeEntry};
+use meltingface_service::db_error;
+use meltingface_store::StoreError;
 use tokio::io::AsyncReadExt;
 
 use crate::account::VisibilityForm;
@@ -111,7 +115,7 @@ pub(crate) async fn page(
     let git = hub.open_git(&row)?;
     match tab {
         RepoPage::Card => card(state, ctx, repo, &row, &git).await,
-        RepoPage::Tree(rev, path) => tree(ctx, repo, &row, &git, rev, path, request).await,
+        RepoPage::Tree(rev, path) => tree(state, ctx, repo, &row, &git, rev, path, request).await,
         RepoPage::Blob(rev, path) => blob(state, ctx, repo, &row.id, &git, rev, path).await,
         RepoPage::Commits(rev) => commits(ctx, repo, &row, &git, rev, request).await,
         RepoPage::Commit(sha) => commit(ctx, repo, &git, sha).await,
@@ -333,10 +337,16 @@ struct FileRow {
     kind: &'static str,
     size: String,
     lfs: bool,
+    lfs_missing: bool,
 }
 
 impl FileRow {
-    fn from_entry(entry: TreeEntry, repo: &Header, rev: &str) -> Self {
+    fn from_entry(
+        entry: TreeEntry,
+        repo: &Header,
+        rev: &str,
+        lfs_sizes: &HashMap<String, i64>,
+    ) -> Self {
         let (kind, action) = match entry.kind {
             EntryKind::Directory => ("folder", Some("tree")),
             EntryKind::File => ("file", Some("blob")),
@@ -344,6 +354,11 @@ impl FileRow {
             EntryKind::Submodule => ("submodule", None),
         };
         let bytes = entry.lfs.as_ref().map(|p| p.size()).unwrap_or(entry.size);
+        let lfs_missing = entry.lfs.as_ref().is_some_and(|pointer| {
+            let expected = i64::try_from(pointer.size()).ok();
+            expected.is_none()
+                || lfs_sizes.get(pointer.oid().as_str()).copied() != expected
+        });
         Self {
             url: action.map(|action| file_url(&repo.base, action, rev, &entry.path)),
             kind,
@@ -354,6 +369,7 @@ impl FileRow {
                 "—".into()
             },
             lfs: entry.lfs.is_some(),
+            lfs_missing,
         }
     }
 }
@@ -373,6 +389,7 @@ struct Tree {
 }
 
 async fn tree(
+    state: &WebState,
     ctx: Context,
     repo: Header,
     row: &Repo,
@@ -417,11 +434,27 @@ async fn tree(
         page,
         entries.len() > offset + TREE_PAGE_SIZE,
     );
-    let files = entries
+    let page_entries: Vec<_> = entries
         .into_iter()
         .skip(offset)
         .take(TREE_PAGE_SIZE)
-        .map(|e| FileRow::from_entry(e, &repo, rev))
+        .collect();
+    let mut lfs_sizes = HashMap::new();
+    if page_entries.iter().any(|entry| entry.lfs.is_some()) {
+        for object in state
+            .app
+            .hub
+            .db
+            .list_repo_lfs_objects(&row.id)
+            .await
+            .map_err(db_error)?
+        {
+            lfs_sizes.insert(object.oid, object.size);
+        }
+    }
+    let files = page_entries
+        .into_iter()
+        .map(|e| FileRow::from_entry(e, &repo, rev, &lfs_sizes))
         .collect();
     let parent = (!path.is_empty()).then(|| {
         file_url(
@@ -457,7 +490,40 @@ struct Blob {
     empty: &'static str,
     size: String,
     lfs: bool,
-    raw: String,
+    status: Option<&'static str>,
+    raw: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LfsState {
+    Available,
+    NotDownloaded,
+    StorageFailure,
+}
+
+const LFS_NOT_DOWNLOADED: &str =
+    "This LFS file is not downloaded and is unavailable in this repository.";
+const LFS_STORAGE_FAILURE: &str =
+    "LFS storage is unavailable: the blob store could not be reached. Try again later.";
+
+/// Check repo-scoped access and the configured store metadata for one object.
+///
+/// Metadata is consulted only after the repository-scoped claim check, so the
+/// shared blob store never reveals whether some other repository has the bytes.
+async fn lfs_state(
+    hub: &meltingface_service::Hub,
+    repo_id: &str,
+    pointer: &meltingface_store::LfsPointer,
+) -> Result<LfsState, WebError> {
+    if !hub.blob_claimable(repo_id, pointer.oid()).await? {
+        return Ok(LfsState::NotDownloaded);
+    }
+    match hub.store.size(pointer.oid()).await {
+        Ok(size) if size == pointer.size() => Ok(LfsState::Available),
+        Ok(_) => Ok(LfsState::StorageFailure),
+        Err(StoreError::NotFound(_)) => Ok(LfsState::NotDownloaded),
+        Err(_) => Ok(LfsState::StorageFailure),
+    }
 }
 
 async fn blob(
@@ -475,48 +541,79 @@ async fn blob(
         return Err(HfError::EntryNotFound.into());
     }
     let bytes = entry.lfs.as_ref().map(|p| p.size()).unwrap_or(entry.size);
-    let (text, empty) = if bytes > PREVIEW_CAP as u64 {
-        (None, "This file exceeds the 256 KiB preview limit.")
-    } else {
-        let data = if let Some(pointer) = &entry.lfs {
-            if !state.app.hub.blob_claimable(repo_id, pointer.oid()).await? {
-                return Err(HfError::EntryNotFound.into());
-            }
-            // A mirror may not have downloaded this object yet.
-            let mut data = Vec::new();
-            match state
-                .app
-                .hub
-                .store
-                .open_range(pointer.oid(), 0, Some(PREVIEW_CAP as u64 + 1))
-                .await
-            {
-                Ok(mut reader) => {
-                    reader
-                        .read_to_end(&mut data)
-                        .await
-                        .map_err(WebError::internal)?;
-                    (data.len() <= PREVIEW_CAP).then_some(data)
-                }
-                Err(_) => None,
-            }
-        } else {
-            Some(git.read_blob(&entry.blob_oid, Some(PREVIEW_CAP)).await?)
-        };
-        match data {
-            Some(data) => (
-                String::from_utf8(data).ok().filter(|s| !s.contains('\0')),
-                "Binary or non-UTF-8 file. Download it to view the contents.",
-            ),
-            None => (None, "This LFS object is unavailable for preview."),
-        }
-    };
     let parent = path.rsplit_once('/').map_or("", |parts| parts.0);
     let name = path.rsplit('/').next().unwrap_or_default().to_owned();
-    let (raw, crumbs) = (
-        file_url(&repo.transport, "resolve", &sha, path),
-        breadcrumbs(&repo, rev, parent),
-    );
+    let raw_url = file_url(&repo.transport, "resolve", &sha, path);
+    let mut status: Option<&'static str> = None;
+    let (text, empty, raw) = match &entry.lfs {
+        Some(pointer) => match lfs_state(&state.app.hub, repo_id, pointer).await? {
+            LfsState::NotDownloaded => {
+                status = Some("Not downloaded");
+                (None, LFS_NOT_DOWNLOADED, None)
+            }
+            LfsState::StorageFailure => {
+                status = Some("Storage unavailable");
+                (None, LFS_STORAGE_FAILURE, None)
+            }
+            LfsState::Available if bytes > PREVIEW_CAP as u64 => (
+                None,
+                "This file exceeds the 256 KiB preview limit.",
+                Some(raw_url),
+            ),
+            LfsState::Available => {
+                // A mirror may not have downloaded this object yet.
+                let mut data = Vec::new();
+                match state
+                    .app
+                    .hub
+                    .store
+                    .open_range(pointer.oid(), 0, Some(PREVIEW_CAP as u64 + 1))
+                    .await
+                {
+                    Ok(mut reader) => match reader.read_to_end(&mut data).await {
+                        Ok(_) if data.len() > PREVIEW_CAP => (
+                            None,
+                            "This file exceeds the 256 KiB preview limit.",
+                            Some(raw_url),
+                        ),
+                        Ok(_) => (
+                            String::from_utf8(data).ok().filter(|s| !s.contains('\0')),
+                            "Binary or non-UTF-8 file. Download it to view the contents.",
+                            Some(raw_url),
+                        ),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to read LFS preview");
+                            status = Some("Storage unavailable");
+                            (None, LFS_STORAGE_FAILURE, None)
+                        }
+                    },
+                    Err(StoreError::NotFound(_)) => {
+                        status = Some("Not downloaded");
+                        (None, LFS_NOT_DOWNLOADED, None)
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to open LFS preview");
+                        status = Some("Storage unavailable");
+                        (None, LFS_STORAGE_FAILURE, None)
+                    }
+                }
+            }
+        },
+        None if bytes > PREVIEW_CAP as u64 => (
+            None,
+            "This file exceeds the 256 KiB preview limit.",
+            Some(raw_url),
+        ),
+        None => {
+            let data = git.read_blob(&entry.blob_oid, Some(PREVIEW_CAP)).await?;
+            (
+                String::from_utf8(data).ok().filter(|s| !s.contains('\0')),
+                "Binary or non-UTF-8 file. Download it to view the contents.",
+                Some(raw_url),
+            )
+        }
+    };
+    let crumbs = breadcrumbs(&repo, rev, parent);
     render(Blob {
         ctx,
         repo,
@@ -527,6 +624,7 @@ async fn blob(
         empty,
         size: size(bytes),
         lfs: entry.lfs.is_some(),
+        status,
         raw,
     })
 }

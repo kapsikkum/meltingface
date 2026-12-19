@@ -50,6 +50,7 @@
           <span class="file"><span class="ficon ficon-{{ file.kind }}"></span>{{ file.label }}</span>
           {% endif %}
           {% if file.lfs %}<span class="pill pill-lfs">LFS</span>{% endif %}
+          {% if file.lfs_missing %}<span class="pill pill-warn">Not downloaded</span>{% endif %}
         </td>
         <td class="num muted">{{ file.size }}</td>
       </tr>
