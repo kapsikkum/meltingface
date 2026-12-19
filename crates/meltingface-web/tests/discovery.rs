@@ -526,3 +526,32 @@ async fn watch_checks_are_authorized_read_only_and_report_sha_and_file_changes()
     );
     assert_eq!(fx.hub.db.queued_job_count(None).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn clearing_tag_keeps_selected_upstream() {
+    let fx = Fixture::start().await;
+    let admin = fx.login("admin-user").await;
+    let url = format!(
+        "/search?q=tiny&kind=&tag=example&upstream={}",
+        encoded(&fx.endpoint)
+    );
+    let response = fx.request(Method::GET, &url, &admin, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = text(response).await;
+    let clear = hrefs(&body)
+        .find_map(|link| {
+            let (path, query) = link.split_once('?')?;
+            if path != "/search" {
+                return None;
+            }
+            let pairs = query_pairs(Some(query));
+            pairs
+                .iter()
+                .any(|(key, value)| key == "q" && value == "tiny")
+                .then_some(pairs)
+        })
+        .expect("clear tag link");
+    assert!(clear.contains(&("kind".to_owned(), String::new())));
+    assert!(clear.contains(&("upstream".to_owned(), fx.endpoint.clone())));
+    assert!(!clear.iter().any(|(key, _)| key == "tag"));
+}

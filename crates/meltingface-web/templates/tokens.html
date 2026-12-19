@@ -17,17 +17,18 @@
 
 <section class="panel">
   <div class="panel-head"><h2>Create a token</h2></div>
+  {% if let Some(error) = error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
   <form class="row-form" method="post" action="/settings/tokens">
     <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
     <label class="field">
       <span>Name</span>
-      <input type="text" name="name" required maxlength="80" placeholder="laptop, ci, ...">
+      <input type="text" name="name" value="{{ form.name }}" required maxlength="80" title="At most 80 characters, with no control characters" autocomplete="off" placeholder="laptop, ci, ...">
     </label>
     <label class="field">
       <span>Scope</span>
       <select name="scope">
-        <option value="read">read</option>
-        <option value="write">write</option>
+        <option value="read"{% if form.scope == "read" %} selected{% endif %}>read</option>
+        <option value="write"{% if form.scope == "write" %} selected{% endif %}>write</option>
       </select>
     </label>
     <button class="btn btn-primary" type="submit">Create token</button>

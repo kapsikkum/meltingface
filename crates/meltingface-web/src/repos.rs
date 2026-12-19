@@ -1,5 +1,6 @@
 use askama::Template;
 use axum::extract::Request;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use meltingface_auth::Action;
 use meltingface_core::{HfError, RepoId, RepoType};
@@ -7,11 +8,11 @@ use meltingface_db::Repo;
 use meltingface_git::{CommitInfo, EntryKind, FileChange, GitRepo, Refs, TreeEntry};
 use tokio::io::AsyncReadExt;
 
-use crate::account::VisibilityForm;
+use crate::account::{Visibility, VisibilityForm};
 use crate::browse::{PageQuery, Pager, PER_PAGE};
 use crate::cards::render_card;
 use crate::routes::{file_url, repo_url, segment, transport_url, RepoPage};
-use crate::views::{date, form, query, render, size, Context, WebError};
+use crate::views::{date, form, query, render, render_with_status, size, Context, WebError};
 use crate::WebState;
 
 const CARD_CAP: usize = 512 * 1024;
@@ -99,14 +100,43 @@ pub(crate) async fn page(
         if !can_admin {
             return Err(HfError::Forbidden.into());
         }
+        let current_visibility = if row.private { "private" } else { "public" }.to_owned();
         if request.method() == axum::http::Method::POST {
             let input = form::<VisibilityForm>(request).await?;
             ctx.check_csrf(&input.csrf)?;
-            hub.set_visibility(&ctx.actor, &row, input.visibility.private())
-                .await?;
-            return Ok(Redirect::to(&format!("{}/settings", repo.base)).into_response());
+            let Some(visibility) = Visibility::parse(&input.visibility) else {
+                return settings_error(
+                    ctx,
+                    repo,
+                    current_visibility,
+                    "Choose public or private visibility.".into(),
+                    StatusCode::BAD_REQUEST,
+                );
+            };
+            let actor = ctx.actor.clone();
+            match hub.set_visibility(&actor, &row, visibility.private()).await {
+                Ok(_) => {
+                    return Ok(Redirect::to(&format!("{}/settings", repo.base)).into_response())
+                }
+                Err(err @ (HfError::BadRequest(_) | HfError::Conflict(_))) => {
+                    let status = err.status();
+                    return settings_error(
+                        ctx,
+                        repo,
+                        visibility.as_str().to_owned(),
+                        err.message(),
+                        status,
+                    );
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
-        return render(Settings { ctx, repo });
+        return render(Settings {
+            ctx,
+            repo,
+            error: None,
+            visibility: current_visibility,
+        });
     }
     let git = hub.open_git(&row)?;
     match tab {
@@ -729,4 +759,24 @@ async fn refs(ctx: Context, repo: Header, git: &GitRepo) -> Result<Response, Web
 struct Settings {
     ctx: Context,
     repo: Header,
+    error: Option<String>,
+    visibility: String,
+}
+
+fn settings_error(
+    ctx: Context,
+    repo: Header,
+    visibility: String,
+    message: String,
+    status: StatusCode,
+) -> Result<Response, WebError> {
+    render_with_status(
+        Settings {
+            ctx,
+            repo,
+            error: Some(message),
+            visibility,
+        },
+        status,
+    )
 }

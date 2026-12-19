@@ -10,6 +10,8 @@
   </div>
 </div>
 
+{% if let Some(error) = error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+
 {% if endpoints.is_empty() %}
 <p class="panel empty">No upstream endpoints are configured.</p>
 {% else %}
@@ -19,7 +21,7 @@
     <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
     <div class="mirror-fields">
       <label class="field"><span>Upstream repository</span>
-        <input type="text" name="repo" placeholder="namespace/name" value="{{ fields.repo }}" maxlength="193" required>
+        <input type="text" name="repo" placeholder="namespace/name" value="{{ fields.repo }}" maxlength="193" required pattern="[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)?" title="Repository id, for example namespace/name or a single name">
       </label>
       <label class="field"><span>Repository type</span>
         <select name="type">
@@ -33,7 +35,7 @@
         </select>
       </label>
       <label class="field"><span>Local repository (optional)</span>
-        <input type="text" name="local" placeholder="Same as upstream" value="{{ fields.local }}" maxlength="193">
+        <input type="text" name="local" placeholder="Same as upstream" value="{{ fields.local }}" maxlength="193" pattern="[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)?" title="Repository id, for example namespace/name or a single name">
       </label>
       <label class="field"><span>Revisions (one per line)</span>
         <textarea name="revisions" rows="2" placeholder="Default branch only">{{ fields.revisions }}</textarea>

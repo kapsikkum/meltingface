@@ -12,12 +12,12 @@ use tokio::sync::SemaphorePermit;
 use tower_sessions::Session;
 
 use crate::routes::segment;
-use crate::views::{date, form, query, render, size, Context, WebError};
+use crate::views::{date, form, query, render, render_with_status, size, Context, WebError};
 use crate::WebState;
 
 const DRAFT_KEY: &str = "mirror_preview";
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Clone)]
 #[serde(default)]
 struct PlannerFields {
     repo: String,
@@ -88,6 +88,7 @@ struct NewMirror {
     endpoint: String,
     endpoints: Vec<String>,
     preview: Option<PreviewView>,
+    error: Option<String>,
 }
 
 struct PreviewView {
@@ -129,7 +130,38 @@ fn planner_page(
         endpoint,
         endpoints: mirror::planner_endpoints(hub).map(str::to_owned).collect(),
         preview,
+        error: None,
     })
+}
+
+fn planner_error(
+    state: &WebState,
+    ctx: Context,
+    fields: PlannerFields,
+    message: String,
+    status: StatusCode,
+) -> Result<Response, WebError> {
+    let hub = &state.app.hub;
+    let kind = fields.kind().unwrap_or(RepoType::Model);
+    let endpoint = fields
+        .endpoint
+        .as_deref()
+        .filter(|value| mirror::configured_endpoint(hub, value).is_ok())
+        .map(str::to_owned)
+        .or_else(|| mirror::planner_endpoints(hub).next().map(str::to_owned))
+        .unwrap_or_default();
+    render_with_status(
+        NewMirror {
+            ctx: ctx.titled("Plan a mirror"),
+            fields,
+            kind,
+            endpoint,
+            endpoints: mirror::planner_endpoints(hub).map(str::to_owned).collect(),
+            preview: None,
+            error: Some(message),
+        },
+        status,
+    )
 }
 
 pub(crate) fn new_form(
@@ -172,25 +204,61 @@ pub(crate) async fn preview(
     let input = form::<PreviewForm>(request).await?;
     ctx.check_csrf(&input.csrf)?;
     let fields = input.fields;
-    let endpoint = fields
-        .endpoint
-        .as_deref()
-        .ok_or_else(|| HfError::BadRequest("Choose a configured upstream endpoint.".into()))?;
+    let endpoint = match mirror::configured_endpoint(
+        &state.app.hub,
+        fields.endpoint.as_deref().unwrap_or_default(),
+    ) {
+        Ok(endpoint) => endpoint.to_owned(),
+        Err(err) => {
+            let status = err.status();
+            return planner_error(state, ctx, fields, err.message(), status);
+        }
+    };
+    let repo = match parse_repo(&fields.repo) {
+        Ok(repo) => repo,
+        Err(err) => {
+            let status = err.status();
+            return planner_error(state, ctx, fields, err.message(), status);
+        }
+    };
+    let kind = match fields.kind() {
+        Ok(kind) => kind,
+        Err(err) => {
+            let status = err.status();
+            return planner_error(state, ctx, fields, err.message(), status);
+        }
+    };
+    let local = if fields.local.trim().is_empty() {
+        None
+    } else {
+        match parse_repo(&fields.local) {
+            Ok(local) => Some(local),
+            Err(err) => {
+                let status = err.status();
+                return planner_error(state, ctx, fields, err.message(), status);
+            }
+        }
+    };
     let plan = PlannerRequest {
-        endpoint: mirror::configured_endpoint(&state.app.hub, endpoint)?.to_owned(),
-        repo: parse_repo(&fields.repo)?,
-        kind: fields.kind()?,
-        local: if fields.local.trim().is_empty() {
-            None
-        } else {
-            Some(parse_repo(&fields.local)?)
-        },
+        endpoint,
+        repo,
+        kind,
+        local,
         revisions: lines(&fields.revisions),
         include: lines(&fields.include),
         exclude: lines(&fields.exclude),
         omitted_paths: Default::default(),
     };
-    show_preview(state, ctx, session, plan, None).await
+    let fallback_ctx = ctx.clone();
+    match show_preview(state, ctx, session, plan, None).await {
+        Ok(response) => Ok(response),
+        Err(WebError(status, message))
+            if status == StatusCode::BAD_REQUEST || status == StatusCode::CONFLICT =>
+        {
+            planner_error(state, fallback_ctx, fields, message, status)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn show_preview(

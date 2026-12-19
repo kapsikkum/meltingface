@@ -11,6 +11,7 @@ use tower_sessions::Session;
 
 pub(crate) const CSRF_KEY: &str = "csrf";
 
+#[derive(Clone)]
 pub(crate) struct Context {
     pub title: String,
     pub actor: Actor,
@@ -116,6 +117,15 @@ impl IntoResponse for WebError {
 
 pub(crate) fn render(template: impl Template) -> Result<Response, WebError> {
     Ok(Html(template.render().map_err(WebError::internal)?).into_response())
+}
+
+pub(crate) fn render_with_status(
+    template: impl Template,
+    status: StatusCode,
+) -> Result<Response, WebError> {
+    let mut response = render(template)?;
+    *response.status_mut() = status;
+    Ok(response)
 }
 
 pub(crate) async fn form<T: DeserializeOwned>(request: Request) -> Result<T, WebError> {

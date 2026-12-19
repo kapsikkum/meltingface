@@ -7,12 +7,13 @@
 <section class="panel narrow-left">
   <h2>Visibility</h2>
   <p class="muted">Private repositories are visible only to their owner, organization members and collaborators.</p>
+  {% if let Some(error) = error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
   <form class="stack" method="post" action="{{ repo.base }}/settings">
     <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
     <fieldset class="field">
       <legend>Who can see this repository</legend>
-      <label class="radio"><input type="radio" name="visibility" value="public"{% if !repo.private %} checked{% endif %}> Public</label>
-      <label class="radio"><input type="radio" name="visibility" value="private"{% if repo.private %} checked{% endif %}> Private</label>
+      <label class="radio"><input type="radio" name="visibility" value="public"{% if visibility == "public" %} checked{% endif %}> Public</label>
+      <label class="radio"><input type="radio" name="visibility" value="private"{% if visibility == "private" %} checked{% endif %}> Private</label>
     </fieldset>
     <button class="btn btn-primary" type="submit">Save visibility</button>
   </form>
@@ -20,7 +21,6 @@
 
 <section class="panel narrow-left">
   <h2>Other settings</h2>
-  <p class="muted">Gated access lists, collaborators and repository rename or deletion are managed with the admin CLI for now.</p>
-  <pre class="code">melt admin repo --help</pre>
+  <p class="muted">Visibility is the only setting managed on this page. Gated access lists and collaborators have no management interface yet. Repository rename and deletion are available through the Hub API (<code class="mono">POST /api/repos/move</code>, <code class="mono">DELETE /api/repos/delete</code>), and repository settings can be changed with <code class="mono">PUT /api/models/&lt;id&gt;/settings</code> or under <code class="mono">/api/datasets/</code>. There is no <code class="mono">melt admin repo</code> CLI command.</p>
 </section>
 {% endblock %}
