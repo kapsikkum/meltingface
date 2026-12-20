@@ -651,3 +651,68 @@ keyboard use, long paths, light/dark contrast and narrow layouts. Preserve the b
 
 At each wave boundary run the integrated Rust tests, strict clippy, formatting and client
 matrix. Validate the final Nix package with isolated fixture data before deployment.
+
+## 16. Dataset viewer
+
+Add a read-only preview above the dataset card, including on repositories with no
+README. Pin navigation and preview requests to a resolved Git commit. Begin with
+locally available Parquet, real column types, and paginated rows. Group by config and
+split where repository metadata explicitly identifies them; otherwise offer file
+selection. Label counts by their scope (file or complete split), and do not report a
+partial mirror as an empty dataset.
+
+- Reuse repository read permissions and LFS claim checks before reading metadata or
+  rows. Serve private previews to authorized readers only; prevent shared cache reuse.
+- Read data through the configured blob store with bounded byte ranges, not upstream
+  URLs or browser-supplied paths to the host filesystem. Apply limits to footer size,
+  schema, decode memory, rows, cell sizes, response size, and concurrent work. Report
+  files that exceed a limit rather than attempting an unbounded decode.
+- Do not load dataset scripts or run arbitrary queries. Escape cell text. Distinguish
+  no supported data, missing mirrored files, unsupported schema/size, and read errors.
+- Gate release on real Parquet fixtures with multiple row groups, nonzero paging
+  offsets, two published revisions, escaped values, malformed/oversized inputs,
+  partial mirrors, and private access. Verify both local storage and the disposable
+  S3 fixture if remote blob storage is advertised as supported.
+
+After Parquet paging is verified, add bounded CSV and JSONL previews. Evaluate
+background conversion, media, search, filters, and aggregates separately. Use only
+measured data in the stats sidebar; unknown values should remain absent.
+
+## 17. Repository settings
+
+Use the Hugging Face settings reference for information hierarchy on both models and
+datasets. Show current visibility and who can access the repository under local policy.
+Make mirror-controlled settings read-only and explain why.
+
+- Report Git bytes separately from repository-attributed large-file bytes, with
+  explicit units and scope. Do not present deduplicated or S3-backed usage as a
+  physical per-repository disk footprint. Link to a paginated large-file inventory.
+- Expose rename and transfer through the existing service authorization and quota
+  checks. Show the new canonical URL and `git remote set-url` after success. Promise
+  old-URL redirects only once browser, Hub API, and Git redirect behavior is tested.
+- Expose deletion only in a separate danger section. Require the full repository ID in
+  the confirmation, recheck permissions on POST, protect the request with CSRF, and
+  use the existing audited operation. Do not offer deletion for read-only mirrors.
+- Describe actual Xet upload/read capability, not a decorative per-repo switch. Show
+  downloads only after a production counter exists and the semantics are documented.
+- Treat gated requests and approvals, collaborators, community contributions, webhooks,
+  trusted publishers, and DOI as separate features. Do not render inert settings. Do
+  not require users to disclose email just to mirror Hugging Face's interface.
+
+## 18. Models and datasets catalogs
+
+Give Models and Datasets their own top-bar destinations and browse pages. Follow the
+Hugging Face reference: a filter rail, a compact results toolbar, and a two-column card
+grid that becomes one column on narrow screens. Keep filters, sort, and page in the
+URL. Reuse existing local discovery rules; any explicit upstream matches remain a
+separate, clearly labeled list.
+
+- Start with name search, recently updated and name sort, and filters backed by stored
+  card metadata (such as task, library, tags, and license where available). Compute
+  totals and facets over the same authorized result scope as pagination. Never count
+  private repositories the viewer cannot see.
+- Cards include the repository name, meaningful metadata, and update date. Show a
+  viewer badge only if a usable preview exists. Format, row count, parameter count,
+  likes, and downloads appear only when known; no fake trending or hardware filters.
+- Verify route compatibility with existing repository URLs, filter combinations,
+  empty states, pagination, private visibility, and keyboard use on mobile.
