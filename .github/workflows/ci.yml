@@ -1,0 +1,347 @@
+name: ci
+
+# Pull-request and main-branch checks for the Rust workspace and container image.
+#
+# - `fmt`, `clippy`, and `test` are the required source checks.
+# - `image` builds the root Dockerfile for Linux amd64, runs the container
+#   contract and lifecycle smoke test, and saves the exact tested image.
+# - `publish` loads that exact image and pushes it to GHCR as the immutable
+#   commit SHA and `:main`, only for pushes to the canonical repository's main
+#   branch. It never runs for pull requests and uses no repository secrets.
+#
+# Publishing depends only on the jobs in this workflow. It does not wait for
+# `.github/workflows/compat.yml`, which remains an independent compatibility
+# gate with its own push/pull_request triggers and seven mandatory Hub legs.
+#
+# The Rust version is the verified toolchain for the current Cargo.lock
+# (Rust 1.99.1). Keep `.github/workflows/compat.yml` on the same version.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.99.1"
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: install Rust 1.99.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --no-self-update
+          rustup default "$RUST_VERSION"
+          rustc --version
+          cargo --version
+
+      - name: check formatting
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: strict clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: install Rust 1.99.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --no-self-update
+          rustup default "$RUST_VERSION"
+          rustc --version
+          cargo --version
+
+      - name: install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            libsqlite3-dev \
+            pkg-config
+
+      - name: cache cargo artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ env.RUST_VERSION }}-clippy-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ env.RUST_VERSION }}-clippy-
+
+      - name: clippy (warnings are errors)
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  test:
+    name: workspace tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: install Rust 1.99.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION"
+          rustc --version
+          cargo --version
+
+      - name: install build and test dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            git-lfs \
+            libsqlite3-dev \
+            pkg-config
+
+      - name: cache cargo artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ env.RUST_VERSION }}-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ env.RUST_VERSION }}-test-
+
+      - name: run the full workspace test suite
+        run: cargo test --workspace --locked
+
+  image:
+    name: container build + smoke
+    needs: [fmt, clippy, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      LOCAL_IMAGE: meltingface:ci
+      CONTAINER_NAME: melt-smoke
+      DATA_VOLUME: melt-smoke-data
+      HOST_PORT: "18080"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Dockerfile contract (owned by the Docker change):
+      # - build from the repository root and support Linux amd64;
+      # - ENTRYPOINT is melt (or an absolute path ending in /melt);
+      # - default CMD serves /data on 0.0.0.0:8080;
+      # - runtime is non-root, /data is writable by that user, and git-lfs,
+      #   id, sh, and melt are on PATH;
+      # - OCI source/revision labels are supplied here explicitly.
+      - name: build Linux amd64 image
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f Dockerfile
+          export DOCKER_BUILDKIT=1
+          docker build \
+            --platform linux/amd64 \
+            --file Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "$LOCAL_IMAGE" \
+            .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$LOCAL_IMAGE")" = "linux/amd64"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.source"}}' "$LOCAL_IMAGE")" = "https://github.com/${GITHUB_REPOSITORY}"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$LOCAL_IMAGE")" = "${GITHUB_SHA}"
+
+      - name: smoke test container contract and lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cleanup() {
+            docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+            docker volume rm "$DATA_VOLUME" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker volume rm "$DATA_VOLUME" >/dev/null 2>&1 || true
+          docker volume create "$DATA_VOLUME" >/dev/null
+
+          entrypoint="$(docker image inspect --format '{{json .Config.Entrypoint}}' "$LOCAL_IMAGE")"
+          printf '%s\n' "$entrypoint" | grep -Eq '^\["melt"\]$|^\["/[^"]*/melt"\]$'
+          docker run --rm "$LOCAL_IMAGE" --version | grep -F 'melt ' >/dev/null
+
+          user="$(docker image inspect --format '{{.Config.User}}' "$LOCAL_IMAGE")"
+          test -n "$user"
+          case "$user" in
+            root|root:*|0|0:*)
+              echo "container image must run as a non-root user" >&2
+              exit 1
+              ;;
+          esac
+          test "$(docker run --rm --entrypoint id "$LOCAL_IMAGE" -u)" != "0"
+
+          docker run --rm --entrypoint git-lfs "$LOCAL_IMAGE" version
+          docker run --rm --entrypoint sh "$LOCAL_IMAGE" -c 'test -d /data && test -w /data'
+
+          docker run --rm --volume "${DATA_VOLUME}:/data" "$LOCAL_IMAGE" \
+            admin user add --data-dir /data --username smoke --password smoke-password --admin
+          users="$(docker run --rm --volume "${DATA_VOLUME}:/data" "$LOCAL_IMAGE" \
+            admin user list --data-dir /data)"
+          grep -F 'smoke' <<<"$users" >/dev/null
+          grep -F '[admin]' <<<"$users" >/dev/null
+
+          token="$(docker run --rm --volume "${DATA_VOLUME}:/data" "$LOCAL_IMAGE" \
+            admin token create --data-dir /data --username smoke --name smoke --scope write)"
+          grep -Eq '^melt_[A-Za-z0-9]+$' <<<"$token"
+          echo "::add-mask::${token}"
+
+          wait_healthy() {
+            local attempt code body running
+            for attempt in $(seq 1 60); do
+              running="$(docker inspect --format '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+              if [ "$running" != "true" ]; then
+                echo "container exited before becoming healthy" >&2
+                docker logs "$CONTAINER_NAME" >&2 || true
+                return 1
+              fi
+              code="$(curl -sS --max-time 2 -o "$RUNNER_TEMP/healthz.body" \
+                -w '%{http_code}' "http://127.0.0.1:${HOST_PORT}/healthz" || true)"
+              body="$(cat "$RUNNER_TEMP/healthz.body" 2>/dev/null || true)"
+              if [ "$code" = "200" ] && [ "$body" = "ok" ]; then
+                return 0
+              fi
+              sleep 2
+            done
+            echo "server did not become healthy" >&2
+            docker logs "$CONTAINER_NAME" >&2 || true
+            return 1
+          }
+
+          check_identity() {
+            local who
+            who="$(curl -fsS -H "Authorization: Bearer ${token}" \
+              "http://127.0.0.1:${HOST_PORT}/api/whoami-v2")"
+            grep -Eq '"name"[[:space:]]*:[[:space:]]*"smoke"' <<<"$who"
+            grep -Eq '"isAdmin"[[:space:]]*:[[:space:]]*true' <<<"$who"
+          }
+
+          # No command arguments: the image must default to serving /data on 8080.
+          docker run --detach --name "$CONTAINER_NAME" \
+            --volume "${DATA_VOLUME}:/data" \
+            --publish "127.0.0.1:${HOST_PORT}:8080" \
+            "$LOCAL_IMAGE" >/dev/null
+          wait_healthy
+          check_identity
+
+          # Restarting the server process keeps the admin and persisted state.
+          docker restart "$CONTAINER_NAME" >/dev/null
+          wait_healthy
+          check_identity
+
+          # Recreating the container with the same named volume also keeps it.
+          docker rm -f "$CONTAINER_NAME" >/dev/null
+          docker run --detach --name "$CONTAINER_NAME" \
+            --volume "${DATA_VOLUME}:/data" \
+            --publish "127.0.0.1:${HOST_PORT}:8080" \
+            "$LOCAL_IMAGE" >/dev/null
+          wait_healthy
+          check_identity
+
+      - name: save the exact smoke-tested image
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/image"
+          image_id="$(docker image inspect --format '{{.Id}}' "$LOCAL_IMAGE")"
+          printf '%s\n' "$image_id" > "$RUNNER_TEMP/image/image.id"
+          docker save --output "$RUNNER_TEMP/image/image.tar" "$LOCAL_IMAGE"
+          cd "$RUNNER_TEMP/image"
+          sha256sum image.tar > image.tar.sha256
+
+      - name: upload the smoke-tested image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: melt-image-linux-amd64
+          path: ${{ runner.temp }}/image/
+          if-no-files-found: error
+          retention-days: 2
+
+  publish:
+    name: publish image to GHCR
+    needs: [fmt, clippy, test, image]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'kapsikkum/meltingface'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GHCR_IMAGE: ghcr.io/kapsikkum/meltingface
+      LOCAL_IMAGE: meltingface:ci
+    steps:
+      - name: download the smoke-tested image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: melt-image-linux-amd64
+          path: ${{ runner.temp }}/image
+
+      - name: load and verify the exact smoke-tested image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/image"
+          sha256sum --check image.tar.sha256
+          docker load --input image.tar
+          expected_id="$(cat image.id)"
+          actual_id="$(docker image inspect --format '{{.Id}}' "$LOCAL_IMAGE")"
+          test "$actual_id" = "$expected_id"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$expected_id")" = "linux/amd64"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.source"}}' "$expected_id")" = "https://github.com/${GITHUB_REPOSITORY}"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$expected_id")" = "${GITHUB_SHA}"
+
+      - name: log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: publish immutable commit SHA and main tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          image_id="$(docker image inspect --format '{{.Id}}' "$LOCAL_IMAGE")"
+          docker tag "$image_id" "${GHCR_IMAGE}:${GITHUB_SHA}"
+          docker tag "$image_id" "${GHCR_IMAGE}:main"
+          docker push "${GHCR_IMAGE}:${GITHUB_SHA}"
+          docker push "${GHCR_IMAGE}:main"

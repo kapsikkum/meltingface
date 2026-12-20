@@ -36,7 +36,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: install Rust 1.99.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Verified toolchain for the current Cargo.lock; keep in sync with ci.yml.
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          rustup default 1.99.1
+          rustc --version
+          cargo --version
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -44,8 +52,13 @@ jobs:
 
       - name: install build dependencies
         run: |
+          set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libsqlite3-dev
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            libsqlite3-dev \
+            pkg-config
 
       - name: build the server binary
         # Cargo, not `nix build`: the artifact must run on the plain runner used
