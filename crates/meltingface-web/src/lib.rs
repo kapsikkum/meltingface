@@ -8,6 +8,7 @@ mod discovery;
 mod jobs;
 mod mirrors;
 mod overview;
+mod profile;
 mod repos;
 mod routes;
 mod views;
@@ -199,7 +200,12 @@ async fn dispatch(
         Page::Home => browse::home(&state, ctx).await,
         Page::Search => browse::search(&state, ctx, request).await,
         Page::Catalog(kind) => catalog::page(&state, ctx, *kind, request).await,
-        Page::Profile(name) => browse::profile(&state, ctx, name, request).await,
+        Page::Profile(name, tab) => profile::page(&state, ctx, name, *tab, request).await,
+        Page::ProfileSettings => profile::own_edit(&state, ctx, request).await,
+        Page::Follow(name) | Page::Unfollow(name) => {
+            let following = matches!(page.as_ref(), Page::Follow(_));
+            profile::set_following(&state, ctx, name, following, request).await
+        }
         Page::Login if !post => account::login_form(ctx, &session).await,
         Page::Login => account::login(&state, ctx, session, request).await,
         Page::Logout => account::logout(ctx, session, request).await,

@@ -204,6 +204,11 @@ mod tests {
             is_admin: true,
             disabled: false,
             created_at: 0,
+            display_name: None,
+            bio: None,
+            website: None,
+            location: None,
+            readme: String::new(),
         }
     }
 

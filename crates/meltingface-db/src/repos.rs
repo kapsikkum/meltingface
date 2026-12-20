@@ -262,6 +262,77 @@ impl RepoFilter {
     }
 }
 
+/// Append search, visibility, type, author and tag clauses shared by repo
+/// listings and profile counts.
+fn push_repo_filter_clauses(
+    qb: &mut QueryBuilder<'_, Sqlite>,
+    viewer: RepoViewer,
+    filter: &RepoFilter,
+    match_query: Option<&str>,
+    readable_ids_only: bool,
+) {
+    if let Some(query) = match_query {
+        let query = if readable_ids_only {
+            format!("full_id : ({query})")
+        } else {
+            query.to_owned()
+        };
+        qb.push(" AND repos_fts MATCH ").push_bind(query);
+    }
+
+    if !viewer.is_admin {
+        qb.push(" AND r.disabled = 0");
+    }
+
+    // HF lists public gated metadata. Readable-ID search requires the
+    // explicit grant used by the shared read authorization gate, before LIMIT.
+    if !viewer.is_admin {
+        qb.push(" AND (r.private = 0");
+        if readable_ids_only {
+            qb.push(" AND r.gated = 0");
+        }
+        if let Some(user_id) = viewer.user_id {
+            qb.push(
+                r#" OR EXISTS (SELECT 1 FROM namespaces vns
+                           WHERE vns.name = r.namespace AND vns.kind = 'user'
+                             AND vns.owner_id = "#,
+            )
+            .push_bind(user_id)
+            .push(")");
+            qb.push(
+                " OR EXISTS (SELECT 1 FROM repo_collaborators vc WHERE vc.repo_id = r.id AND vc.user_id = ",
+            )
+            .push_bind(user_id)
+            .push(")");
+            qb.push(
+                r#" OR EXISTS (SELECT 1 FROM org_members vom
+                           JOIN namespaces vons
+                             ON vons.kind = 'org' AND vons.owner_id = vom.org_id
+                           WHERE vons.name = r.namespace AND vom.user_id = "#,
+            )
+            .push_bind(user_id)
+            .push(")");
+        }
+        qb.push(")");
+    }
+
+    if let Some(repo_type) = filter.repo_type {
+        qb.push(" AND r.\"type\" = ")
+            .push_bind(repo_type.as_str().to_owned());
+    }
+    if let Some(author) = &filter.author {
+        // The namespace column and its index both use NOCASE collation.
+        qb.push(" AND r.namespace = ").push_bind(author.clone());
+    }
+    for tag in &filter.tags {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM json_each(r.tags) WHERE lower(json_each.value) = lower(",
+        )
+        .push_bind(tag.clone())
+        .push("))");
+    }
+}
+
 impl Db {
     /// Insert a repo; [`DbError::Conflict`] when the id already exists.
     pub async fn create_repo(&self, new: &NewRepo) -> Result<Repo> {
@@ -409,66 +480,13 @@ impl Db {
         }
 
         qb.push(" WHERE 1 = 1");
-
-        if let Some(query) = match_query {
-            let query = if readable_ids_only {
-                format!("full_id : ({query})")
-            } else {
-                query
-            };
-            qb.push(" AND repos_fts MATCH ").push_bind(query);
-        }
-
-        if !viewer.is_admin {
-            qb.push(" AND r.disabled = 0");
-        }
-
-        // HF lists public gated metadata. Readable-ID search requires the
-        // explicit grant used by the shared read authorization gate, before LIMIT.
-        if !viewer.is_admin {
-            qb.push(" AND (r.private = 0");
-            if readable_ids_only {
-                qb.push(" AND r.gated = 0");
-            }
-            if let Some(user_id) = viewer.user_id {
-                qb.push(
-                    r#" OR EXISTS (SELECT 1 FROM namespaces vns
-                               WHERE vns.name = r.namespace AND vns.kind = 'user'
-                                 AND vns.owner_id = "#,
-                )
-                .push_bind(user_id)
-                .push(")");
-                qb.push(
-                " OR EXISTS (SELECT 1 FROM repo_collaborators vc WHERE vc.repo_id = r.id AND vc.user_id = ",
-            )
-            .push_bind(user_id)
-            .push(")");
-                qb.push(
-                    r#" OR EXISTS (SELECT 1 FROM org_members vom
-                               JOIN namespaces vons
-                                 ON vons.kind = 'org' AND vons.owner_id = vom.org_id
-                               WHERE vons.name = r.namespace AND vom.user_id = "#,
-                )
-                .push_bind(user_id)
-                .push(")");
-            }
-            qb.push(")");
-        }
-
-        if let Some(repo_type) = filter.repo_type {
-            qb.push(" AND r.\"type\" = ")
-                .push_bind(repo_type.as_str().to_owned());
-        }
-        if let Some(author) = &filter.author {
-            qb.push(" AND lower(r.namespace) = lower(")
-                .push_bind(author.clone())
-                .push(")");
-        }
-        for tag in &filter.tags {
-            qb.push(" AND EXISTS (SELECT 1 FROM json_each(r.tags) WHERE lower(json_each.value) = lower(")
-                .push_bind(tag.clone())
-                .push("))");
-        }
+        push_repo_filter_clauses(
+            &mut qb,
+            viewer,
+            filter,
+            match_query.as_deref(),
+            readable_ids_only,
+        );
 
         // Each key is (expression, natural-descending?). `ascending` flips every key,
         // except that bm25 is lower-is-better so its natural direction is ASC.
@@ -505,6 +523,29 @@ impl Db {
             .fetch_all(self.read_pool())
             .await?;
         Ok(repos)
+    }
+
+    /// Count visible repos matching `filter` for `viewer`.
+    ///
+    /// Uses the same visibility and classification clauses as [`Db::list_repos`]
+    /// so profile section counts cannot diverge from listed cards.
+    pub async fn count_repos_visible(
+        &self,
+        viewer: RepoViewer,
+        filter: &RepoFilter,
+    ) -> Result<i64> {
+        let mut qb = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM repos r");
+        let match_query = filter.search.as_deref().and_then(escape_fts_query);
+        if match_query.is_some() {
+            qb.push(" JOIN repos_fts ON repos_fts.repo_id = r.id");
+        }
+        qb.push(" WHERE 1 = 1");
+        push_repo_filter_clauses(&mut qb, viewer, filter, match_query.as_deref(), false);
+        let row = qb
+            .build_query_as::<(i64,)>()
+            .fetch_one(self.read_pool())
+            .await?;
+        Ok(row.0)
     }
 
     /// Change visibility flags; `None` leaves a flag untouched.
