@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% import "partials/ui.html" as ui %}
+{% block title %}{{ repo.id }} · Large files · Settings · meltingface{% endblock %}
+{% block content %}
+{% call ui::repo_header(repo) %}
+<div class="settings-page">
+<section class="panel settings-section" aria-labelledby="settings-files">
+  <div class="settings-section-head">
+    <div>
+      <h2 id="settings-files">Large-file inventory</h2>
+      <p class="muted">Indexed LFS objects attributed to this repository. <a href="{{ repo.base }}/settings">Back to settings</a>.</p>
+    </div>
+    <span class="muted">{{ total }} unique objects · {{ total_bytes }}</span>
+  </div>
+  <p class="muted small">{{ total_bytes_exact }} indexed bytes. This is database index attribution for shared content-addressed objects, not measured physical disk use. Does not include Git objects, Xet CAS or staging storage.</p>
+  {% if files.is_empty() %}
+  <p class="empty">No indexed large files on this page.</p>
+  {% else %}
+  <div class="tbl-wrap" tabindex="0" role="region" aria-label="Large-file inventory">
+    <table class="tbl settings-files-table">
+      <thead><tr><th scope="col">SHA-256 OID</th><th scope="col" class="num">Size</th><th scope="col">Index state</th><th scope="col">First indexed</th></tr></thead>
+      <tbody>
+      {% for file in files %}
+      <tr>
+        <td><code class="mono settings-oid">{{ file.oid }}</code></td>
+        <td class="num">{{ file.bytes }}<div class="muted small">{{ file.bytes_exact }} bytes</div></td>
+        <td>{% if file.verified %}<span class="pill pill-lfs">Verified</span>{% else %}<span class="pill pill-warn">Not verified</span>{% endif %}</td>
+        <td class="muted">{{ file.indexed }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% call ui::pager_nav(pager) %}
+</div>
+{% endblock %}

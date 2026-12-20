@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Repository deleted · meltingface{% endblock %}
+{% block content %}
+<div class="settings-page">
+<div class="page-head">
+  <div>
+    <h1>Repository deleted</h1>
+    <p class="lede"><strong class="mono">{{ repo_id }}</strong> has been deleted.</p>
+  </div>
+</div>
+<section class="panel settings-section">
+  <p>The repository row and its Git repository directory were removed. Shared large-file payloads remain content-addressed and are reclaimed only by normal garbage collection.</p>
+  <div class="row"><a class="btn btn-primary" href="/">Back to repositories</a></div>
+</section>
+</div>
+{% endblock %}

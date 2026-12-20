@@ -27,7 +27,62 @@ pub struct LfsObject {
     pub verified_at: Option<i64>,
 }
 
+/// Unique indexed large-file objects attributed to one repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct RepoLfsUsage {
+    /// Number of distinct indexed LFS objects referenced by the repository.
+    pub object_count: i64,
+    /// Sum of indexed sizes for those distinct objects.
+    pub total_bytes: i64,
+}
+
 impl Db {
+    /// Unique indexed LFS bytes and object count attributed to a repository.
+    ///
+    /// Counts distinct `repo_lfs_refs` rows joined to `lfs_objects`; shared
+    /// storage is attributed to every repository that references an object.
+    pub async fn repo_lfs_usage(&self, repo_id: &str) -> Result<RepoLfsUsage> {
+        let usage = sqlx::query_as::<_, RepoLfsUsage>(
+            r#"SELECT COUNT(*) AS object_count, COALESCE(SUM(o.size), 0) AS total_bytes
+               FROM repo_lfs_refs f
+               JOIN lfs_objects o ON o.oid = f.oid
+               WHERE f.repo_id = ?"#,
+        )
+        .bind(repo_id)
+        .fetch_one(self.read_pool())
+        .await?;
+        Ok(usage)
+    }
+
+    /// One bounded page of a repository's indexed LFS objects, ordered by oid.
+    pub async fn repo_lfs_inventory(
+        &self,
+        repo_id: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<LfsObject>, i64)> {
+        let mut tx = self.read_pool().begin().await?;
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repo_lfs_refs WHERE repo_id = ?")
+            .bind(repo_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let objects = sqlx::query_as::<_, LfsObject>(
+            r#"SELECT o.oid, o.size, o.created_at, o.verified_at
+               FROM lfs_objects o
+               JOIN repo_lfs_refs f ON f.oid = o.oid
+               WHERE f.repo_id = ?
+               ORDER BY o.oid
+               LIMIT ? OFFSET ?"#,
+        )
+        .bind(repo_id)
+        .bind(limit.clamp(1, 200))
+        .bind(offset.max(0))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((objects, total))
+    }
+
     /// Record an object, refreshing its size if it already exists.
     ///
     /// An existing row keeps its original `created_at` (the GC grace period

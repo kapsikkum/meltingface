@@ -397,20 +397,6 @@ pub(crate) async fn new_form(state: &WebState, ctx: Context) -> Result<Response,
     })
 }
 
-#[derive(Deserialize)]
-pub(crate) struct VisibilityForm {
-    #[serde(default)]
-    pub csrf: String,
-    #[serde(default)]
-    pub visibility: String,
-}
-
-impl VisibilityForm {
-    pub fn private(&self) -> Option<bool> {
-        parse_visibility(&self.visibility)
-    }
-}
-
 fn parse_visibility(value: &str) -> Option<bool> {
     match value {
         "public" => Some(false),

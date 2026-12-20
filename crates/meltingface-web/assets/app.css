@@ -917,3 +917,50 @@ a.file:hover { color: var(--accent); }
 .profile-user-bio { margin: .2rem 0 0; overflow-wrap: anywhere; }
 .profile-edit { max-width: 42rem; }
 .profile-readme-input { min-height: 16rem; font-family: var(--mono); font-size: .875rem; }
+
+/* Repository settings */
+
+.settings-page { display: grid; gap: 1.25rem; max-width: 64rem; }
+.settings-page .panel { margin-bottom: 0; }
+.settings-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: .75rem 1rem;
+  flex-wrap: wrap;
+  margin-bottom: .85rem;
+}
+.settings-section-head h2 { margin: 0 0 .2rem; }
+.settings-section-head p { margin: 0; max-width: 68ch; }
+.settings-status { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: .85rem;
+  margin-bottom: .75rem;
+}
+.settings-stat {
+  display: flex;
+  flex-direction: column;
+  gap: .25rem;
+  padding: .8rem .9rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel-alt);
+}
+.settings-stat-label { color: var(--muted); font-size: .8125rem; font-weight: 600; }
+.settings-stat-value { font-size: 1.25rem; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.settings-stat p { margin: .25rem 0 0; }
+.settings-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: .75rem 1rem;
+  align-items: end;
+}
+.settings-form-grid .btn { justify-self: start; }
+.settings-danger { border-color: var(--danger); }
+.settings-danger .settings-section-head h2 { color: var(--danger); }
+.btn-danger { background: var(--danger); border-color: var(--danger); color: var(--bg); }
+.btn-danger:hover { border-color: var(--danger); color: var(--bg); filter: brightness(1.06); }
+.settings-oid { overflow-wrap: anywhere; word-break: break-all; }
+.settings-files-table { min-width: 42rem; }

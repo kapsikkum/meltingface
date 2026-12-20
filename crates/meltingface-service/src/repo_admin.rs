@@ -166,10 +166,35 @@ impl Hub {
         repo_type: RepoType,
         id: &RepoId,
     ) -> Result<Repo, HfError> {
+        self.delete_repo_inner(actor, repo_type, id, None).await
+    }
+
+    /// Delete a repo only when `id` still names the expected repository UUID.
+    ///
+    /// The UUID is rechecked after taking the repository's push lock so a
+    /// stale form can never delete a same-name repository recreated later.
+    pub async fn delete_repo_for_checked(
+        &self,
+        actor: &Actor,
+        repo_type: RepoType,
+        id: &RepoId,
+        expected_id: &str,
+    ) -> Result<Repo, HfError> {
+        self.delete_repo_inner(actor, repo_type, id, Some(expected_id))
+            .await
+    }
+
+    async fn delete_repo_inner(
+        &self,
+        actor: &Actor,
+        repo_type: RepoType,
+        id: &RepoId,
+        expected_id: Option<&str>,
+    ) -> Result<Repo, HfError> {
         let requested = self.require_repo(actor, repo_type, id).await?;
         let _guard = self.lock_push(&requested.id).await;
         let repo = self.require_repo(actor, repo_type, id).await?;
-        if repo.id != requested.id {
+        if repo.id != requested.id || expected_id.is_some_and(|expected| repo.id != expected) {
             return Err(HfError::Conflict("Repository changed; retry".into()));
         }
         self.authorize(actor, &repo, Action::Admin).await?;
@@ -195,10 +220,37 @@ impl Hub {
         from: &RepoId,
         to: &RepoId,
     ) -> Result<Repo, HfError> {
+        self.move_repo_inner(actor, repo_type, from, to, None).await
+    }
+
+    /// Rename/move a repo only when `from` still names the expected UUID.
+    ///
+    /// The UUID is rechecked after taking the push lock, so a stale form cannot
+    /// move a same-name repository that was recreated after the page loaded.
+    pub async fn move_repo_for_checked(
+        &self,
+        actor: &Actor,
+        repo_type: RepoType,
+        from: &RepoId,
+        to: &RepoId,
+        expected_id: &str,
+    ) -> Result<Repo, HfError> {
+        self.move_repo_inner(actor, repo_type, from, to, Some(expected_id))
+            .await
+    }
+
+    async fn move_repo_inner(
+        &self,
+        actor: &Actor,
+        repo_type: RepoType,
+        from: &RepoId,
+        to: &RepoId,
+        expected_id: Option<&str>,
+    ) -> Result<Repo, HfError> {
         let requested = self.require_repo(actor, repo_type, from).await?;
         let _guard = self.lock_push(&requested.id).await;
         let repo = self.require_repo(actor, repo_type, from).await?;
-        if repo.id != requested.id {
+        if repo.id != requested.id || expected_id.is_some_and(|expected| repo.id != expected) {
             return Err(HfError::Conflict("Repository changed; retry".into()));
         }
         self.authorize(actor, &repo, Action::Admin).await?;
@@ -238,6 +290,40 @@ impl Hub {
         )
         .await;
         Ok(moved)
+    }
+
+    /// Apply the web visibility form with the same admin check, CSRF-bound
+    /// repository UUID and audit trail as the API settings endpoint.
+    pub async fn set_visibility_for_checked(
+        &self,
+        actor: &Actor,
+        repo_type: RepoType,
+        id: &RepoId,
+        expected_id: Option<&str>,
+        private: bool,
+    ) -> Result<Repo, HfError> {
+        let requested = self.require_repo(actor, repo_type, id).await?;
+        let _guard = self.lock_push(&requested.id).await;
+        let repo = self.require_repo(actor, repo_type, id).await?;
+        if repo.id != requested.id || expected_id.is_some_and(|expected| repo.id != expected) {
+            return Err(HfError::Conflict("Repository changed; retry".into()));
+        }
+        self.authorize(actor, &repo, Action::Admin).await?;
+        ensure_writable(&repo)?;
+        let updated = self
+            .db
+            .update_repo_settings(&repo.id, Some(private), None, None)
+            .await
+            .map_err(db_error)?;
+        self.audit(
+            actor,
+            "repo.settings",
+            repo_type,
+            id,
+            Some(serde_json::json!({ "private": private }).to_string()),
+        )
+        .await;
+        Ok(updated)
     }
 
     /// Apply `PUT /api/{t}/{repo}/settings`.

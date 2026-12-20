@@ -10,6 +10,7 @@ mod overview;
 mod profile;
 mod repos;
 mod routes;
+mod settings;
 mod views;
 mod watches;
 

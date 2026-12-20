@@ -2,22 +2,20 @@ use std::collections::HashSet;
 
 use askama::Template;
 use axum::extract::Request;
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use meltingface_auth::Action;
 use meltingface_core::{HfError, RepoId, RepoType};
 use meltingface_db::Repo;
 use meltingface_git::{CommitInfo, EntryKind, FileChange, GitRepo, Refs, TreeEntry};
-use meltingface_service::{db_error, ensure_writable, Hub};
+use meltingface_service::{db_error, Hub};
 use meltingface_store::{BlobReader, LfsPointer, Oid, StoreError};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
-use crate::account::VisibilityForm;
 use crate::browse::{PageQuery, Pager, PER_PAGE};
 use crate::cards::render_card;
 use crate::routes::{file_url, repo_url, segment, transport_url, RepoPage};
-use crate::views::{date, form, query, render, render_with_status, size, Context, WebError};
+use crate::views::{date, query, render, size, Context, WebError};
 use crate::WebState;
 
 const CARD_CAP: usize = 512 * 1024;
@@ -25,24 +23,24 @@ const PREVIEW_CAP: usize = 256 * 1024;
 const TREE_PAGE_SIZE: usize = 200;
 const CHANGES_CAP: usize = 500;
 
-struct Header {
-    name: String,
-    owner: Option<String>,
-    id: String,
-    kind: &'static str,
-    base: String,
-    transport: String,
-    files: String,
-    commits: String,
-    private: bool,
-    gated: bool,
-    disabled: bool,
-    can_admin: bool,
-    tab: &'static str,
+pub(crate) struct Header {
+    pub(crate) name: String,
+    pub(crate) owner: Option<String>,
+    pub(crate) id: String,
+    pub(crate) kind: &'static str,
+    pub(crate) base: String,
+    pub(crate) transport: String,
+    pub(crate) files: String,
+    pub(crate) commits: String,
+    pub(crate) private: bool,
+    pub(crate) gated: bool,
+    pub(crate) disabled: bool,
+    pub(crate) can_admin: bool,
+    pub(crate) tab: &'static str,
 }
 
 impl Header {
-    fn new(repo: &Repo, tab: &RepoPage, can_admin: bool) -> Self {
+    pub(crate) fn new(repo: &Repo, tab: &RepoPage, can_admin: bool) -> Self {
         let base = repo_url(repo);
         let rev = match tab {
             RepoPage::Tree(rev, _) | RepoPage::Blob(rev, _) | RepoPage::Commits(rev) => rev,
@@ -70,7 +68,7 @@ impl Header {
                 RepoPage::Tree(..) | RepoPage::Blob(..) => "files",
                 RepoPage::Commit(_) | RepoPage::Commits(_) => "commits",
                 RepoPage::Refs => "refs",
-                RepoPage::Settings => "settings",
+                RepoPage::Settings | RepoPage::SettingsFiles => "settings",
             },
         }
     }
@@ -101,29 +99,15 @@ pub(crate) async fn page(
     };
     let repo = Header::new(&row, tab, can_admin);
     let ctx = ctx.titled(&repo.id);
-    if matches!(tab, RepoPage::Settings) {
+    if matches!(tab, RepoPage::Settings | RepoPage::SettingsFiles) {
         if !can_admin {
             return Err(HfError::Forbidden.into());
         }
-        let mut settings = Settings {
-            ctx,
-            repo,
-            mirrored: row.mirror_id.is_some(),
-            error: None,
+        return match tab {
+            RepoPage::Settings => crate::settings::page(state, ctx, repo, &row, request).await,
+            RepoPage::SettingsFiles => crate::settings::files(state, ctx, repo, &row, request).await,
+            _ => unreachable!("settings tab handled above"),
         };
-        if request.method() == axum::http::Method::POST {
-            let input = form::<VisibilityForm>(request).await?;
-            settings.ctx.check_csrf(&input.csrf)?;
-            ensure_writable(&row)?;
-            let Some(private) = input.private() else {
-                settings.error = Some("Choose public or private visibility.");
-                return render_with_status(settings, StatusCode::BAD_REQUEST);
-            };
-            hub.set_visibility(&settings.ctx.actor, &row, private)
-                .await?;
-            return Ok(Redirect::to(&format!("{}/settings", settings.repo.base)).into_response());
-        }
-        return render(settings);
     }
     let git = hub.open_git(&row)?;
     match tab {
@@ -133,7 +117,9 @@ pub(crate) async fn page(
         RepoPage::Commits(rev) => commits(ctx, repo, &row, &git, rev, request).await,
         RepoPage::Commit(sha) => commit(ctx, repo, &git, sha).await,
         RepoPage::Refs => refs(ctx, repo, &git).await,
-        RepoPage::Settings => unreachable!("handled before opening Git"),
+        RepoPage::Settings | RepoPage::SettingsFiles => {
+            unreachable!("handled before opening Git")
+        }
     }
 }
 
@@ -278,7 +264,7 @@ fn json_string(s: &str) -> String {
     serde_json::Value::String(s.to_owned()).to_string()
 }
 
-fn shell_word(s: &str) -> String {
+pub(crate) fn shell_word(s: &str) -> String {
     if !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._:/@%".contains(&b))
@@ -845,13 +831,4 @@ async fn refs(ctx: Context, repo: Header, git: &GitRepo) -> Result<Response, Web
         branches,
         tags,
     })
-}
-
-#[derive(Template)]
-#[template(path = "repo-settings.html")]
-struct Settings {
-    ctx: Context,
-    repo: Header,
-    mirrored: bool,
-    error: Option<&'static str>,
 }
