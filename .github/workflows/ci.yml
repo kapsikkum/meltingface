@@ -9,9 +9,7 @@ name: ci
 #   commit SHA and `:main`, only for pushes to the canonical repository's main
 #   branch. It never runs for pull requests and uses no repository secrets.
 #
-# Publishing depends only on the jobs in this workflow. It does not wait for
-# `.github/workflows/compat.yml`, which remains an independent compatibility
-# gate with its own push/pull_request triggers and seven mandatory Hub legs.
+# Publishing also waits for all seven required Hub compatibility legs.
 #
 # The Rust version is the verified toolchain for the current Cargo.lock
 # (Rust 1.99.1). Keep `.github/workflows/compat.yml` on the same version.
@@ -27,13 +25,21 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  GIT_CONFIG_GLOBAL: /dev/null
   RUST_VERSION: "1.99.1"
 
 jobs:
+  compat:
+    name: Hub compatibility
+    uses: ./.github/workflows/compat.yml
+
   fmt:
     name: rustfmt
     runs-on: ubuntu-24.04
@@ -225,8 +231,8 @@ jobs:
           echo "::add-mask::${token}"
 
           wait_healthy() {
-            local attempt code body running
-            for attempt in $(seq 1 60); do
+            local code body running
+            for _ in {1..60}; do
               running="$(docker inspect --format '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)"
               if [ "$running" != "true" ]; then
                 echo "container exited before becoming healthy" >&2
@@ -288,6 +294,7 @@ jobs:
           sha256sum image.tar > image.tar.sha256
 
       - name: upload the smoke-tested image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'kapsikkum/meltingface'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: melt-image-linux-amd64
@@ -297,7 +304,7 @@ jobs:
 
   publish:
     name: publish image to GHCR
-    needs: [fmt, clippy, test, image]
+    needs: [fmt, clippy, test, image, compat]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'kapsikkum/meltingface'
     runs-on: ubuntu-24.04
     timeout-minutes: 20

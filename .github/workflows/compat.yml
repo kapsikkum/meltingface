@@ -11,9 +11,7 @@ name: compat
 # - the optional ML smoke tests run in a separate non-gating job
 
 on:
-  push:
-    branches: [main, master]
-  pull_request:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -143,6 +141,7 @@ jobs:
   # the wire-compatibility gate.
   ml-optional:
     name: optional ML smoke / hub 2.x
+    if: github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 45
