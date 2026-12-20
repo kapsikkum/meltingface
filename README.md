@@ -34,6 +34,61 @@ The completed job published revision `5c38ec7` after downloading 127.3 MiB of we
 
 ## Quick start
 
+### Docker
+
+CI publishes the image from the root `Dockerfile` to
+`ghcr.io/kapsikkum/meltingface:main`. The tag is available only after the CI
+image workflow has published it. If the GHCR package is private, log in with a
+token that can read packages (`read:packages` for a classic token):
+
+```sh
+read -r -s -p 'GHCR token: ' GHCR_TOKEN; printf '\n'
+printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u YOUR_GITHUB_USERNAME --password-stdin
+unset GHCR_TOKEN
+```
+
+Until CI publishes the image, or for a local build, build from a checkout:
+
+```sh
+docker build --pull -t meltingface:local .
+```
+
+Run it as the non-root image user with a persistent named volume, a localhost
+port binding, and the external URL clients use as `--public-url`:
+
+```sh
+IMAGE=meltingface:local  # or ghcr.io/kapsikkum/meltingface:main after CI publishes it
+docker run -d --name meltingface \
+  --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -v meltingface-data:/data \
+  "$IMAGE" \
+  serve --data-dir /data --listen 0.0.0.0:8080 \
+  --public-url http://127.0.0.1:8080
+
+curl --fail http://127.0.0.1:8080/healthz
+```
+
+Create the first admin without running as root, then open
+`http://127.0.0.1:8080`:
+
+```sh
+docker exec -it meltingface bash -c '
+  read -r -s -p "Initial password: " pw; printf "\n"
+  melt admin user add --data-dir /data --username alice --password "$pw" --admin
+  unset pw
+'
+```
+
+The image includes `git`, `git-lfs`, SQLite runtime support, and CA roots, and
+contains no credentials. Use a reverse proxy and pass its external HTTPS URL
+to `--public-url` when serving other hosts. See the
+[Docker and plain Cargo guide](docs/docker.md) for configuration, secrets,
+backups, GHCR details, and native builds on Ubuntu 24.04 or Debian with Rust
+1.99.1.
+
+### Nix
+
 With Nix flakes enabled, build the server and run it locally:
 
 ```sh
@@ -91,4 +146,7 @@ nix develop -c cargo build --locked -p melt
 MELT_BIN="$PWD/target/debug/melt" nix develop -c bash tests/compat/run.sh
 ```
 
-See [deployment](docs/deploy.md) for the NixOS module, [storage operations](docs/storage.md) for recovery and S3, and the [project plan](.opencode/plan.md) for design history.
+See [deployment](docs/deploy.md) for the NixOS module,
+[Docker and plain Cargo](docs/docker.md) for use without Nix,
+[storage operations](docs/storage.md) for recovery and S3, and the
+[project plan](.opencode/plan.md) for design history.

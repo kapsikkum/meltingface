@@ -5,6 +5,9 @@ meltingface ships a Nix flake with the `melt` package, a NixOS module
 systemd with a generated `/etc/meltingface/config.toml`, an optional nginx
 vhost, and a dedicated `meltingface` system user.
 
+For Docker or a plain Cargo build on Ubuntu 24.04/Debian without Nix, see the
+[Docker and plain Cargo guide](docker.md).
+
 ## Add the flake input
 
 In the fleet flake (or any host flake) add the repository as an input:

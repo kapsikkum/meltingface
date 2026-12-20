@@ -1,0 +1,11 @@
+# Deny-by-default allowlist: the build context contains only the locked
+# workspace inputs copied by the Dockerfile. This keeps .git, .serena,
+# .opencode, environment files, local data, target/, docs, tests and the Nix
+# files out of the image build context.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!crates/**
+!migrations
+!migrations/**
