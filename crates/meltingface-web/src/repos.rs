@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use askama::Template;
 use axum::extract::Request;
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use meltingface_auth::Action;
 use meltingface_core::{HfError, RepoId, RepoType};
@@ -17,6 +17,7 @@ use crate::account::VisibilityForm;
 use crate::browse::{PageQuery, Pager, PER_PAGE};
 use crate::cards::render_card;
 use crate::routes::{file_url, repo_url, segment, transport_url, RepoPage};
+use crate::viewer::{self, ViewerQuery, ViewerView};
 use crate::views::{date, form, query, render, render_with_status, size, Context, WebError};
 use crate::WebState;
 
@@ -127,7 +128,7 @@ pub(crate) async fn page(
     }
     let git = hub.open_git(&row)?;
     match tab {
-        RepoPage::Card => card(state, ctx, repo, &row, &git).await,
+        RepoPage::Card => card(state, ctx, repo, &row, &git, request).await,
         RepoPage::Tree(rev, path) => tree(hub, ctx, repo, &row, &git, (rev, path), request).await,
         RepoPage::Blob(rev, path) => blob(hub, ctx, repo, &row.id, &git, rev, path).await,
         RepoPage::Commits(rev) => commits(ctx, repo, &row, &git, rev, request).await,
@@ -155,6 +156,7 @@ struct Card {
     legacy: String,
     python: String,
     clone: String,
+    viewer: Option<ViewerView>,
 }
 
 struct Tag {
@@ -168,9 +170,34 @@ async fn card(
     repo: Header,
     row: &Repo,
     git: &GitRepo,
+    request: Request,
 ) -> Result<Response, WebError> {
-    let (html, empty) = match git.resolve_rev(&row.default_branch).await {
-        Ok(rev) => match git.get_entry(&rev.commit, "README.md").await {
+    let query = query::<ViewerQuery>(&request)?;
+    let requested_commit = match query.commit.as_deref() {
+        Some(commit)
+            if commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            Some(commit.to_ascii_lowercase())
+        }
+        Some(_) => {
+            return Err(WebError(
+                StatusCode::BAD_REQUEST,
+                "Invalid commit pin for this preview.".into(),
+            ))
+        }
+        None => None,
+    };
+    let resolved_commit = match requested_commit {
+        Some(commit) => Some(git.resolve_rev(&commit).await?.commit),
+        None => match git.resolve_rev(&row.default_branch).await {
+            Ok(resolved) => Some(resolved.commit),
+            Err(HfError::RevisionNotFound) => None,
+            Err(err) => return Err(err.into()),
+        },
+    };
+    let mut readme_text = None;
+    let (html, empty) = match resolved_commit.as_deref() {
+        Some(commit) => match git.get_entry(commit, "README.md").await {
             Ok(entry)
                 if entry.kind == EntryKind::File
                     && entry.size <= CARD_CAP as u64
@@ -179,8 +206,8 @@ async fn card(
                 let bytes = git.read_blob(&entry.blob_oid, Some(CARD_CAP)).await?;
                 match String::from_utf8(bytes) {
                     Ok(text) => {
-                        let html =
-                            render_card(&text, &repo.base, &repo.transport, &row.default_branch);
+                        let html = render_card(&text, &repo.base, &repo.transport, commit);
+                        readme_text = Some(text);
                         (
                             (!html.trim().is_empty()).then_some(html),
                             "README.md is empty.",
@@ -196,11 +223,26 @@ async fn card(
             ),
             Err(err) => return Err(err.into()),
         },
-        Err(HfError::RevisionNotFound) => (
+        None => (
             None,
             "No commits yet. Push a README.md to get this repository started.",
         ),
-        Err(err) => return Err(err.into()),
+    };
+    let viewer = if row.kind() == RepoType::Dataset {
+        Some(
+            viewer::preview(
+                state,
+                row,
+                git,
+                &repo.base,
+                resolved_commit.as_deref(),
+                readme_text.as_deref(),
+                &query,
+            )
+            .await?,
+        )
+    } else {
+        None
     };
     let ty = if row.kind() == RepoType::Dataset {
         " --repo-type dataset"
@@ -255,7 +297,7 @@ async fn card(
             })
         })
         .filter(|value| !value.is_empty());
-    render(Card {
+    let mut response = render(Card {
         ctx,
         repo,
         html,
@@ -271,7 +313,16 @@ async fn card(
         updated: date(row.updated_at),
         pipeline: row.pipeline_tag.clone(),
         library: row.library_name.clone(),
-    })
+        viewer,
+    })?;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Cookie"));
+    Ok(response)
 }
 
 fn json_string(s: &str) -> String {

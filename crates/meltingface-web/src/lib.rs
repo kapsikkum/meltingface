@@ -7,6 +7,7 @@ mod discovery;
 mod mirrors;
 mod repos;
 mod routes;
+mod viewer;
 mod views;
 mod watches;
 
@@ -35,6 +36,7 @@ use crate::views::{Context, WebError};
 const COOKIE: &str = "melt_session";
 const FORM_LIMIT: usize = 8 * 1024;
 const METADATA_CONCURRENCY: usize = 4;
+const VIEWER_CONCURRENCY: usize = 2;
 
 #[derive(Clone)]
 pub(crate) struct WebState {
@@ -42,6 +44,7 @@ pub(crate) struct WebState {
     pub login: Arc<LoginLimits>,
     pub metadata_checks: Arc<Semaphore>,
     pub mirror_plans: Arc<Semaphore>,
+    pub parquet_previews: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -84,6 +87,7 @@ pub async fn router(app: Arc<AppState>) -> anyhow::Result<Router> {
         login: Arc::new(LoginLimits::default()),
         metadata_checks: Arc::new(Semaphore::new(METADATA_CONCURRENCY)),
         mirror_plans: Arc::new(Semaphore::new(2)),
+        parquet_previews: Arc::new(Semaphore::new(VIEWER_CONCURRENCY)),
     };
     let mcp_enabled = app.hub.cfg.mcp_enabled;
     let api = meltingface_api::router(app);

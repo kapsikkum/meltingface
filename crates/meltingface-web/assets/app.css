@@ -656,3 +656,30 @@ a.file:hover { color: var(--accent); }
 .error-page h1 { font-size: 1.3rem; font-weight: 500; }
 
 .pager { display: flex; align-items: center; gap: .75rem; margin: 1rem 0 2rem; }
+
+
+/* Dataset preview */
+
+.viewer { padding: 18px 20px; margin-bottom: 1.25rem; }
+.viewer-head { display: flex; align-items: baseline; gap: .75rem; flex-wrap: wrap; margin-bottom: .6rem; }
+.viewer-head h2 { margin: 0; }
+.viewer-pin { overflow-wrap: anywhere; }
+.viewer-files { margin: 0 0 .75rem; padding: .6rem .75rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-alt); }
+.viewer-file-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .15rem; }
+.viewer-file-list li { overflow-wrap: anywhere; }
+.viewer-file-flat { grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+.viewer-group + .viewer-group { margin-top: .55rem; }
+.viewer-group-name { font-size: .8125rem; color: var(--muted); font-weight: 600; margin-bottom: .15rem; }
+.viewer-split { margin: .1rem 0 .3rem .75rem; }
+.viewer-split-name { font-size: .78rem; color: var(--muted); }
+.viewer-selected { font-weight: 600; }
+.viewer-selected-file, .viewer-count { margin: 0 0 .5rem; }
+.viewer-table-wrap { max-height: 32rem; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); }
+.viewer-table { font-size: .8125rem; }
+.viewer-table th { position: sticky; top: 0; background: var(--panel); z-index: 1; white-space: nowrap; }
+.viewer-table td.viewer-cell { max-width: 24rem; overflow-wrap: anywhere; white-space: pre-wrap; vertical-align: top; font-family: var(--mono); }
+.viewer-col-name { color: var(--text); }
+.viewer-col-type { color: var(--muted); font-weight: 400; }
+.viewer-ellipsis { color: var(--muted); }
+.viewer-state { display: flex; align-items: baseline; gap: .6rem; flex-wrap: wrap; }
+.viewer-state p { margin: 0; }
