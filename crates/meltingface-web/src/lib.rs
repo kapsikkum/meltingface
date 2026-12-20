@@ -6,7 +6,6 @@ mod cards;
 mod discovery;
 mod mirrors;
 mod profile;
-mod profile_markdown;
 mod repos;
 mod routes;
 mod views;
@@ -35,7 +34,7 @@ use crate::routes::Page;
 use crate::views::{Context, WebError};
 
 const COOKIE: &str = "melt_session";
-const FORM_LIMIT: usize = 32 * 1024;
+const FORM_LIMIT: usize = 8 * 1024;
 const METADATA_CONCURRENCY: usize = 4;
 
 #[derive(Clone)]
@@ -199,8 +198,10 @@ async fn dispatch(
         Page::Search => browse::search(&state, ctx, request).await,
         Page::Profile(name, tab) => profile::page(&state, ctx, name, *tab, request).await,
         Page::ProfileSettings => profile::own_edit(&state, ctx, request).await,
-        Page::Follow(name) => profile::follow(&state, ctx, name, request).await,
-        Page::Unfollow(name) => profile::unfollow(&state, ctx, name, request).await,
+        Page::Follow(name) | Page::Unfollow(name) => {
+            let following = matches!(page.as_ref(), Page::Follow(_));
+            profile::set_following(&state, ctx, name, following, request).await
+        }
         Page::Login if !post => account::login_form(ctx, &session).await,
         Page::Login => account::login(&state, ctx, session, request).await,
         Page::Logout => account::logout(ctx, session, request).await,

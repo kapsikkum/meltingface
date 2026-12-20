@@ -321,14 +321,15 @@ fn push_repo_filter_clauses(
             .push_bind(repo_type.as_str().to_owned());
     }
     if let Some(author) = &filter.author {
-        qb.push(" AND lower(r.namespace) = lower(")
-            .push_bind(author.clone())
-            .push(")");
+        // The namespace column and its index both use NOCASE collation.
+        qb.push(" AND r.namespace = ").push_bind(author.clone());
     }
     for tag in &filter.tags {
-        qb.push(" AND EXISTS (SELECT 1 FROM json_each(r.tags) WHERE lower(json_each.value) = lower(")
-            .push_bind(tag.clone())
-            .push("))");
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM json_each(r.tags) WHERE lower(json_each.value) = lower(",
+        )
+        .push_bind(tag.clone())
+        .push("))");
     }
 }
 
@@ -528,7 +529,11 @@ impl Db {
     ///
     /// Uses the same visibility and classification clauses as [`Db::list_repos`]
     /// so profile section counts cannot diverge from listed cards.
-    pub async fn count_repos_visible(&self, viewer: RepoViewer, filter: &RepoFilter) -> Result<i64> {
+    pub async fn count_repos_visible(
+        &self,
+        viewer: RepoViewer,
+        filter: &RepoFilter,
+    ) -> Result<i64> {
         let mut qb = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM repos r");
         let match_query = filter.search.as_deref().and_then(escape_fts_query);
         if match_query.is_some() {

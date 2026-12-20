@@ -128,12 +128,8 @@ fn parse(path: &str) -> Option<Page> {
         ["users", name, "edit"] if !name.is_empty() => {
             Page::Profile(percent_decode(name), ProfileTab::Edit)
         }
-        ["users", name, "follow"] if !name.is_empty() => {
-            Page::Follow(percent_decode(name))
-        }
-        ["users", name, "unfollow"] if !name.is_empty() => {
-            Page::Unfollow(percent_decode(name))
-        }
+        ["users", name, "follow"] if !name.is_empty() => Page::Follow(percent_decode(name)),
+        ["users", name, "unfollow"] if !name.is_empty() => Page::Unfollow(percent_decode(name)),
         ["static", _] => Page::Static,
         ["repos", kind, rest @ ..] => repo(RepoType::parse(kind)?, rest, true)?,
         ["datasets", rest @ ..] => repo(RepoType::Dataset, rest, false)?,

@@ -66,7 +66,7 @@ impl From<Repo> for RepoRow {
     }
 }
 
-fn viewer(ctx: &Context) -> RepoViewer {
+pub(crate) fn viewer(ctx: &Context) -> RepoViewer {
     ctx.actor.id().map_or_else(RepoViewer::anonymous, |id| {
         RepoViewer::user(id, ctx.actor.is_admin())
     })

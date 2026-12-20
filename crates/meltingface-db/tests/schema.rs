@@ -80,6 +80,92 @@ async fn migrations_apply_and_tables_exist() {
 }
 
 #[tokio::test]
+async fn profiles_upgrade_existing_accounts_and_enforce_follow_constraints() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = meltingface_db::sqlite_url(dir.path().join("upgrade.db"));
+    let pool = sqlx::SqlitePool::connect(&format!("{url}?mode=rwc"))
+        .await
+        .unwrap();
+    let old_schema = sqlx::migrate::Migrator {
+        migrations: meltingface_db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < 6)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    old_schema.run(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users (id, username, email, is_admin, created_at) VALUES (1, 'OldUser', 'old@example.com', 1, 42)")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO namespaces (name, kind, owner_id, created_at) VALUES ('OldUser', 'user', 1, 42)")
+        .execute(&pool).await.unwrap();
+    pool.close().await;
+
+    let db = Db::connect(&url).await.unwrap();
+    let old = db.user_by_name("olduser").await.unwrap().unwrap();
+    assert_eq!((old.id, old.created_at, old.is_admin), (1, 42, true));
+    assert_eq!(old.email.as_deref(), Some("old@example.com"));
+    assert!(
+        old.display_name.is_none()
+            && old.bio.is_none()
+            && old.website.is_none()
+            && old.location.is_none()
+    );
+    assert!(old.readme.is_empty());
+    assert_eq!(
+        db.resolve_namespace("OLDUSER")
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_id,
+        old.id
+    );
+    assert_eq!(db.follow_counts(old.id).await.unwrap(), (0, 0));
+
+    let new = db.create_user("newuser", None, None, false).await.unwrap();
+    let (a, b) = tokio::join!(
+        db.follow_user(old.id, new.id),
+        db.follow_user(old.id, new.id)
+    );
+    assert_ne!(
+        a.unwrap(),
+        b.unwrap(),
+        "exactly one insert should change the edge"
+    );
+    assert_eq!(db.follow_counts(old.id).await.unwrap(), (0, 1));
+    for ids in [(old.id, old.id), (old.id, i64::MAX), (i64::MAX, old.id)] {
+        assert!(sqlx::query(
+            "INSERT INTO follows (follower_id, followee_id, created_at) VALUES (?, ?, 0)"
+        )
+        .bind(ids.0)
+        .bind(ids.1)
+        .execute(db.write_pool())
+        .await
+        .is_err());
+    }
+    sqlx::query("DELETE FROM users WHERE id = ?")
+        .bind(new.id)
+        .execute(db.write_pool())
+        .await
+        .unwrap();
+    let (edges,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM follows")
+        .fetch_one(db.read_pool())
+        .await
+        .unwrap();
+    assert_eq!(edges, 0, "deleting an account removes its stored edges");
+
+    db.update_user_profile(old.id, Some("Public Name"), None, None, None, "# About")
+        .await
+        .unwrap();
+    db.close().await;
+    let reopened = Db::connect(&url).await.unwrap();
+    let old = reopened.user_by_name("OldUser").await.unwrap().unwrap();
+    assert_eq!(old.display_name.as_deref(), Some("Public Name"));
+    assert_eq!(old.readme, "# About");
+}
+
+#[tokio::test]
 async fn users_are_case_insensitive_and_own_a_namespace() {
     let (_dir, db) = test_db().await;
     let user = db

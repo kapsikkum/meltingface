@@ -35,6 +35,7 @@ mod users;
 pub use audit::AuditEntry;
 pub use collaborators::Collaborator;
 pub use error::{DbError, Result};
+pub use follows::FollowUser;
 pub use jobs::{Job, JobState, DEFAULT_LEASE, DEFAULT_MAX_ATTEMPTS};
 pub use lfs::LfsObject;
 pub use mirrors::{Mirror, NewMirror};

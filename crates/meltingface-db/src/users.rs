@@ -8,9 +8,6 @@ use crate::Result;
 /// Columns selected for every [`User`] query.
 pub(crate) const USER_COLUMNS: &str = "id, username, email, password_hash, is_admin, disabled, created_at, display_name, bio, website, location, readme";
 
-/// Same columns qualified for joins (profile follow lists).
-pub(crate) const USER_COLUMNS_QUALIFIED: &str = "u.id, u.username, u.email, u.password_hash, u.is_admin, u.disabled, u.created_at, u.display_name, u.bio, u.website, u.location, u.readme";
-
 /// A user account.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct User {
@@ -167,7 +164,7 @@ impl Db {
         Ok(users)
     }
 
-    /// Replace the editable profile fields of a user.
+    /// Replace the editable profile fields of an active user.
     pub async fn update_user_profile(
         &self,
         id: i64,
@@ -180,7 +177,7 @@ impl Db {
         let sql = format!(
             r#"UPDATE users
                SET display_name = ?, bio = ?, website = ?, location = ?, readme = ?
-               WHERE id = ?
+               WHERE id = ? AND disabled = 0
                RETURNING {USER_COLUMNS}"#
         );
         let user = sqlx::query_as::<_, User>(&sql)

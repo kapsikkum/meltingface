@@ -5,52 +5,76 @@
 
 use crate::error::DbError;
 use crate::time::now;
-use crate::users::{User, USER_COLUMNS_QUALIFIED};
 use crate::Db;
 use crate::Result;
+
+/// Only the public fields needed for a follow list.
+#[derive(Debug, sqlx::FromRow)]
+pub struct FollowUser {
+    pub username: String,
+    pub display_name: Option<String>,
+    pub bio: Option<String>,
+}
 
 impl Db {
     /// Record that `follower_id` follows `followee_id`.
     ///
-    /// Returns `false` when the follow already existed (or when either account
-    /// is not an active user). Self-follow is rejected.
+    /// Returns `false` when the follow already existed. Both accounts must be
+    /// active, distinct users.
     pub async fn follow_user(&self, follower_id: i64, followee_id: i64) -> Result<bool> {
-        if follower_id == followee_id {
-            return Err(DbError::Invalid("a user cannot follow themselves".to_owned()));
-        }
-        let rows = sqlx::query(
-            r#"INSERT INTO follows (follower_id, followee_id, created_at)
-               SELECT ?, ?, ?
-               WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND disabled = 0)
-                 AND EXISTS (SELECT 1 FROM users WHERE id = ? AND disabled = 0)
-               ON CONFLICT (follower_id, followee_id) DO NOTHING"#,
-        )
-        .bind(follower_id)
-        .bind(followee_id)
-        .bind(now())
-        .bind(follower_id)
-        .bind(followee_id)
-        .execute(self.write_pool())
-        .await?
-        .rows_affected();
-        Ok(rows > 0)
+        self.set_follow(follower_id, followee_id, true).await
     }
 
-    /// Remove a follow edge. Returns `false` when nothing was stored.
+    /// Remove a follow edge between active users. Returns `false` when no
+    /// edge was stored.
     pub async fn unfollow_user(&self, follower_id: i64, followee_id: i64) -> Result<bool> {
-        let rows = sqlx::query("DELETE FROM follows WHERE follower_id = ? AND followee_id = ?")
-            .bind(follower_id)
-            .bind(followee_id)
-            .execute(self.write_pool())
-            .await?
-            .rows_affected();
+        self.set_follow(follower_id, followee_id, false).await
+    }
+
+    async fn set_follow(&self, follower_id: i64, followee_id: i64, follow: bool) -> Result<bool> {
+        if follower_id == followee_id {
+            return Err(DbError::Invalid(
+                "a follow requires two distinct users".into(),
+            ));
+        }
+        // Take the write lock before checking accounts so a concurrent disable
+        // or deletion cannot slip between authorization and either mutation.
+        let mut tx = self.write_pool().begin_with("BEGIN IMMEDIATE").await?;
+        let (active,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM users WHERE id IN (?, ?) AND disabled = 0")
+                .bind(follower_id)
+                .bind(followee_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if active != 2 {
+            return Err(DbError::NotFound);
+        }
+
+        let mut mutation = if follow {
+            sqlx::query(
+                "INSERT INTO follows (follower_id, followee_id, created_at) VALUES (?, ?, ?) \
+                 ON CONFLICT (follower_id, followee_id) DO NOTHING",
+            )
+        } else {
+            sqlx::query("DELETE FROM follows WHERE follower_id = ? AND followee_id = ?")
+        }
+        .bind(follower_id)
+        .bind(followee_id);
+        if follow {
+            mutation = mutation.bind(now());
+        }
+        let rows = mutation.execute(&mut *tx).await?.rows_affected();
+        tx.commit().await?;
         Ok(rows > 0)
     }
 
-    /// Whether `follower_id` currently follows `followee_id`.
+    /// Whether the active user `follower_id` currently follows the active user `followee_id`.
     pub async fn is_following(&self, follower_id: i64, followee_id: i64) -> Result<bool> {
         let row: Option<(i64,)> = sqlx::query_as(
-            "SELECT 1 FROM follows WHERE follower_id = ? AND followee_id = ?",
+            r#"SELECT 1 FROM follows f
+               JOIN users src ON src.id = f.follower_id AND src.disabled = 0
+               JOIN users dst ON dst.id = f.followee_id AND dst.disabled = 0
+               WHERE f.follower_id = ? AND f.followee_id = ?"#,
         )
         .bind(follower_id)
         .bind(followee_id)
@@ -59,23 +83,22 @@ impl Db {
         Ok(row.is_some())
     }
 
-    /// `(followers, following)` counts for `user_id`, excluding disabled
-    /// accounts on the other side of each edge.
+    /// `(followers, following)` counts, excluding edges with a disabled account.
     pub async fn follow_counts(&self, user_id: i64) -> Result<(i64, i64)> {
-        let row: (i64, i64) = sqlx::query_as(
+        let row: Option<(i64, i64)> = sqlx::query_as(
             r#"SELECT
                  (SELECT COUNT(*) FROM follows f
                   JOIN users u ON u.id = f.follower_id AND u.disabled = 0
-                  WHERE f.followee_id = ?),
+                  WHERE f.followee_id = subject.id),
                  (SELECT COUNT(*) FROM follows f
                   JOIN users u ON u.id = f.followee_id AND u.disabled = 0
-                  WHERE f.follower_id = ?)"#,
+                  WHERE f.follower_id = subject.id)
+               FROM users subject WHERE subject.id = ? AND subject.disabled = 0"#,
         )
         .bind(user_id)
-        .bind(user_id)
-        .fetch_one(self.read_pool())
+        .fetch_optional(self.read_pool())
         .await?;
-        Ok(row)
+        Ok(row.unwrap_or_default())
     }
 
     /// Active users following `user_id`, newest follow first.
@@ -84,20 +107,20 @@ impl Db {
         user_id: i64,
         limit: i64,
         offset: i64,
-    ) -> Result<Vec<User>> {
-        let sql = format!(
-            r#"SELECT {USER_COLUMNS_QUALIFIED}
+    ) -> Result<Vec<FollowUser>> {
+        let users = sqlx::query_as::<_, FollowUser>(
+            r#"SELECT u.username, u.display_name, u.bio
                FROM follows f JOIN users u ON u.id = f.follower_id
+               JOIN users subject ON subject.id = f.followee_id AND subject.disabled = 0
                WHERE f.followee_id = ? AND u.disabled = 0
                ORDER BY f.created_at DESC, u.id ASC
-               LIMIT ? OFFSET ?"#
-        );
-        let users = sqlx::query_as::<_, User>(&sql)
-            .bind(user_id)
-            .bind(limit.clamp(0, 1000))
-            .bind(offset.max(0))
-            .fetch_all(self.read_pool())
-            .await?;
+               LIMIT ? OFFSET ?"#,
+        )
+        .bind(user_id)
+        .bind(limit.clamp(0, 1000))
+        .bind(offset.max(0))
+        .fetch_all(self.read_pool())
+        .await?;
         Ok(users)
     }
 
@@ -107,20 +130,20 @@ impl Db {
         user_id: i64,
         limit: i64,
         offset: i64,
-    ) -> Result<Vec<User>> {
-        let sql = format!(
-            r#"SELECT {USER_COLUMNS_QUALIFIED}
+    ) -> Result<Vec<FollowUser>> {
+        let users = sqlx::query_as::<_, FollowUser>(
+            r#"SELECT u.username, u.display_name, u.bio
                FROM follows f JOIN users u ON u.id = f.followee_id
+               JOIN users subject ON subject.id = f.follower_id AND subject.disabled = 0
                WHERE f.follower_id = ? AND u.disabled = 0
                ORDER BY f.created_at DESC, u.id ASC
-               LIMIT ? OFFSET ?"#
-        );
-        let users = sqlx::query_as::<_, User>(&sql)
-            .bind(user_id)
-            .bind(limit.clamp(0, 1000))
-            .bind(offset.max(0))
-            .fetch_all(self.read_pool())
-            .await?;
+               LIMIT ? OFFSET ?"#,
+        )
+        .bind(user_id)
+        .bind(limit.clamp(0, 1000))
+        .bind(offset.max(0))
+        .fetch_all(self.read_pool())
+        .await?;
         Ok(users)
     }
 }

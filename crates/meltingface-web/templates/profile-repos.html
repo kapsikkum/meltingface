@@ -7,9 +7,9 @@
 <div class="cols profile-layout">
   <div class="profile-main">
     <section class="panel">
-      <div class="panel-head"><h2>Repositories</h2></div>
+      <div class="panel-head"><h2>{{ heading }}</h2></div>
       {% if repos.is_empty() %}
-      <p class="empty">This profile has no repositories visible to you.</p>
+      <p class="empty">{% if pager.page > 1 %}No repositories on this page.{% else %}No matching repositories visible to you.{% endif %}</p>
       {% else %}
       <div class="repo-list">
         {% for row in repos %}{% call ui::repo_card(row) %}{% endfor %}

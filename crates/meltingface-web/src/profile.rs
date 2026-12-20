@@ -1,16 +1,16 @@
 //! User and organization profiles, profile editing, and following.
 
 use askama::Template;
-use axum::extract::Request;
+use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use meltingface_core::{HfError, RepoType};
-use meltingface_db::{Namespace, RepoFilter, RepoSort, RepoViewer, User};
+use meltingface_db::{FollowUser, Namespace, RepoFilter, RepoSort, User};
 use meltingface_service::db_error;
 use serde::Deserialize;
 
-use crate::browse::{listings, PageQuery, Pager, RepoRow, PER_PAGE};
-use crate::profile_markdown::render_profile_readme;
+use crate::browse::{listings, viewer, PageQuery, Pager, RepoRow, PER_PAGE};
+use crate::cards;
 use crate::routes::{segment, ProfileTab};
 use crate::views::{date, form, query, render, render_with_status, Context, WebError};
 use crate::WebState;
@@ -21,6 +21,9 @@ const MAX_BIO_CHARS: usize = 500;
 const MAX_WEBSITE_CHARS: usize = 300;
 const MAX_LOCATION_CHARS: usize = 100;
 const MAX_README_BYTES: usize = 8000;
+// URL-encoded form values can take three bytes per UTF-8 byte.
+const PROFILE_FORM_LIMIT: usize = 40 * 1024;
+const MAX_PAGE: u32 = 10_000;
 
 struct ProfileView {
     name: String,
@@ -33,7 +36,6 @@ struct ProfileView {
     bio: Option<String>,
     website: Option<String>,
     location: Option<String>,
-    overview_html: String,
     followers_count: i64,
     following_count: i64,
     followers_url: String,
@@ -53,12 +55,6 @@ struct ProfileTarget {
     user: Option<User>,
 }
 
-fn viewer(ctx: &Context) -> RepoViewer {
-    ctx.actor.id().map_or_else(RepoViewer::anonymous, |id| {
-        RepoViewer::user(id, ctx.actor.is_admin())
-    })
-}
-
 fn nonempty(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
@@ -69,9 +65,9 @@ fn nonempty(value: Option<&str>) -> Option<String> {
 fn is_safe_website(value: &str) -> bool {
     if value.is_empty()
         || value.chars().count() > MAX_WEBSITE_CHARS
-        || value
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+        || value.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\')
+        })
     {
         return false;
     }
@@ -82,8 +78,12 @@ fn is_safe_website(value: &str) -> bool {
     let Some(rest) = rest else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !host.is_empty()
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Require a real explicit authority. URL parsers can repair extra slashes
+    // and ignore an empty user-info field, neither of which we want to accept.
+    !authority.is_empty()
+        && !authority.contains('@')
+        && url::Url::parse(value).is_ok_and(|url| url.has_host())
 }
 
 fn safe_website(value: Option<&str>) -> Option<String> {
@@ -103,52 +103,43 @@ async fn load_profile(
         .map_err(db_error)?
         .ok_or_else(WebError::not_found)?;
     let user = if namespace.is_user() {
-        Some(
-            db.user_by_id(namespace.owner_id)
-                .await
-                .map_err(db_error)?
-                .filter(User::is_active)
-                .ok_or_else(WebError::not_found)?,
-        )
+        let user = db.user_by_id(namespace.owner_id).await.map_err(db_error)?;
+        if user.as_ref().is_some_and(|user| !user.is_active()) {
+            return Err(WebError::not_found());
+        }
+        // Older/imported namespaces may have no account row. Keep their
+        // repository page, but never expose user settings or follow actions.
+        user
     } else if namespace.is_org() {
         None
     } else {
         return Err(WebError::not_found());
     };
 
-    let name = user
-        .as_ref()
-        .map(|user| user.username.clone())
-        .unwrap_or_else(|| namespace.name.clone());
+    let label = if namespace.is_org() {
+        "Organization"
+    } else {
+        "User"
+    };
+    let name = namespace.name;
     let is_user = user.is_some();
-    let label = if is_user { "User" } else { "Organization" };
     let display_name = user
         .as_ref()
         .and_then(|user| nonempty(user.display_name.as_deref()))
         .unwrap_or_else(|| name.clone());
     let has_display_name = display_name != name;
-    let badge: String = name
-        .chars()
-        .take(2)
-        .flat_map(char::to_uppercase)
-        .collect();
-    let joined = date(user.as_ref().map_or(namespace.created_at, |user| user.created_at));
-    let bio = user
-        .as_ref()
-        .and_then(|user| nonempty(user.bio.as_deref()));
+    let badge: String = name.chars().take(2).flat_map(char::to_uppercase).collect();
+    let joined = date(
+        user.as_ref()
+            .map_or(namespace.created_at, |user| user.created_at),
+    );
+    let bio = user.as_ref().and_then(|user| nonempty(user.bio.as_deref()));
     let website = safe_website(user.as_ref().and_then(|user| user.website.as_deref()));
     let location = user
         .as_ref()
         .and_then(|user| nonempty(user.location.as_deref()));
-    let overview_html = user
-        .as_ref()
-        .map(|user| render_profile_readme(&user.readme))
-        .unwrap_or_default();
-
     let viewer_id = ctx.actor.id();
-    let is_own = user
-        .as_ref()
-        .is_some_and(|user| viewer_id == Some(user.id));
+    let is_own = user.as_ref().is_some_and(|user| viewer_id == Some(user.id));
     let (followers_count, following_count) = match user.as_ref() {
         Some(user) => db.follow_counts(user.id).await.map_err(db_error)?,
         None => (0, 0),
@@ -171,7 +162,6 @@ async fn load_profile(
         bio,
         website,
         location,
-        overview_html,
         followers_count,
         following_count,
         followers_url: format!("{base}/followers"),
@@ -209,7 +199,23 @@ pub(crate) async fn page(
 ) -> Result<Response, WebError> {
     let target = load_profile(state, &ctx, name).await?;
     match tab {
-        ProfileTab::Overview => overview(state, ctx, target.view).await,
+        ProfileTab::Overview => {
+            // Before overview and repositories became separate pages, links
+            // with `?page=` pointed at the paginated repository list.
+            if let Some(page) = query::<RepositoryPageQuery>(&request)?.page {
+                let page = page.clamp(1, MAX_PAGE);
+                return Ok(
+                    Redirect::to(&format!("{}?page={page}", target.view.repos_url)).into_response(),
+                );
+            }
+            let source = target.user.as_ref().map_or("", |user| user.readme.as_str());
+            let html = if source.trim().is_empty() {
+                String::new()
+            } else {
+                cards::render_markdown(source, None)
+            };
+            overview(state, ctx, target.view, html).await
+        }
         ProfileTab::Repositories => repositories(state, ctx, target.view, &request).await,
         ProfileTab::Followers => {
             let user = target.user.ok_or_else(WebError::not_found)?;
@@ -231,6 +237,7 @@ pub(crate) async fn page(
 struct Profile {
     ctx: Context,
     p: ProfileView,
+    overview_html: String,
     models: Vec<RepoRow>,
     datasets: Vec<RepoRow>,
     models_count: i64,
@@ -241,6 +248,7 @@ async fn overview(
     state: &WebState,
     ctx: Context,
     profile: ProfileView,
+    overview_html: String,
 ) -> Result<Response, WebError> {
     let db = &state.app.hub.db;
     let viewer = viewer(&ctx);
@@ -280,6 +288,7 @@ async fn overview(
     render(Profile {
         ctx: ctx.titled(title),
         p: profile,
+        overview_html,
         models,
         datasets,
         models_count,
@@ -294,6 +303,13 @@ struct ProfileRepos {
     p: ProfileView,
     repos: Vec<RepoRow>,
     pager: Pager,
+    heading: &'static str,
+}
+
+#[derive(Deserialize)]
+struct RepositoryPageQuery {
+    page: Option<u32>,
+    kind: Option<String>,
 }
 
 async fn repositories(
@@ -302,11 +318,19 @@ async fn repositories(
     profile: ProfileView,
     request: &Request,
 ) -> Result<Response, WebError> {
-    let page = query::<PageQuery>(request)?.page.clamp(1, 10_000);
+    let params = query::<RepositoryPageQuery>(request)?;
+    let page = params.page.unwrap_or(1).clamp(1, MAX_PAGE);
+    let (kind, heading) = match params.kind.as_deref() {
+        None => (None, "Repositories"),
+        Some("model") => (Some(RepoType::Model), "Models"),
+        Some("dataset") => (Some(RepoType::Dataset), "Datasets"),
+        Some(_) => return Err(HfError::BadRequest("Invalid repository type.".into()).into()),
+    };
     let mut repos = listings(
         state,
         &ctx,
         RepoFilter {
+            repo_type: kind,
             author: Some(profile.name.clone()),
             sort: RepoSort::LastModified,
             limit: PER_PAGE as i64 + 1,
@@ -315,11 +339,11 @@ async fn repositories(
         },
     )
     .await?;
-    let pager = Pager::new(
-        &profile.repos_url,
-        page,
-        repos.len() > PER_PAGE && page < 10_000,
-    );
+    let base = match kind {
+        Some(kind) => format!("{}?kind={}", profile.repos_url, kind.as_str()),
+        None => profile.repos_url.clone(),
+    };
+    let pager = Pager::new(&base, page, repos.len() > PER_PAGE && page < MAX_PAGE);
     repos.truncate(PER_PAGE);
     let title = profile.name.clone();
     render(ProfileRepos {
@@ -327,6 +351,7 @@ async fn repositories(
         p: profile,
         repos,
         pager,
+        heading,
     })
 }
 
@@ -339,9 +364,10 @@ struct FollowRow {
     bio: Option<String>,
 }
 
-impl From<User> for FollowRow {
-    fn from(user: User) -> Self {
-        let display_name = nonempty(user.display_name.as_deref()).unwrap_or_else(|| user.username.clone());
+impl From<FollowUser> for FollowRow {
+    fn from(user: FollowUser) -> Self {
+        let display_name =
+            nonempty(user.display_name.as_deref()).unwrap_or_else(|| user.username.clone());
         let has_display_name = display_name != user.username;
         let badge: String = user
             .username
@@ -381,7 +407,7 @@ async fn follows(
     request: &Request,
     followers: bool,
 ) -> Result<Response, WebError> {
-    let page = query::<PageQuery>(request)?.page.clamp(1, 10_000);
+    let page = query::<PageQuery>(request)?.page.clamp(1, MAX_PAGE);
     let base = if followers {
         profile.followers_url.clone()
     } else {
@@ -396,13 +422,17 @@ async fn follows(
         db.list_following(user.id, limit, offset).await
     }
     .map_err(db_error)?;
-    let pager = Pager::new(&base, page, users.len() > PER_PAGE && page < 10_000);
+    let pager = Pager::new(&base, page, users.len() > PER_PAGE && page < MAX_PAGE);
     users.truncate(PER_PAGE);
     let rows = users.into_iter().map(FollowRow::from).collect();
     let (heading, total, empty) = if followers {
         ("Followers", profile.followers_count, "No followers yet.")
     } else {
-        ("Following", profile.following_count, "Not following anyone yet.")
+        (
+            "Following",
+            profile.following_count,
+            "Not following anyone yet.",
+        )
     };
     let title = profile.name.clone();
     render(ProfileFollows {
@@ -423,49 +453,27 @@ struct CsrfForm {
     csrf: String,
 }
 
-pub(crate) async fn follow(
+pub(crate) async fn set_following(
     state: &WebState,
     ctx: Context,
     name: &str,
+    following: bool,
     request: Request,
 ) -> Result<Response, WebError> {
+    let actor_id = ctx.actor.id().ok_or(HfError::Forbidden)?;
     let input = form::<CsrfForm>(request).await?;
     ctx.check_csrf(&input.csrf)?;
-    let actor_id = ctx.actor.id().ok_or(HfError::Forbidden)?;
     let target = active_user(state, name).await?;
     if actor_id == target.id {
-        return Err(HfError::BadRequest("You cannot follow yourself.".into()).into());
+        return Err(HfError::BadRequest("You cannot follow or unfollow yourself.".into()).into());
     }
-    state
-        .app
-        .hub
-        .db
-        .follow_user(actor_id, target.id)
-        .await
-        .map_err(db_error)?;
-    Ok(Redirect::to(&format!("/users/{}", segment(&target.username))).into_response())
-}
-
-pub(crate) async fn unfollow(
-    state: &WebState,
-    ctx: Context,
-    name: &str,
-    request: Request,
-) -> Result<Response, WebError> {
-    let input = form::<CsrfForm>(request).await?;
-    ctx.check_csrf(&input.csrf)?;
-    let actor_id = ctx.actor.id().ok_or(HfError::Forbidden)?;
-    let target = active_user(state, name).await?;
-    if actor_id == target.id {
-        return Err(HfError::BadRequest("You cannot unfollow yourself.".into()).into());
+    let db = &state.app.hub.db;
+    if following {
+        db.follow_user(actor_id, target.id).await
+    } else {
+        db.unfollow_user(actor_id, target.id).await
     }
-    state
-        .app
-        .hub
-        .db
-        .unfollow_user(actor_id, target.id)
-        .await
-        .map_err(db_error)?;
+    .map_err(db_error)?;
     Ok(Redirect::to(&format!("/users/{}", segment(&target.username))).into_response())
 }
 
@@ -551,7 +559,8 @@ fn validate_profile(input: &EditProfileForm) -> Result<ValidProfile, &'static st
     if display_name.chars().any(char::is_control) {
         return Err("Display name must not contain control characters.");
     }
-    let bio = input.bio.trim();
+    let bio = input.bio.replace("\r\n", "\n");
+    let bio = bio.trim();
     if bio.chars().count() > MAX_BIO_CHARS {
         return Err("Bio must be at most 500 characters.");
     }
@@ -601,7 +610,7 @@ async fn edit(
     ctx: Context,
     profile: ProfileView,
     user: User,
-    request: Request,
+    mut request: Request,
 ) -> Result<Response, WebError> {
     if ctx.actor.is_anonymous() {
         return Ok(Redirect::to("/login").into_response());
@@ -611,6 +620,7 @@ async fn edit(
     }
     let title = profile.display_name.clone();
     if request.method() == Method::POST {
+        DefaultBodyLimit::max(PROFILE_FORM_LIMIT).apply(&mut request);
         let input = form::<EditProfileForm>(request).await?;
         ctx.check_csrf(&input.csrf)?;
         let fields = input.fields();

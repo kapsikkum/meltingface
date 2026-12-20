@@ -7,6 +7,7 @@ use axum::response::Response;
 use meltingface_api::AppState;
 use meltingface_auth::AuthConfig;
 use meltingface_core::{Config, RepoId, RepoType};
+use meltingface_db::{NamespaceKind, NewRepo, OrgRole};
 use meltingface_service::{users, Hub};
 use tower::ServiceExt;
 
@@ -206,7 +207,8 @@ async fn profile_edit_persists_escaped_fields_and_safe_markdown() {
     let markup = "demo\"><tag>&";
     let escaped = "demo&#34;&#62;&#60;tag&#62;&#38;";
     let readme = "# About Alice\n\n**Hello**\n\n<script>steal()</script>\n\n\
-                  [bad](javascript:alert(1))\n\n<img src=x onerror=steal()>";
+                  [bad](javascript:alert(1)) [jump](#about-alice) [bare](README.md)\n\n\
+                  <img src=x onerror=steal()>";
     let valid = form(&[
         ("csrf", &csrf),
         ("display_name", markup),
@@ -239,11 +241,16 @@ async fn profile_edit_persists_escaped_fields_and_safe_markdown() {
     let response = fx.get("/users/alice", "").await;
     assert_eq!(response.status(), StatusCode::OK);
     let page = text(response).await;
-    assert!(page.contains(escaped), "display name should be escaped: {page}");
+    assert!(
+        page.contains(escaped),
+        "display name should be escaped: {page}"
+    );
     assert!(!page.contains(markup), "raw markup leaked");
-    assert!(page.contains("<h1>About Alice</h1>"));
+    assert!(page.contains("<h1 id=\"readme-about-alice\">About Alice</h1>"));
     assert!(page.contains("<strong>Hello</strong>"));
-    assert!(page.contains("https://example.com/docs?q=1"));
+    assert!(page.contains("href=\"#readme-about-alice\""));
+    assert!(!page.contains("href=\"README.md\""));
+    assert!(page.contains("href=\"https://example.com/docs?q=1&#38;x=2\""));
     assert!(page.contains("Sign in to follow"));
     for banned in [
         "<script>steal()",
@@ -307,7 +314,7 @@ async fn profile_edit_persists_escaped_fields_and_safe_markdown() {
 async fn profile_sections_split_visible_counts_and_keep_orgs_distinct() {
     let fx = Fixture::start().await;
     users::create_org(&fx.hub, "team").await.unwrap();
-    fx.create_repo("alice/public-model", RepoType::Model, false, 100)
+    fx.create_repo("ALICE/public-model", RepoType::Model, false, 100)
         .await;
     fx.create_repo("alice/private-model", RepoType::Model, true, 200)
         .await;
@@ -315,7 +322,7 @@ async fn profile_sections_split_visible_counts_and_keep_orgs_distinct() {
         .await;
     fx.create_repo("alice/private-dataset", RepoType::Dataset, true, 400)
         .await;
-    fx.create_repo("bob/other-model", RepoType::Model, false, 500)
+    fx.create_repo("bob/alice-other-model", RepoType::Model, false, 500)
         .await;
     fx.create_repo("team/org-model", RepoType::Model, false, 100)
         .await;
@@ -323,23 +330,33 @@ async fn profile_sections_split_visible_counts_and_keep_orgs_distinct() {
         .await;
     fx.create_repo("team/org-private", RepoType::Model, true, 300)
         .await;
+    fx.create_repo("alice-else/near-owner", RepoType::Model, false, 500)
+        .await;
+    fx.create_repo("alice", RepoType::Model, false, 500).await;
 
-    let response = fx.get("/users/alice", "").await;
+    let response = fx.get("/users/aLiCe", "").await;
     assert_eq!(response.status(), StatusCode::OK);
     let page = text(response).await;
     assert!(page.contains("User · joined"));
+    assert!(page.contains("<h1>alice</h1>"));
+    assert!(page.contains("aria-hidden=\"true\">AL</span>"));
+    assert!(page.contains("No overview yet."));
     assert!(page.contains("Models <span class=\"profile-count\">1</span>"));
     assert!(page.contains("Datasets <span class=\"profile-count\">1</span>"));
-    assert!(page.contains("/alice/public-model"));
+    assert!(page.contains("/ALICE/public-model"));
     assert!(page.contains("/datasets/alice/public-dataset"));
-    assert!(page.contains("/search?q=alice&amp;kind=model"));
-    assert!(page.contains("/search?q=alice&amp;kind=dataset"));
+    assert!(page.contains("/users/alice/repositories?kind=model"));
+    assert!(page.contains("/users/alice/repositories?kind=dataset"));
     for hidden in [
         "private-model",
         "private-dataset",
         "other-model",
+        "near-owner",
     ] {
-        assert!(!page.contains(hidden), "{hidden} leaked to anonymous viewer");
+        assert!(
+            !page.contains(hidden),
+            "{hidden} leaked to anonymous viewer"
+        );
     }
     assert!(!page.contains("action=\"/users/alice/follow\""));
     assert!(page.contains("Sign in to follow"));
@@ -358,10 +375,26 @@ async fn profile_sections_split_visible_counts_and_keep_orgs_distinct() {
     // The paginated repository list uses the same viewer visibility.
     let repos = text(fx.get("/users/alice/repositories", "").await).await;
     assert!(repos.contains("Repositories"));
-    assert!(repos.contains("/alice/public-model"));
+    assert!(repos.contains("/ALICE/public-model"));
     assert!(repos.contains("/datasets/alice/public-dataset"));
     assert!(!repos.contains("private-model"));
     assert!(!repos.contains("other-model"));
+    assert_eq!(count(&repos, "class=\"repo-card\""), 2);
+
+    let models = text(fx.get("/users/Alice/repositories?kind=model", "").await).await;
+    assert!(models.contains("/ALICE/public-model"));
+    assert_eq!(count(&models, "class=\"repo-card\""), 1);
+    for hidden in [
+        "private-model",
+        "alice-other-model",
+        "public-dataset",
+        "near-owner",
+    ] {
+        assert!(
+            !models.contains(hidden),
+            "{hidden} leaked into exact owner/list type"
+        );
+    }
 
     let (bob_session, _) = fx.login("bob").await;
     let other = text(fx.get("/users/alice", &bob_session).await).await;
@@ -372,7 +405,7 @@ async fn profile_sections_split_visible_counts_and_keep_orgs_distinct() {
 
     // Organizations reuse the split sections and browse links but are never
     // presented as followable/editable user profiles.
-    let org = fx.get("/users/team", "").await;
+    let org = fx.get("/organizations/TEAM", "").await;
     assert_eq!(org.status(), StatusCode::OK);
     let org = text(org).await;
     assert!(org.contains("Organization · joined"));
@@ -380,7 +413,7 @@ async fn profile_sections_split_visible_counts_and_keep_orgs_distinct() {
     assert!(org.contains("Datasets <span class=\"profile-count\">1</span>"));
     assert!(org.contains("/team/org-model"));
     assert!(org.contains("/datasets/team/org-dataset"));
-    assert!(org.contains("/search?q=team&amp;kind=model"));
+    assert!(org.contains("/users/team/repositories?kind=model"));
     assert!(!org.contains("org-private"));
     assert!(!org.contains("/users/team/follow"));
     assert!(!org.contains("/users/team/followers"));
@@ -389,6 +422,24 @@ async fn profile_sections_split_visible_counts_and_keep_orgs_distinct() {
         fx.get("/users/team/followers", "").await.status(),
         StatusCode::NOT_FOUND
     );
+    let url = "/users/team/repositories?kind=model";
+    let outsider = text(fx.get(url, &bob_session).await).await;
+    assert!(outsider.contains("/team/org-model"));
+    assert!(!outsider.contains("org-private"));
+    let team = fx.hub.db.org_by_name("team").await.unwrap().unwrap();
+    let bob = fx.hub.db.user_by_name("bob").await.unwrap().unwrap();
+    fx.hub
+        .db
+        .add_org_member(team.id, bob.id, OrgRole::Read)
+        .await
+        .unwrap();
+    let member = text(fx.get("/users/team", &bob_session).await).await;
+    assert!(member.contains("Models <span class=\"profile-count\">2</span>"));
+    assert!(member.contains("/team/org-private"));
+    assert!(!member.contains("/users/team/follow"));
+    assert!(text(fx.get(url, &bob_session).await)
+        .await
+        .contains("/team/org-private"));
 }
 
 #[tokio::test]
@@ -411,35 +462,56 @@ async fn follow_requires_auth_and_csrf_is_idempotent_and_excludes_disabled() {
     assert!(!fx.hub.db.is_following(bob.id, alice.id).await.unwrap());
 
     let (bob_session, bob_csrf) = fx.login("bob").await;
+    let (_, carol_csrf) = fx.login("carol").await;
     let bad_csrf = fx
         .request(
             Method::POST,
             "/users/alice/follow",
             &bob_session,
-            &form(&[("csrf", "bogus")]),
+            &form(&[("csrf", &carol_csrf)]),
         )
         .await;
     assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
     assert!(!fx.hub.db.is_following(bob.id, alice.id).await.unwrap());
 
-    let followed = fx
-        .request(
+    for method in [Method::GET, Method::HEAD] {
+        assert_eq!(
+            fx.request(method, "/users/alice/follow", &bob_session, "")
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert!(!fx.hub.db.is_following(bob.id, alice.id).await.unwrap());
+
+    let carol_id = carol.id.to_string();
+    let follow_form = form(&[
+        ("csrf", &bob_csrf),
+        ("follower_id", &carol_id),
+        ("followee_id", &carol_id),
+    ]);
+    let (first, second) = tokio::join!(
+        fx.request(
+            Method::POST,
+            "/users/ALICE/follow",
+            &bob_session,
+            &follow_form
+        ),
+        fx.request(
             Method::POST,
             "/users/alice/follow",
             &bob_session,
-            &form(&[("csrf", &bob_csrf)]),
-        )
-        .await;
-    assert_eq!(followed.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        followed.headers()[header::LOCATION].to_str().unwrap(),
-        "/users/alice"
+            &follow_form
+        ),
     );
+    for followed in [first, second] {
+        assert_eq!(followed.status(), StatusCode::SEE_OTHER);
+        assert_eq!(followed.headers()[header::LOCATION], "/users/alice");
+    }
     assert!(fx.hub.db.is_following(bob.id, alice.id).await.unwrap());
-    assert_eq!(
-        fx.hub.db.follow_counts(alice.id).await.unwrap(),
-        (1, 0)
-    );
+    assert!(!fx.hub.db.is_following(carol.id, alice.id).await.unwrap());
+    assert!(!fx.hub.db.is_following(bob.id, carol.id).await.unwrap());
+    assert_eq!(fx.hub.db.follow_counts(alice.id).await.unwrap(), (1, 0));
     assert_eq!(fx.hub.db.follow_counts(bob.id).await.unwrap(), (0, 1));
 
     // Following again is a no-op, not a duplicate or an error.
@@ -452,26 +524,23 @@ async fn follow_requires_auth_and_csrf_is_idempotent_and_excludes_disabled() {
         )
         .await;
     assert_eq!(again.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        fx.hub.db.follow_counts(alice.id).await.unwrap(),
-        (1, 0)
-    );
+    assert_eq!(fx.hub.db.follow_counts(alice.id).await.unwrap(), (1, 0));
 
     let profile = text(fx.get("/users/alice", &bob_session).await).await;
     assert!(profile.contains("action=\"/users/alice/unfollow\""));
     assert!(profile.contains(">Unfollow</button>"));
     assert!(profile.contains("<strong>1</strong> followers"));
 
-    let followers = fx.get("/users/alice/followers", &bob_session).await;
+    let followers = fx.get("/users/alice/followers", "").await;
     assert_eq!(followers.status(), StatusCode::OK);
     let followers = text(followers).await;
-    assert!(followers.contains("href=\"/users/bob\""));
+    assert!(followers.contains("class=\"profile-user-link\" href=\"/users/bob\""));
     assert!(followers.contains("1 total"));
 
     let following = fx.get("/users/bob/following", "").await;
     assert_eq!(following.status(), StatusCode::OK);
     let following = text(following).await;
-    assert!(following.contains("href=\"/users/alice\""));
+    assert!(following.contains("class=\"profile-user-link\" href=\"/users/alice\""));
 
     // Self-follow is rejected server-side and never stored.
     let (alice_session, alice_csrf) = fx.login("alice").await;
@@ -500,6 +569,11 @@ async fn follow_requires_auth_and_csrf_is_idempotent_and_excludes_disabled() {
         .await;
     assert_eq!(bad_unfollow.status(), StatusCode::FORBIDDEN);
     assert!(fx.hub.db.is_following(bob.id, alice.id).await.unwrap());
+    assert_eq!(
+        fx.get("/users/alice/unfollow", &bob_session).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(fx.hub.db.is_following(bob.id, alice.id).await.unwrap());
 
     let unfollowed = fx
         .request(
@@ -511,10 +585,7 @@ async fn follow_requires_auth_and_csrf_is_idempotent_and_excludes_disabled() {
         .await;
     assert_eq!(unfollowed.status(), StatusCode::SEE_OTHER);
     assert!(!fx.hub.db.is_following(bob.id, alice.id).await.unwrap());
-    assert_eq!(
-        fx.hub.db.follow_counts(alice.id).await.unwrap(),
-        (0, 0)
-    );
+    assert_eq!(fx.hub.db.follow_counts(alice.id).await.unwrap(), (0, 0));
     let again = fx
         .request(
             Method::POST,
@@ -540,8 +611,15 @@ async fn follow_requires_auth_and_csrf_is_idempotent_and_excludes_disabled() {
     );
 
     // Disabled accounts are hidden from profiles, follow targets and counts.
+    assert!(fx.hub.db.follow_user(alice.id, carol.id).await.unwrap());
     fx.hub.db.set_user_disabled(carol.id, true).await.unwrap();
-    assert_eq!(fx.get("/users/carol", "").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        fx.get("/users/carol", "").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let following = text(fx.get("/users/alice/following", "").await).await;
+    assert!(following.contains("0 total"));
+    assert!(!following.contains("/users/carol"));
     assert_eq!(
         fx.request(
             Method::POST,
@@ -555,20 +633,22 @@ async fn follow_requires_auth_and_csrf_is_idempotent_and_excludes_disabled() {
     );
 
     assert!(fx.hub.db.follow_user(bob.id, alice.id).await.unwrap());
-    assert_eq!(
-        fx.hub.db.follow_counts(alice.id).await.unwrap(),
-        (1, 0)
-    );
+    assert_eq!(fx.hub.db.follow_counts(alice.id).await.unwrap(), (1, 0));
     fx.hub.db.set_user_disabled(bob.id, true).await.unwrap();
-    assert_eq!(
-        fx.hub.db.follow_counts(alice.id).await.unwrap(),
-        (0, 0)
-    );
+    assert_eq!(fx.hub.db.follow_counts(alice.id).await.unwrap(), (0, 0));
     let anon_profile = text(fx.get("/users/alice", "").await).await;
     assert!(anon_profile.contains("<strong>0</strong> followers"));
     let followers = text(fx.get("/users/alice/followers", "").await).await;
     assert!(!followers.contains("href=\"/users/bob\""));
     assert!(followers.contains("No followers yet."));
+    assert!(matches!(
+        fx.hub.db.unfollow_user(bob.id, alice.id).await,
+        Err(meltingface_db::DbError::NotFound)
+    ));
+    assert!(matches!(
+        fx.hub.db.follow_user(bob.id, carol.id).await,
+        Err(meltingface_db::DbError::NotFound)
+    ));
     assert_eq!(
         fx.request(
             Method::POST,
@@ -580,6 +660,8 @@ async fn follow_requires_auth_and_csrf_is_idempotent_and_excludes_disabled() {
         .status(),
         StatusCode::FORBIDDEN
     );
+    fx.hub.db.set_user_disabled(bob.id, false).await.unwrap();
+    assert!(fx.hub.db.is_following(bob.id, alice.id).await.unwrap());
 }
 
 #[tokio::test]
@@ -596,10 +678,7 @@ async fn followers_and_following_paginate_with_real_totals() {
         assert!(fx.hub.db.follow_user(alice.id, fan.id).await.unwrap());
         assert!(fx.hub.db.follow_user(fan.id, alice.id).await.unwrap());
     }
-    assert_eq!(
-        fx.hub.db.follow_counts(alice.id).await.unwrap(),
-        (31, 31)
-    );
+    assert_eq!(fx.hub.db.follow_counts(alice.id).await.unwrap(), (31, 31));
 
     let first = text(fx.get("/users/alice/following?page=1", "").await).await;
     assert!(first.contains("31 total"));
@@ -614,11 +693,10 @@ async fn followers_and_following_paginate_with_real_totals() {
     assert!(second.contains("href=\"/users/fan"));
     assert!(second.contains("href=\"/users/alice/following?page=1\""));
     assert!(second.contains("rel=\"prev\""));
-    assert!(
-        first.contains("/users/fan00") || second.contains("/users/fan00"),
-        "both pages should cover all rows"
-    );
-    assert!(first.contains("/users/fan30") || second.contains("/users/fan30"));
+    for index in 0..31 {
+        let link = format!("href=\"/users/fan{index:02}\"");
+        assert_eq!(count(&first, &link) + count(&second, &link), 1, "{link}");
+    }
 
     let followers = text(fx.get("/users/alice/followers", "").await).await;
     assert!(followers.contains("31 total"));
@@ -627,4 +705,212 @@ async fn followers_and_following_paginate_with_real_totals() {
     let followers_page2 = text(fx.get("/users/alice/followers?page=2", "").await).await;
     assert_eq!(count(&followers_page2, "class=\"profile-user-row\""), 1);
     assert!(followers_page2.contains("href=\"/users/fan"));
+
+    for path in [
+        "/users/alice/following?page=-1",
+        "/users/alice/followers?page=1&page=2",
+    ] {
+        assert_eq!(
+            fx.get(path, "").await.status(),
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+    let overflow = text(fx.get("/users/alice/following?page=3", "").await).await;
+    assert!(overflow.contains("31 total"));
+    assert!(overflow.contains("No accounts on this page."));
+}
+
+#[tokio::test]
+async fn repository_previews_count_all_visible_rows_and_filtered_pagers_keep_scope() {
+    let fx = Fixture::start().await;
+    for index in 0..31 {
+        let repo = fx
+            .hub
+            .db
+            .create_repo(&NewRepo::new(
+                RepoType::Model,
+                &RepoId::parse(&format!("alice/model-{index:02}")).unwrap(),
+                false,
+            ))
+            .await
+            .unwrap();
+        fx.hub
+            .db
+            .bump_repo_updated_at(&repo.id, Some(index))
+            .await
+            .unwrap();
+    }
+    let disabled = fx
+        .hub
+        .db
+        .create_repo(&NewRepo::new(
+            RepoType::Model,
+            &RepoId::parse("alice/disabled-model").unwrap(),
+            false,
+        ))
+        .await
+        .unwrap();
+    fx.hub
+        .db
+        .update_repo_settings(&disabled.id, None, None, Some(true))
+        .await
+        .unwrap();
+    fx.create_repo("alice/extra-dataset", RepoType::Dataset, false, 100)
+        .await;
+
+    let overview = text(fx.get("/users/alice", "").await).await;
+    assert!(overview.contains("Models <span class=\"profile-count\">31</span>"));
+    assert_eq!(count(&overview, "class=\"repo-card\""), 7);
+    assert!(overview.contains("/alice/model-30"));
+    assert!(!overview.contains("/alice/model-00"));
+    assert!(!overview.contains("disabled-model"));
+
+    let first = text(fx.get("/users/alice/repositories?kind=model", "").await).await;
+    let second = text(
+        fx.get("/users/alice/repositories?kind=model&page=2", "")
+            .await,
+    )
+    .await;
+    assert_eq!(count(&first, "class=\"repo-card\""), 30);
+    assert_eq!(count(&second, "class=\"repo-card\""), 1);
+    assert!(first.contains("href=\"/users/alice/repositories?kind=model&#38;page=2\" rel=\"next\""));
+    assert!(
+        second.contains("href=\"/users/alice/repositories?kind=model&#38;page=1\" rel=\"prev\"")
+    );
+    assert!(second.contains("/alice/model-00"));
+    assert!(!first.contains("/alice/model-00"));
+    assert!(!first.contains("disabled-model"));
+    assert!(!first.contains("extra-dataset"));
+
+    let old_link = fx.get("/users/ALICE?page=2", "").await;
+    assert_eq!(old_link.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        old_link.headers()[header::LOCATION],
+        "/users/alice/repositories?page=2"
+    );
+    for path in [
+        "/users/alice?page=bad",
+        "/users/alice/repositories?kind=space",
+        "/users/alice/repositories?kind=model&kind=dataset",
+        "/users/alice/repositories?page=4294967296",
+    ] {
+        assert_eq!(
+            fx.get(path, "").await.status(),
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+    let empty = text(
+        fx.get("/users/alice/repositories?kind=model&page=3", "")
+            .await,
+    )
+    .await;
+    assert!(empty.contains("No repositories on this page."));
+}
+
+#[tokio::test]
+async fn ownerless_namespace_still_lists_repositories_but_has_no_account_features() {
+    let fx = Fixture::start().await;
+    fx.hub
+        .db
+        .create_namespace("Import.Old", NamespaceKind::User, i64::MAX)
+        .await
+        .unwrap();
+    fx.create_repo("import.old/model", RepoType::Model, false, 100)
+        .await;
+    let response = fx.get("/users/IMPORT%2EOLD", "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = text(response).await;
+    assert!(page.contains("<h1>Import.Old</h1>"));
+    assert!(page.contains("/import.old/model"));
+    assert!(page.contains("href=\"/users/Import.Old/repositories?kind=model\""));
+    assert!(!page.contains("Sign in to follow"));
+    for suffix in ["edit", "followers", "following"] {
+        let path = format!("/users/Import.Old/{suffix}");
+        assert_eq!(
+            fx.get(&path, "").await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_profile_edit_accepts_larger_forms_and_rejects_bad_urls() {
+    let fx = Fixture::start().await;
+    let (session, csrf) = fx.login("alice").await;
+    let readme = "🦀".repeat(2000);
+    let valid = form(&[("csrf", &csrf), ("readme", &readme), ("bio", "one\r\ntwo")]);
+    assert!(valid.len() > 8 * 1024);
+    for path in ["/new", "/users/bob/follow"] {
+        assert_eq!(
+            fx.request(Method::POST, path, &session, &valid)
+                .await
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        fx.request(Method::POST, "/settings/profile", &session, &valid)
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let saved = fx.hub.db.user_by_name("alice").await.unwrap().unwrap();
+    assert_eq!(saved.readme, readme);
+    assert_eq!(saved.bio.as_deref(), Some("one\ntwo"));
+
+    for website in [
+        "https://[broken",
+        "https://example.com:99999",
+        "https://@example.com",
+        "https://example.com@other.example",
+        "https://example.com\\docs",
+        "https://example.com/\nfoo",
+        "https:///example.com",
+        "//example.com",
+        "mailto:alice@example.com",
+    ] {
+        let data = form(&[("csrf", &csrf), ("website", website)]);
+        let response = fx
+            .request(Method::POST, "/users/alice/edit", &session, &data)
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{website:?}");
+    }
+    let too_long = form(&[("csrf", &csrf), ("readme", &format!("{readme}x"))]);
+    let response = fx
+        .request(Method::POST, "/users/alice/edit", &session, &too_long)
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(text(response)
+        .await
+        .contains("README must be at most 8000 bytes."));
+    let over_body_limit = form(&[("csrf", &csrf), ("readme", &"x".repeat(48 * 1024))]);
+    assert_eq!(
+        fx.request(
+            Method::POST,
+            "/users/alice/edit",
+            &session,
+            &over_body_limit
+        )
+        .await
+        .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(
+        fx.hub.db.user_by_name("alice").await.unwrap().unwrap(),
+        saved
+    );
+
+    // Old/imported data also goes through the link validator on read.
+    fx.hub
+        .db
+        .update_user_profile(saved.id, None, None, Some("javascript:alert(1)"), None, "")
+        .await
+        .unwrap();
+    let overview = text(fx.get("/users/alice", "").await).await;
+    assert!(!overview.contains("javascript:"));
+    assert!(!overview.contains("<dt>Website</dt>"));
 }

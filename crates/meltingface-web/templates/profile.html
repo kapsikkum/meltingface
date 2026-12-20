@@ -7,17 +7,17 @@
 <div class="cols profile-layout">
   <div class="profile-main">
     <section class="panel readme profile-overview">
-      {% if p.overview_html.is_empty() %}
+      {% if overview_html.is_empty() %}
       <p class="empty">{% if p.can_edit %}No overview yet. <a href="{{ p.edit_url }}">Edit profile</a> to add one.{% else %}No overview yet.{% endif %}</p>
       {% else %}
-      {{ p.overview_html|safe }}
+      {{ overview_html|safe }}
       {% endif %}
     </section>
 
     <section class="panel profile-section" aria-labelledby="profile-models">
       <div class="panel-head">
         <h2 id="profile-models">Models <span class="profile-count">{{ models_count }}</span></h2>
-        {% if models_count > 0 %}<a href="/search?q={{ p.name|urlencode }}&amp;kind=model">Browse all models</a>{% endif %}
+        {% if models_count > 0 %}<a href="{{ p.repos_url }}?kind=model">Browse all models</a>{% endif %}
       </div>
       {% if models.is_empty() %}
       <p class="empty">No visible models.</p>
@@ -31,7 +31,7 @@
     <section class="panel profile-section" aria-labelledby="profile-datasets">
       <div class="panel-head">
         <h2 id="profile-datasets">Datasets <span class="profile-count">{{ datasets_count }}</span></h2>
-        {% if datasets_count > 0 %}<a href="/search?q={{ p.name|urlencode }}&amp;kind=dataset">Browse all datasets</a>{% endif %}
+        {% if datasets_count > 0 %}<a href="{{ p.repos_url }}?kind=dataset">Browse all datasets</a>{% endif %}
       </div>
       {% if datasets.is_empty() %}
       <p class="empty">No visible datasets.</p>

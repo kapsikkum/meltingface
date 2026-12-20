@@ -12,7 +12,7 @@
         <span class="muted">{{ total }} total</span>
       </div>
       {% if rows.is_empty() %}
-      <p class="empty">{{ empty }}</p>
+      <p class="empty">{% if pager.page > 1 %}No accounts on this page.{% else %}{{ empty }}{% endif %}</p>
       {% else %}
       <ul class="profile-user-list">
         {% for row in rows %}
