@@ -8,6 +8,7 @@ use meltingface_db::{CardMeta, Db, DbError, NewRepo, Repo};
 use meltingface_git::{EntryKind, GitRepo};
 use meltingface_store::DynBlobStore;
 
+use crate::activity::ActivityRecorder;
 use crate::card::{parse_card, MAX_README_BYTES};
 use crate::error::{db_error, store_error};
 use crate::secret::SECRET_LEN;
@@ -33,6 +34,7 @@ pub struct Hub {
     pub lfs_upload_key: [u8; SECRET_LEN],
     /// Xet CAS ingest, when `MELT_XET_ENABLED` allows it.
     pub xet: Option<XetService>,
+    activity: ActivityRecorder,
 }
 
 impl Hub {
@@ -62,6 +64,7 @@ impl Hub {
         let db = Db::connect(&cfg.database_url())
             .await
             .map_err(|err| HfError::Internal(anyhow::anyhow!("opening database: {err}")))?;
+        let activity = ActivityRecorder::spawn(db.clone());
         Ok(Self {
             db,
             store,
@@ -70,6 +73,7 @@ impl Hub {
             secret,
             lfs_upload_key,
             xet,
+            activity,
         })
     }
 
@@ -295,6 +299,24 @@ impl Hub {
             .record_upload_grant(repo_id, oid.as_str(), size, expires)
             .await
             .map_err(db_error)
+    }
+
+    /// Enqueue one measured full-file HTTP response for `repo_id`.
+    ///
+    /// Never blocks the caller: the bounded activity queue drops measurements
+    /// under contention and logs a count, without affecting the HTTP response.
+    pub fn record_file_response(&self, repo_id: &str) {
+        self.activity.record(repo_id);
+    }
+
+    /// Wait for queued activity measurements to be applied (tests/shutdown).
+    pub async fn flush_activity(&self) {
+        self.activity.flush().await;
+    }
+
+    /// Measurements dropped because the bounded activity queue was full/closed.
+    pub fn dropped_activity_records(&self) -> u64 {
+        self.activity.dropped()
     }
 
     /// Whether `repo_id` may claim `oid`.

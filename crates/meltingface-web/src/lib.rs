@@ -9,6 +9,7 @@ mod jobs;
 mod mirrors;
 mod overview;
 mod profile;
+mod repo_stats;
 mod repos;
 mod routes;
 mod views;

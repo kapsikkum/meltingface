@@ -16,6 +16,7 @@ use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Connection, SqlitePool};
 
+mod activity;
 mod admin;
 mod audit;
 mod catalog;
@@ -34,6 +35,10 @@ mod time;
 mod tokens;
 mod users;
 
+pub use activity::{
+    utc_day, RepoActivity, RepoActivityDay, ACTIVITY_RETENTION_DAYS, ACTIVITY_WINDOW_DAYS,
+    SECONDS_PER_DAY,
+};
 pub use admin::{AdminCounts, AdminJobRow, AdminStorage, ADMIN_JOB_KIND_MAX_BYTES};
 pub use audit::AuditEntry;
 pub use catalog::{

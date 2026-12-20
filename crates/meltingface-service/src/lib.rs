@@ -5,6 +5,7 @@
 //! and the operations the API and the CLI share: create a repo, open one,
 //! import an existing git+LFS repository, and re-index its model card.
 
+mod activity;
 pub mod backup;
 pub mod card;
 pub mod commit;
@@ -26,6 +27,7 @@ pub mod users;
 pub mod watches;
 pub mod xet;
 
+pub use activity::ACTIVITY_QUEUE_CAPACITY;
 pub use backup::{
     backup_data_dir, restore_data_dir, AreaManifest, BackupManifest, RestoreReport, DB_FILE,
     FORMAT_VERSION, MANIFEST_NAME, SECRET_FILE,

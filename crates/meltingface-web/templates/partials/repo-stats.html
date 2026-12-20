@@ -1,0 +1,39 @@
+{% macro repo_activity(stats) %}
+<section class="panel repo-activity" id="repo-activity" aria-labelledby="repo-activity-heading">
+  <h2 id="repo-activity-heading">Repository activity</h2>
+  {% if stats.has_data %}
+  <dl class="kv repo-activity-totals">
+    <dt>Full-file responses</dt><dd class="repo-value">{{ stats.total }}</dd>
+    <dt>Last 30 days</dt><dd class="repo-value">{{ stats.window_total }}</dd>
+    <dt>Measured since</dt><dd class="repo-value">{{ stats.since }}</dd>
+  </dl>
+  {% if !stats.bars.is_empty() %}
+  <figure class="repo-activity-figure">
+    <figcaption class="muted small">{{ stats.chart_caption }}</figcaption>
+    <svg class="activity-chart" viewBox="0 0 300 72" preserveAspectRatio="none" role="img" aria-labelledby="repo-activity-chart-title repo-activity-chart-desc">
+      <title id="repo-activity-chart-title">Daily full-file responses (UTC)</title>
+      <desc id="repo-activity-chart-desc">{{ stats.chart_description }}</desc>
+      <line x1="0" y1="71" x2="300" y2="71" class="activity-baseline"/>
+      {% for bar in stats.bars %}
+      <rect x="{{ bar.x }}" y="{{ bar.y }}" width="{{ bar.width }}" height="{{ bar.height }}" class="activity-bar"><title>{{ bar.label }}</title></rect>
+      {% endfor %}
+    </svg>
+  </figure>
+  <details class="activity-days">
+    <summary>Daily counts (UTC)</summary>
+    <div class="tbl-wrap" tabindex="0" role="region" aria-label="Daily full-file responses">
+      <table class="tbl activity-table">
+        <thead><tr><th scope="col">UTC date</th><th scope="col">Full-file responses</th></tr></thead>
+        <tbody>
+          {% for row in stats.rows %}<tr><th scope="row">{{ row.day }}</th><td>{{ row.count }}</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% endif %}
+  {% else %}
+  <p class="empty repo-activity-empty">No measured activity yet. Measurement starts with this repository's first successful full-file GET response; earlier activity is not recorded.</p>
+  {% endif %}
+  <p class="muted small repo-activity-note">Counts successful full-file HTTP GET responses served, once per response. HEAD, ranged or partial (206) requests, 304s, failed or denied requests, Git pack transfers and native Xet transfers are excluded. These are response counts, not unique users, model downloads or completed transfers.</p>
+</section>
+{% endmacro %}

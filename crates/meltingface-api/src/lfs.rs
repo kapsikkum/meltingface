@@ -49,7 +49,7 @@ use serde_json::{json, Value};
 use tokio_util::io::ReaderStream;
 
 use crate::error::header_value;
-use crate::resolve::{plan_range, RangeUnsatisfiable};
+use crate::resolve::{plan_range, RangePlan, RangeUnsatisfiable};
 use crate::state::AppState;
 use crate::util::{query_pairs, query_value};
 
@@ -805,6 +805,13 @@ pub async fn object(
             }
         }
     };
+
+    if method == Method::GET
+        && !headers.contains_key(header::RANGE)
+        && matches!(plan, RangePlan::Full { .. })
+    {
+        state.hub.record_file_response(&repo.id);
+    }
 
     let mut response = Response::new(body);
     *response.status_mut() = plan.status();

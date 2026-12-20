@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% import "partials/ui.html" as ui %}
+{% import "partials/repo-stats.html" as repo_stats %}
 {% block title %}{{ repo.id }} · meltingface{% endblock %}
 {% block content %}
 {% call ui::repo_header(repo) %}
@@ -35,6 +36,8 @@
       </ul>
       {% endif %}
     </section>
+
+    {% call repo_stats::repo_activity(stats) %}
 
     <section class="panel repo-usage" id="repo-usage">
       <h2>Use this repository</h2>

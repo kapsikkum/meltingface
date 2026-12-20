@@ -155,6 +155,7 @@ struct Card {
     legacy: String,
     python: String,
     clone: String,
+    stats: crate::repo_stats::View,
 }
 
 struct Tag {
@@ -255,6 +256,7 @@ async fn card(
             })
         })
         .filter(|value| !value.is_empty());
+    let stats = crate::repo_stats::load(state, &row.id).await?;
     render(Card {
         ctx,
         repo,
@@ -267,6 +269,7 @@ async fn card(
         legacy,
         python,
         clone,
+        stats,
         downloads: row.downloads,
         updated: date(row.updated_at),
         pipeline: row.pipeline_tag.clone(),

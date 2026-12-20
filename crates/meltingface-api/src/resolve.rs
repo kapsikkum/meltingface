@@ -341,6 +341,12 @@ async fn resolve(
                 .map_err(store_failure)?;
             Body::from_stream(ReaderStream::with_capacity(reader, STREAM_BUFFER))
         };
+        if method == Method::GET
+            && !headers.contains_key(header::RANGE)
+            && matches!(plan, RangePlan::Full { .. })
+        {
+            state.hub.record_file_response(&repo.id);
+        }
         return Ok(respond(plan.status(), response_headers, body));
     }
 
@@ -373,6 +379,12 @@ async fn resolve(
         };
         Body::from(slice)
     };
+    if method == Method::GET
+        && !headers.contains_key(header::RANGE)
+        && matches!(plan, RangePlan::Full { .. })
+    {
+        state.hub.record_file_response(&repo.id);
+    }
     Ok(respond(plan.status(), response_headers, body))
 }
 
