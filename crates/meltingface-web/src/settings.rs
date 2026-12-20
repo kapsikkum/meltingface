@@ -1,9 +1,6 @@
 //! Repository settings: visibility, storage accounting, Xet capability,
 //! rename/transfer and the separate deletion danger zone.
 
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-
 use askama::Template;
 use axum::extract::Request;
 use axum::http::{Method, StatusCode};
@@ -14,6 +11,7 @@ use meltingface_service::{db_error, ensure_writable};
 use serde::Deserialize;
 
 use crate::browse::{PageQuery, Pager};
+use crate::git_storage;
 use crate::repos::{shell_word, Header};
 use crate::routes::{repo_url, transport_url};
 use crate::views::{date, form, query, render, render_with_status, size, Context, WebError};
@@ -21,15 +19,6 @@ use crate::WebState;
 
 const LARGE_FILES_PER_PAGE: usize = 50;
 const MAX_PAGE: u32 = 10_000;
-const GIT_MEASURE_ENTRIES: usize = 100_000;
-const GIT_MEASURE_DEPTH: usize = 64;
-const GIT_MEASURE_TIME: Duration = Duration::from_millis(750);
-const GIT_MEASURE_TIMEOUT: Duration = Duration::from_secs(1);
-
-enum GitMeasurement {
-    Measured(u64),
-    Unavailable,
-}
 
 struct StorageView {
     lfs_bytes: String,
@@ -62,7 +51,7 @@ struct SettingsPage {
     delete_error: Option<String>,
     move_owner: String,
     move_name: String,
-    storage: StorageView,
+    storage: Option<StorageView>,
     xet: XetView,
 }
 
@@ -143,6 +132,11 @@ pub(crate) async fn page(
     request: Request,
 ) -> Result<Response, WebError> {
     if request.method() != Method::POST {
+        let storage = if request.method() == Method::GET {
+            Some(load_storage(state, row).await?)
+        } else {
+            None
+        };
         return settings_response(
             state,
             ctx,
@@ -153,23 +147,20 @@ pub(crate) async fn page(
             None,
             None,
             None,
+            storage,
             StatusCode::OK,
-        )
-        .await;
+        );
     }
     let input = form::<SettingsForm>(request).await?;
     ctx.check_csrf(&input.csrf)?;
     ensure_writable(row)?;
-    let action = if input.action.is_empty() {
-        if input.visibility.is_empty() {
-            ""
-        } else {
-            "visibility"
-        }
-    } else {
-        input.action.as_str()
-    };
-    match action {
+    if input.expected_id != row.id {
+        return Err(HfError::Conflict(
+            "The repository changed or this form is stale. Reload settings and try again.".into(),
+        )
+        .into());
+    }
+    match input.action.as_str() {
         "visibility" => visibility_post(state, ctx, repo, row, input).await,
         "move" => move_post(state, ctx, repo, row, input).await,
         "delete" => delete_post(state, ctx, repo, row, input).await,
@@ -195,35 +186,19 @@ async fn visibility_post(
             None,
             None,
             None,
+            None,
             StatusCode::BAD_REQUEST,
-        )
-        .await;
+        );
     };
     let id = row.repo_id().map_err(WebError::internal)?;
-    let expected = (!input.expected_id.is_empty()).then_some(input.expected_id.as_str());
     match state
         .app
         .hub
-        .set_visibility_for_checked(&ctx.actor, row.kind(), &id, expected, private)
+        .set_visibility_for_checked(&ctx.actor, row.kind(), &id, &input.expected_id, private)
         .await
     {
         Ok(updated) => {
             Ok(Redirect::to(&format!("{}/settings", repo_url(&updated))).into_response())
-        }
-        Err(HfError::Conflict(_)) => {
-            settings_response(
-                state,
-                ctx,
-                repo,
-                row,
-                Some("The repository changed or this form is stale. Reload settings and try again.".into()),
-                None,
-                None,
-                None,
-                None,
-                StatusCode::CONFLICT,
-            )
-            .await
         }
         Err(err) => Err(err.into()),
     }
@@ -251,9 +226,9 @@ async fn move_post(
             None,
             keep_owner,
             keep_name,
+            None,
             StatusCode::BAD_REQUEST,
-        )
-        .await;
+        );
     }
     let to = match RepoId::new(Some(owner), name) {
         Ok(to) => to,
@@ -265,15 +240,15 @@ async fn move_post(
                 row,
                 None,
                 Some(
-                    "Use 1–96 letters, digits, dots, underscores or hyphens for the owner and name; the name cannot end with .git."
+                    "Use 1–96 letters, digits, dots, underscores or hyphens for each field. Start with a letter or digit, and do not end with .git."
                         .into(),
                 ),
                 None,
                 keep_owner,
                 keep_name,
+                None,
                 StatusCode::BAD_REQUEST,
-            )
-            .await;
+            );
         }
     };
     let from = row.repo_id().map_err(WebError::internal)?;
@@ -288,9 +263,9 @@ async fn move_post(
             None,
             keep_owner,
             keep_name,
+            None,
             StatusCode::BAD_REQUEST,
-        )
-        .await;
+        );
     }
     match state
         .app
@@ -299,8 +274,7 @@ async fn move_post(
         .await
     {
         Ok(moved) => moved_response(state, ctx, row, &moved),
-        Err(HfError::BadRequest(message)) => {
-            settings_response(
+        Err(HfError::BadRequest(message)) => settings_response(
                 state,
                 ctx,
                 repo,
@@ -310,50 +284,10 @@ async fn move_post(
                 None,
                 keep_owner,
                 keep_name,
+                None,
                 StatusCode::BAD_REQUEST,
-            )
-            .await
-        }
-        Err(HfError::Forbidden) => {
-            settings_response(
-                state,
-                ctx,
-                repo,
-                row,
-                None,
-                Some(
-                    "You do not have permission to move this repository to that destination namespace."
-                        .into(),
-                ),
-                None,
-                keep_owner,
-                keep_name,
-                StatusCode::FORBIDDEN,
-            )
-            .await
-        }
-        Err(HfError::Conflict(message)) => {
-            let message = if message.contains("Repository changed") {
-                "The repository changed or this form is stale. Reload settings and try again."
-            } else {
-                "A repository already exists at that owner and name, or the destination is unavailable."
-            };
-            settings_response(
-                state,
-                ctx,
-                repo,
-                row,
-                None,
-                Some(message.into()),
-                None,
-                keep_owner,
-                keep_name,
-                StatusCode::CONFLICT,
-            )
-            .await
-        }
-        Err(HfError::QuotaExceeded) => {
-            settings_response(
+        ),
+        Err(HfError::QuotaExceeded) => settings_response(
                 state,
                 ctx,
                 repo,
@@ -366,10 +300,9 @@ async fn move_post(
                 None,
                 keep_owner,
                 keep_name,
+                None,
                 StatusCode::INSUFFICIENT_STORAGE,
-            )
-            .await
-        }
+        ),
         Err(err) => Err(err.into()),
     }
 }
@@ -395,42 +328,33 @@ async fn delete_post(
             )),
             None,
             None,
+            None,
             StatusCode::BAD_REQUEST,
-        )
-        .await;
+        );
     }
     let id = row.repo_id().map_err(WebError::internal)?;
     match state
         .app
         .hub
-        .delete_repo_for_checked(&ctx.actor, row.kind(), &id, &input.expected_id)
+        .delete_repo_for_checked(
+            &ctx.actor,
+            row.kind(),
+            &id,
+            &input.expected_id,
+            &input.confirm,
+        )
         .await
     {
         Ok(_) => render(DeletedPage {
             ctx,
             repo_id: full_id,
         }),
-        Err(HfError::Conflict(_)) => {
-            settings_response(
-                state,
-                ctx,
-                repo,
-                row,
-                None,
-                None,
-                Some("The repository changed or this form is stale. Reload settings and try again.".into()),
-                None,
-                None,
-                StatusCode::CONFLICT,
-            )
-            .await
-        }
         Err(err) => Err(err.into()),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn settings_response(
+fn settings_response(
     state: &WebState,
     ctx: Context,
     repo: Header,
@@ -440,9 +364,9 @@ async fn settings_response(
     delete_error: Option<String>,
     move_owner: Option<String>,
     move_name: Option<String>,
+    storage: Option<StorageView>,
     status: StatusCode,
 ) -> Result<Response, WebError> {
-    let storage = load_storage(state, row).await?;
     let xet = xet_view(state, row);
     let page = SettingsPage {
         ctx,
@@ -471,18 +395,14 @@ pub(crate) async fn files(
     let page = query::<PageQuery>(&request)?.page.clamp(1, MAX_PAGE);
     let offset = (page as usize - 1) * LARGE_FILES_PER_PAGE;
     let hub = &state.app.hub;
-    let usage = hub.db.repo_lfs_usage(&row.id).await.map_err(db_error)?;
-    let (objects, total) = hub
+    let (objects, usage) = hub
         .db
-        .repo_lfs_inventory(
-            &row.id,
-            LARGE_FILES_PER_PAGE as i64,
-            offset as i64,
-        )
+        .repo_lfs_inventory(&row.id, LARGE_FILES_PER_PAGE as i64, offset as i64)
         .await
         .map_err(db_error)?;
-    let has_more = offset.saturating_add(objects.len())
-        < usize::try_from(total.max(0)).unwrap_or(usize::MAX);
+    let has_more = page < MAX_PAGE
+        && offset.saturating_add(objects.len())
+            < usize::try_from(usage.object_count).unwrap_or(usize::MAX);
     let pager = Pager::new(&format!("{}/settings/files", repo.base), page, has_more);
     let total_bytes_exact = usage.total_bytes.max(0) as u64;
     render(FilesPage {
@@ -520,11 +440,13 @@ fn visibility_policy(row: &Repo) -> String {
         } else {
             text.push_str(" While public, anyone can read it.");
         }
-        text.push_str(" Rename, transfer and deletion are unavailable because mirrors are read-only.");
+        text.push_str(
+            " Rename, transfer and deletion are unavailable because mirrors are read-only.",
+        );
         text
     } else if row.private {
         String::from(
-            "Private repositories are visible to their namespace owners, organization members with access, granted collaborators, and site administrators. Reads and writes follow the repository permission policy: write and admin actions require the matching role, and site administrators can administer every repository.",
+            "Private repositories are visible to their namespace owners, organization members with access, granted collaborators, and site administrators. Pushing requires write permission; changing settings requires repository admin permission.",
         )
     } else if row.gated {
         String::from(
@@ -532,7 +454,7 @@ fn visibility_policy(row: &Repo) -> String {
         )
     } else {
         String::from(
-            "Anyone can read this public repository. Pushing and changing settings require write or admin permission: namespace owners, organization members with the matching role, granted collaborators, and site administrators.",
+            "Anyone can read this public repository. Pushing requires write permission; changing settings requires repository admin permission. Site administrators can administer every repository, subject to mirror restrictions.",
         )
     };
     if row.disabled {
@@ -559,20 +481,20 @@ fn xet_view(state: &WebState, row: &Repo) -> XetView {
     let (upload_state, upload_detail, upload_enabled) = if xet.is_some() {
         (
             "Enabled on this instance",
-            "This server accepts Xet uploads for repositories. huggingface_hub clients with hf_xet use the Xet path automatically; Git LFS uploads still use the LFS endpoint.",
+            "This server issues Xet upload tokens for authorized writers and supported revisions. Compatible clients can use Xet; Git LFS uploads still use the LFS endpoint.",
             true,
         )
     } else {
         (
             "Disabled on this instance",
-            "Xet upload ingest is turned off on this server (MELT_XET_ENABLED=0). LFS uploads still work; clients that use Xet must disable it (HF_HUB_DISABLE_XET=1) or upload through LFS.",
+            "Xet upload ingest is turned off on this server (MELT_XET_ENABLED=0). Use a client or transport that supports Git LFS uploads instead.",
             false,
         )
     };
     let (download_state, download_detail, download_enabled) = if reads_enabled {
         (
-            "Enabled for verified files",
-            "Clients that negotiate Xet can download files that have a verified local Xet manifest; files without one fall back to plain HTTP/LFS.",
+            "Available for eligible files",
+            "The resolve endpoint advertises native Xet only for eligible local LFS files with a verified Xet manifest, on a negotiated HEAD request without Range. Public anonymous access or a Hub bearer token can use it; browser sessions and Basic auth use HTTP/LFS.",
             true,
         )
     } else {
@@ -594,15 +516,13 @@ fn xet_view(state: &WebState, row: &Repo) -> XetView {
 
 async fn load_storage(state: &WebState, row: &Repo) -> Result<StorageView, WebError> {
     let hub = &state.app.hub;
-    let usage = hub.db.repo_lfs_usage(&row.id);
-    let git = measure_git_storage(hub.repo_path(row));
-    let (usage, git) = tokio::join!(usage, git);
-    let usage = usage.map_err(db_error)?;
-    let lfs_bytes_exact = usage.total_bytes.max(0) as u64;
-    let (git_bytes, git_bytes_exact) = match git {
-        GitMeasurement::Measured(bytes) => (Some(size(bytes)), Some(bytes)),
-        GitMeasurement::Unavailable => (None, None),
+    let usage = hub.db.repo_lfs_usage(&row.id).await.map_err(db_error)?;
+    let git_bytes_exact = if meltingface_service::xet::valid_repo_id(&row.id) {
+        git_storage::measure(hub.repo_path(row), &state.git_measurements).await
+    } else {
+        None
     };
+    let lfs_bytes_exact = usage.total_bytes.max(0) as u64;
     Ok(StorageView {
         lfs_bytes: size(lfs_bytes_exact),
         lfs_bytes_exact,
@@ -612,60 +532,9 @@ async fn load_storage(state: &WebState, row: &Repo) -> Result<StorageView, WebEr
         } else {
             "local filesystem shared store"
         },
-        git_bytes,
+        git_bytes: git_bytes_exact.map(size),
         git_bytes_exact,
     })
-}
-
-async fn measure_git_storage(path: PathBuf) -> GitMeasurement {
-    let task = tokio::task::spawn_blocking(move || measure_git_dir(&path));
-    match tokio::time::timeout(GIT_MEASURE_TIMEOUT, task).await {
-        Ok(Ok(Some(bytes))) => GitMeasurement::Measured(bytes),
-        _ => GitMeasurement::Unavailable,
-    }
-}
-
-fn measure_git_dir(root: &Path) -> Option<u64> {
-    let started = Instant::now();
-    let root_meta = std::fs::symlink_metadata(root).ok()?;
-    if !root_meta.file_type().is_dir() || root_meta.file_type().is_symlink() {
-        return None;
-    }
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    let mut entries = 0usize;
-    let mut total = 0u64;
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > GIT_MEASURE_DEPTH || started.elapsed() > GIT_MEASURE_TIME {
-            return None;
-        }
-        let listing = std::fs::read_dir(&dir).ok()?;
-        for item in listing {
-            if started.elapsed() > GIT_MEASURE_TIME {
-                return None;
-            }
-            entries = entries.checked_add(1)?;
-            if entries > GIT_MEASURE_ENTRIES {
-                return None;
-            }
-            let item = item.ok()?;
-            let meta = std::fs::symlink_metadata(item.path()).ok()?;
-            let file_type = meta.file_type();
-            if file_type.is_symlink() {
-                return None;
-            }
-            if file_type.is_dir() {
-                if depth >= GIT_MEASURE_DEPTH {
-                    return None;
-                }
-                stack.push((item.path(), depth + 1));
-            } else if file_type.is_file() {
-                total = total.checked_add(meta.len())?;
-            } else {
-                return None;
-            }
-        }
-    }
-    Some(total)
 }
 
 fn moved_response(

@@ -4,6 +4,7 @@ mod account;
 mod browse;
 mod cards;
 mod discovery;
+mod git_storage;
 mod jobs;
 mod mirrors;
 mod overview;
@@ -46,6 +47,7 @@ pub(crate) struct WebState {
     pub login: Arc<LoginLimits>,
     pub metadata_checks: Arc<Semaphore>,
     pub mirror_plans: Arc<Semaphore>,
+    pub git_measurements: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -88,6 +90,7 @@ pub async fn router(app: Arc<AppState>) -> anyhow::Result<Router> {
         login: Arc::new(LoginLimits::default()),
         metadata_checks: Arc::new(Semaphore::new(METADATA_CONCURRENCY)),
         mirror_plans: Arc::new(Semaphore::new(2)),
+        git_measurements: Arc::new(Semaphore::new(2)),
     };
     let mcp_enabled = app.hub.cfg.mcp_enabled;
     let api = meltingface_api::router(app);

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::Request;
@@ -8,6 +9,7 @@ use meltingface_api::AppState;
 use meltingface_auth::{Actor, AuthConfig, Scope};
 use meltingface_core::{Config, RepoId, RepoType};
 use meltingface_db::{NewMirror, Repo};
+use meltingface_git::{CommitBuilder, RefExpect, Signature};
 use meltingface_service::{users, Hub, XetService};
 use tower::ServiceExt;
 
@@ -68,6 +70,9 @@ impl Fixture {
                     .uri(uri)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .header(header::COOKIE, cookie)
+                    .header(header::HOST, "request-host.invalid")
+                    .header(header::FORWARDED, "host=forwarded.invalid;proto=https")
+                    .header("x-forwarded-host", "proxy-host.invalid")
                     .body(Body::from(body.to_owned()))
                     .unwrap(),
             )
@@ -183,6 +188,25 @@ fn oid(index: usize) -> String {
     format!("{index:064x}")
 }
 
+fn move_form(csrf: &str, repo: &Repo, owner: &str, name: &str) -> String {
+    form(&[
+        ("csrf", csrf),
+        ("action", "move"),
+        ("expected_id", &repo.id),
+        ("owner", owner),
+        ("name", name),
+    ])
+}
+
+fn delete_form(csrf: &str, repo: &Repo) -> String {
+    form(&[
+        ("csrf", csrf),
+        ("action", "delete"),
+        ("expected_id", &repo.id),
+        ("confirm", &repo.full_id()),
+    ])
+}
+
 #[tokio::test]
 async fn settings_reports_policy_accounting_and_honest_xet_status_for_models_and_datasets() {
     let fx = Fixture::start().await;
@@ -196,26 +220,10 @@ async fn settings_reports_policy_accounting_and_honest_xet_status_for_models_and
             .await
             .unwrap();
     }
-    fx.hub
-        .db
-        .mark_lfs_ref(&demo.id, &oid(1))
-        .await
-        .unwrap();
-    fx.hub
-        .db
-        .mark_lfs_ref(&demo.id, &oid(2))
-        .await
-        .unwrap();
-    fx.hub
-        .db
-        .mark_lfs_ref(&other.id, &oid(1))
-        .await
-        .unwrap();
-    fx.hub
-        .db
-        .mark_lfs_ref(&other.id, &oid(3))
-        .await
-        .unwrap();
+    fx.hub.db.mark_lfs_ref(&demo.id, &oid(1)).await.unwrap();
+    fx.hub.db.mark_lfs_ref(&demo.id, &oid(2)).await.unwrap();
+    fx.hub.db.mark_lfs_ref(&other.id, &oid(1)).await.unwrap();
+    fx.hub.db.mark_lfs_ref(&other.id, &oid(3)).await.unwrap();
     for _ in 0..3 {
         fx.hub.db.incr_repo_downloads(&demo.id).await.unwrap();
     }
@@ -237,7 +245,7 @@ async fn settings_reports_policy_accounting_and_honest_xet_status_for_models_and
         "Measured Git storage",
         "Disabled on this instance",
         "Plain HTTP/LFS only",
-        "Pushing and changing settings require write or admin permission",
+        "changing settings requires repository admin permission",
         "/alice/demo/settings/files",
     ] {
         assert!(page.contains(expected), "missing {expected:?}");
@@ -263,14 +271,18 @@ async fn settings_reports_policy_accounting_and_honest_xet_status_for_models_and
 #[tokio::test]
 async fn settings_show_enabled_xet_and_mirror_read_only_without_forms() {
     let fx = Fixture::with_xet(true, true).await;
-    let normal = fx.create_repo("alice/normal", RepoType::Model, false).await;
-    let mirrored = fx.create_repo("alice/mirrored", RepoType::Model, false).await;
+    fx.create_repo("alice/normal", RepoType::Model, false).await;
+    let mirrored = fx
+        .create_repo("alice/mirrored", RepoType::Model, false)
+        .await;
     fx.mark_mirror(&mirrored.id).await;
+    let before = fx.hub.db.repo_by_id(&mirrored.id).await.unwrap().unwrap();
     let (session, csrf) = fx.login("alice").await;
 
     let page = text(fx.get("/alice/normal/settings", &session).await).await;
     assert!(page.contains("Enabled on this instance"));
-    assert!(page.contains("Enabled for verified files"));
+    assert!(page.contains("Available for eligible files"));
+    assert!(page.contains("negotiated HEAD request without Range"));
 
     let response = fx.get("/alice/mirrored/settings", &session).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -285,10 +297,7 @@ async fn settings_show_enabled_xet_and_mirror_read_only_without_forms() {
 
     for (action, extra) in [
         ("visibility", vec![("visibility", "private")]),
-        (
-            "move",
-            vec![("owner", "alice"), ("name", "moved-mirror")],
-        ),
+        ("move", vec![("owner", "alice"), ("name", "moved-mirror")]),
         ("delete", vec![("confirm", "alice/mirrored")]),
     ] {
         let mut pairs = vec![
@@ -307,10 +316,26 @@ async fn settings_show_enabled_xet_and_mirror_read_only_without_forms() {
             .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{action}");
     }
-    let unchanged = fx.hub.db.repo_by_id(&mirrored.id).await.unwrap().unwrap();
-    assert!(!unchanged.private);
-    assert_eq!(unchanged.name, "mirrored");
-    assert_eq!(fx.hub.db.repo_by_id(&normal.id).await.unwrap().unwrap().name, "normal");
+    assert_eq!(
+        fx.hub.db.repo_by_id(&mirrored.id).await.unwrap(),
+        Some(before)
+    );
+    assert!(fx.hub.repo_path(&mirrored).is_dir());
+    assert!(audit_actions(&fx, "model:alice/mirrored").await.is_empty());
+    assert!(audit_actions(&fx, "model:alice/moved-mirror")
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn settings_distinguish_upload_ingest_from_native_downloads() {
+    let fx = Fixture::with_xet(true, false).await;
+    fx.create_repo("alice/normal", RepoType::Model, false).await;
+    let (session, _) = fx.login("alice").await;
+    let page = text(fx.get("/alice/normal/settings", &session).await).await;
+    assert!(page.contains("Enabled on this instance"));
+    assert!(page.contains("Plain HTTP/LFS only"));
+    assert!(page.contains("no per-repository Xet switch"));
 }
 
 #[tokio::test]
@@ -320,7 +345,7 @@ async fn settings_actions_require_admin_and_csrf_without_mutation() {
         .await
         .unwrap();
     let repo = fx.create_repo("alice/demo", RepoType::Model, false).await;
-    let (alice_session, alice_csrf) = fx.login("alice").await;
+    let (alice_session, _) = fx.login("alice").await;
     let (bob_session, bob_csrf) = fx.login("bob").await;
     let (root_session, _) = fx.login("root").await;
 
@@ -358,6 +383,21 @@ async fn settings_actions_require_admin_and_csrf_without_mutation() {
             )
             .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{action}");
+        // Bob's valid token must not authorize a mutation in Alice's session.
+        assert_eq!(
+            fx.request(
+                Method::POST,
+                "/alice/demo/settings",
+                &alice_session,
+                &form(&pairs)
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN,
+            "{action}"
+        );
+        let unchanged = fx.hub.db.repo_by_id(&repo.id).await.unwrap().unwrap();
+        assert_eq!(unchanged, repo);
     }
     let bad_csrf = form(&[
         ("csrf", "bogus"),
@@ -381,7 +421,78 @@ async fn settings_actions_require_admin_and_csrf_without_mutation() {
     assert_eq!(unchanged.namespace.as_deref(), Some("alice"));
     assert_eq!(unchanged.name, "demo");
     assert!(audit_actions(&fx, "model:alice/demo").await.is_empty());
-    assert!(alice_csrf.len() > 10);
+    assert!(audit_actions(&fx, "model:bob/stolen").await.is_empty());
+    assert!(fx.hub.repo_path(&repo).is_dir());
+}
+
+#[tokio::test]
+async fn org_admin_can_manage_org_repos_but_only_site_admin_can_manage_unrelated_repos() {
+    let fx = Fixture::start().await;
+    users::create_org(&fx.hub, "team").await.unwrap();
+    users::add_org_member(&fx.hub, "team", "alice", "admin")
+        .await
+        .unwrap();
+    users::add_org_member(&fx.hub, "team", "bob", "write")
+        .await
+        .unwrap();
+    users::create_user(&fx.hub, "root", None, PASSWORD, true)
+        .await
+        .unwrap();
+    let team = fx.create_repo("team/project", RepoType::Model, false).await;
+    let personal = fx.create_repo("bob/personal", RepoType::Model, false).await;
+    let (alice, alice_csrf) = fx.login("alice").await;
+    let (bob, bob_csrf) = fx.login("bob").await;
+    let (root, root_csrf) = fx.login("root").await;
+    let org_path = "/team/project/settings";
+    let personal_path = "/bob/personal/settings";
+
+    for (path, session, body, repo) in [
+        (org_path, &bob, delete_form(&bob_csrf, &team), &team),
+        (
+            personal_path,
+            &alice,
+            delete_form(&alice_csrf, &personal),
+            &personal,
+        ),
+    ] {
+        assert_eq!(
+            fx.request(Method::POST, path, session, &body)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            &fx.hub.db.repo_by_id(&repo.id).await.unwrap().unwrap(),
+            repo
+        );
+        assert!(fx.hub.repo_path(repo).is_dir());
+        assert!(audit_actions(&fx, &format!("model:{}", repo.full_id()))
+            .await
+            .is_empty());
+    }
+
+    for (path, session, body, repo) in [
+        (org_path, &alice, delete_form(&alice_csrf, &team), &team),
+        (
+            personal_path,
+            &root,
+            delete_form(&root_csrf, &personal),
+            &personal,
+        ),
+    ] {
+        assert_eq!(
+            fx.request(Method::POST, path, session, &body)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert!(fx.hub.db.repo_by_id(&repo.id).await.unwrap().is_none());
+        assert!(!fx.hub.repo_path(repo).exists());
+        assert_eq!(
+            audit_actions(&fx, &format!("model:{}", repo.full_id())).await,
+            ["repo.delete"]
+        );
+    }
 }
 
 #[tokio::test]
@@ -403,16 +514,23 @@ async fn settings_validate_exact_delete_confirmation_and_rename_destination() {
             ("confirm", confirmation),
         ]);
         let response = fx.request(Method::POST, path, &session, &body).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{confirmation:?}");
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{confirmation:?}"
+        );
         let page = text(response).await;
         assert!(page.contains("exactly to confirm deletion"));
+        assert!(!page.contains("Measured Git storage"));
         assert!(fx.hub.db.repo_by_id(&repo.id).await.unwrap().is_some());
     }
 
     for (owner, name) in [
         ("alice", "bad name"),
+        ("alice", "bad\"<script>"),
         ("bad/owner", "valid"),
         ("alice", "ends.git"),
+        ("alice", "API"),
         ("", "valid"),
         ("alice", ""),
         ("alice", "demo"),
@@ -432,6 +550,11 @@ async fn settings_validate_exact_delete_confirmation_and_rename_destination() {
         );
         let page = text(response).await;
         assert!(page.contains("role=\"alert\""));
+        assert!(!page.contains("Measured Git storage"));
+        if name.contains('<') {
+            assert!(!page.contains(name));
+            assert!(page.contains("bad&#34;&#60;script&#62;"));
+        }
         let unchanged = fx.hub.db.repo_by_id(&repo.id).await.unwrap().unwrap();
         assert_eq!(unchanged.namespace.as_deref(), Some("alice"));
         assert_eq!(unchanged.name, "demo");
@@ -446,9 +569,7 @@ async fn settings_validate_exact_delete_confirmation_and_rename_destination() {
     ]);
     let response = fx.request(Method::POST, path, &session, &forbidden).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert!(text(response)
-        .await
-        .contains("do not have permission"));
+    assert!(!text(response).await.contains("Measured Git storage"));
     let unchanged = fx.hub.db.repo_by_id(&repo.id).await.unwrap().unwrap();
     assert_eq!(unchanged.namespace.as_deref(), Some("alice"));
     assert_eq!(unchanged.name, "demo");
@@ -473,6 +594,26 @@ async fn rename_and_transfer_report_new_url_only_after_success_and_follow_quota(
         .await
         .unwrap();
     let repo = fx.create_repo("alice/demo", RepoType::Model, false).await;
+    let git = fx.hub.open_git(&repo).unwrap();
+    let sig = Signature::new("Fixture", "fixture@example.test", 1, 0);
+    let mut builder = CommitBuilder::new(git.clone(), None);
+    builder
+        .put_file("README.md", b"fixture\n".to_vec())
+        .unwrap();
+    let tip = builder
+        .commit(
+            sig.clone(),
+            sig,
+            "fixture",
+            "refs/heads/main",
+            RefExpect::MustNotExist,
+        )
+        .await
+        .unwrap()
+        .commit;
+    git.create_branch("other-branch", &tip).await.unwrap();
+    let refs = git.snapshot_refs().await.unwrap();
+    assert_eq!(refs.len(), 2);
     let (session, csrf) = fx.login("alice").await;
     let path = "/alice/demo/settings";
 
@@ -481,15 +622,18 @@ async fn rename_and_transfer_report_new_url_only_after_success_and_follow_quota(
         ("action", "move"),
         ("expected_id", repo.id.as_str()),
         ("owner", "alice"),
-        ("name", "renamed"),
+        ("name", "tree"),
     ]);
     let response = fx.request(Method::POST, path, &session, &renamed).await;
     assert_eq!(response.status(), StatusCode::OK);
     let page = text(response).await;
     assert!(page.contains("Repository moved"));
-    assert!(page.contains("http://meltingface.test/alice/renamed"));
+    assert!(page.contains("href=\"http://meltingface.test/alice/%74ree\""));
+    assert!(page.contains("git clone http://meltingface.test/alice/%74ree"));
+    assert!(!page.contains(".invalid"));
     assert!(page.contains("git remote set-url origin"));
-    assert!(page.contains("not promised to redirect"));
+    assert!(page.contains("does not create a redirect"));
+    assert!(!page.contains("http://meltingface.test/alice/demo"));
     assert!(fx
         .hub
         .find_repo(RepoType::Model, &RepoId::parse("alice/demo").unwrap())
@@ -498,12 +642,12 @@ async fn rename_and_transfer_report_new_url_only_after_success_and_follow_quota(
         .is_none());
     let moved = fx
         .hub
-        .find_repo(RepoType::Model, &RepoId::parse("alice/renamed").unwrap())
+        .find_repo(RepoType::Model, &RepoId::parse("alice/tree").unwrap())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(moved.id, repo.id);
-    assert!(audit_actions(&fx, "model:alice/renamed")
+    assert!(audit_actions(&fx, "model:alice/tree")
         .await
         .contains(&"repo.move".to_owned()));
 
@@ -515,7 +659,12 @@ async fn rename_and_transfer_report_new_url_only_after_success_and_follow_quota(
         ("name", "transferred"),
     ]);
     let response = fx
-        .request(Method::POST, "/alice/renamed/settings", &session, &transferred)
+        .request(
+            Method::POST,
+            "/alice/%74ree/settings",
+            &session,
+            &transferred,
+        )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let page = text(response).await;
@@ -528,6 +677,17 @@ async fn rename_and_transfer_report_new_url_only_after_success_and_follow_quota(
         .unwrap()
         .unwrap();
     assert_eq!(moved.namespace.as_deref(), Some("team"));
+    assert_eq!(moved.id, repo.id);
+    assert_eq!(moved.default_branch, "main");
+    assert_eq!(
+        fx.hub
+            .open_git(&moved)
+            .unwrap()
+            .snapshot_refs()
+            .await
+            .unwrap(),
+        refs
+    );
     assert!(audit_actions(&fx, "model:team/transferred")
         .await
         .contains(&"repo.move".to_owned()));
@@ -555,12 +715,10 @@ async fn rename_and_transfer_report_new_url_only_after_success_and_follow_quota(
         .unwrap()
         .is_some());
 
-    let quota_repo = fx.create_repo("alice/quota-demo", RepoType::Dataset, false).await;
-    fx.hub
-        .db
-        .upsert_lfs_object(&oid(9), 42)
-        .await
-        .unwrap();
+    let quota_repo = fx
+        .create_repo("alice/quota-demo", RepoType::Dataset, false)
+        .await;
+    fx.hub.db.upsert_lfs_object(&oid(9), 42).await.unwrap();
     fx.hub
         .db
         .mark_lfs_ref(&quota_repo.id, &oid(9))
@@ -582,19 +740,25 @@ async fn rename_and_transfer_report_new_url_only_after_success_and_follow_quota(
         )
         .await;
     assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
-    assert!(text(response)
-        .await
-        .contains("does not have enough storage quota"));
+    let page = text(response).await;
+    assert!(page.contains("does not have enough storage quota"));
+    assert!(!page.contains("Measured Git storage"));
     let unchanged = fx
         .hub
-        .find_repo(RepoType::Dataset, &RepoId::parse("alice/quota-demo").unwrap())
+        .find_repo(
+            RepoType::Dataset,
+            &RepoId::parse("alice/quota-demo").unwrap(),
+        )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(unchanged.namespace.as_deref(), Some("alice"));
     assert!(fx
         .hub
-        .find_repo(RepoType::Dataset, &RepoId::parse("limited/quota-demo").unwrap())
+        .find_repo(
+            RepoType::Dataset,
+            &RepoId::parse("limited/quota-demo").unwrap()
+        )
         .await
         .unwrap()
         .is_none());
@@ -627,38 +791,35 @@ async fn stale_settings_forms_never_target_a_recreated_same_name_repository() {
         ("delete", vec![("confirm", "alice/race")]),
         ("visibility", vec![("visibility", "private")]),
     ] {
-        let mut pairs = vec![
-            ("csrf", csrf.as_str()),
-            ("action", action),
-            ("expected_id", old.id.as_str()),
-        ];
-        pairs.extend(extra);
-        let response = fx
-            .request(Method::POST, path, &session, &form(&pairs))
-            .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT, "{action}");
-        assert!(text(response).await.contains("stale"));
-        let current = fx
-            .hub
-            .db
-            .repo_by_id(&recreated.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(current.name, "race");
-        assert!(!current.private);
+        for expected in [old.id.as_str(), ""] {
+            let mut pairs = vec![("csrf", csrf.as_str()), ("action", action)];
+            if !expected.is_empty() {
+                pairs.push(("expected_id", expected));
+            }
+            pairs.extend(extra.iter().copied());
+            let response = fx
+                .request(Method::POST, path, &session, &form(&pairs))
+                .await;
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{action}");
+            let page = text(response).await;
+            assert!(page.contains("stale"));
+            assert!(!page.contains("name=\"expected_id\""));
+            assert!(!page.contains("Measured Git storage"));
+            assert_eq!(
+                fx.hub.db.repo_by_id(&recreated.id).await.unwrap().as_ref(),
+                Some(&recreated)
+            );
+            assert!(fx.hub.repo_path(&recreated).is_dir());
+        }
     }
     assert!(fx.hub.db.repo_by_id(&recreated.id).await.unwrap().is_some());
-    assert!(fx
-        .hub
-        .db
-        .repo_by_id(&old.id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(fx.hub.db.repo_by_id(&old.id).await.unwrap().is_none());
     let actions = audit_actions(&fx, "model:alice/race").await;
     assert_eq!(
-        actions.iter().filter(|action| action.as_str() == "repo.delete").count(),
+        actions
+            .iter()
+            .filter(|action| action.as_str() == "repo.delete")
+            .count(),
         1
     );
     assert!(!actions.contains(&"repo.move".to_owned()));
@@ -666,9 +827,185 @@ async fn stale_settings_forms_never_target_a_recreated_same_name_repository() {
 }
 
 #[tokio::test]
+async fn mutation_waits_for_source_git_lock_then_rechecks_same_name_without_blocking_other_repos() {
+    let fx = Fixture::start().await;
+    let old = fx.create_repo("alice/locked", RepoType::Model, false).await;
+    let other = fx.create_repo("bob/other", RepoType::Model, false).await;
+    let (alice, alice_csrf) = fx.login("alice").await;
+    let (bob, bob_csrf) = fx.login("bob").await;
+    let guard = fx.hub.lock_push(&old.id).await;
+    let body = delete_form(&alice_csrf, &old);
+    let waiting = fx.request(Method::POST, "/alice/locked/settings", &alice, &body);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fx.hub.db.repo_by_id(&old.id).await.unwrap().as_ref(),
+        Some(&old)
+    );
+
+    let body = move_form(&bob_csrf, &other, "bob", "moved");
+    let completed = tokio::time::timeout(
+        Duration::from_secs(5),
+        fx.request(Method::POST, "/bob/other/settings", &bob, &body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(completed.status(), StatusCode::OK);
+    assert_eq!(
+        fx.hub.db.repo_by_id(&other.id).await.unwrap().unwrap().name,
+        "moved"
+    );
+
+    // Simulate a separate process replacing the DB row while this request
+    // waits on its process-local Git lock; the old on-disk path is distinct.
+    assert!(fx.hub.db.delete_repo(&old.id).await.unwrap());
+    let replacement = fx.create_repo("alice/locked", RepoType::Model, false).await;
+    drop(guard);
+    let response = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        fx.hub
+            .db
+            .repo_by_id(&replacement.id)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&replacement)
+    );
+    assert!(fx.hub.repo_path(&old).is_dir());
+    assert!(fx.hub.repo_path(&replacement).is_dir());
+    assert!(audit_actions(&fx, "model:alice/locked").await.is_empty());
+}
+
+#[tokio::test]
+async fn move_rechecks_destination_membership_after_waiting_for_the_writer() {
+    let fx = Fixture::start().await;
+    users::create_org(&fx.hub, "team").await.unwrap();
+    users::add_org_member(&fx.hub, "team", "alice", "write")
+        .await
+        .unwrap();
+    let org = fx.hub.db.org_by_name("team").await.unwrap().unwrap();
+    let alice = fx.hub.db.user_by_name("alice").await.unwrap().unwrap();
+    let repo = fx.create_repo("alice/demo", RepoType::Model, false).await;
+    let (session, csrf) = fx.login("alice").await;
+
+    let mut writer = fx
+        .hub
+        .db
+        .write_pool()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM org_members WHERE org_id = ? AND user_id = ?")
+        .bind(org.id)
+        .bind(alice.id)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let body = move_form(&csrf, &repo, "team", "moved");
+    let pending = fx.request(Method::POST, "/alice/demo/settings", &session, &body);
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut pending)
+            .await
+            .is_err()
+    );
+    // Other connections could still see Alice's old role until this commit.
+    writer.commit().await.unwrap();
+
+    let response = tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        fx.hub.db.repo_by_id(&repo.id).await.unwrap().as_ref(),
+        Some(&repo)
+    );
+    assert!(fx
+        .hub
+        .db
+        .list_repos_in_namespace("team")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(audit_actions(&fx, "model:team/moved").await.is_empty());
+}
+
+#[tokio::test]
+async fn simultaneous_moves_cannot_overwrite_destination_or_overrun_quota() {
+    let fx = Fixture::start().await;
+    let (session, csrf) = fx.login("alice").await;
+    for (owner, target_names, loser_status) in [
+        ("unique", ["same", "same"], StatusCode::CONFLICT),
+        ("limited", ["one", "two"], StatusCode::INSUFFICIENT_STORAGE),
+    ] {
+        users::create_org(&fx.hub, owner).await.unwrap();
+        users::add_org_member(&fx.hub, owner, "alice", "write")
+            .await
+            .unwrap();
+        if owner == "limited" {
+            fx.hub
+                .db
+                .set_quota_limit(Some(owner), Some(1))
+                .await
+                .unwrap();
+        }
+        let sources = [
+            format!("alice/{owner}-first"),
+            format!("alice/{owner}-second"),
+        ];
+        let a = fx.create_repo(&sources[0], RepoType::Model, false).await;
+        let b = fx.create_repo(&sources[1], RepoType::Model, false).await;
+        for (index, repo) in [&a, &b].into_iter().enumerate() {
+            let oid = oid(index + 1);
+            fx.hub.db.upsert_lfs_object(&oid, 1).await.unwrap();
+            fx.hub.db.mark_lfs_ref(&repo.id, &oid).await.unwrap();
+        }
+        let a_path = format!("/{}/settings", sources[0]);
+        let b_path = format!("/{}/settings", sources[1]);
+        let a_form = move_form(&csrf, &a, owner, target_names[0]);
+        let b_form = move_form(&csrf, &b, owner, target_names[1]);
+        let (a_response, b_response) = tokio::join!(
+            fx.request(Method::POST, &a_path, &session, &a_form),
+            fx.request(Method::POST, &b_path, &session, &b_form),
+        );
+        let statuses = [a_response.status(), b_response.status()];
+        assert!(
+            statuses == [StatusCode::OK, loser_status]
+                || statuses == [loser_status, StatusCode::OK],
+            "{statuses:?}"
+        );
+        let winner = usize::from(statuses[0] != StatusCode::OK);
+        let repos = [&a, &b];
+        let kept = repos[1 - winner];
+        assert_eq!(
+            fx.hub.db.repo_by_id(&kept.id).await.unwrap().as_ref(),
+            Some(kept)
+        );
+        let moved = fx.hub.db.list_repos_in_namespace(owner).await.unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].id, repos[winner].id);
+        assert_eq!(moved[0].name, target_names[winner]);
+        assert_eq!(
+            audit_actions(&fx, &format!("model:{}", moved[0].full_id())).await,
+            ["repo.move"]
+        );
+        assert!(fx.hub.repo_path(kept).is_dir());
+    }
+}
+
+#[tokio::test]
 async fn typed_full_id_deletion_removes_repo_git_directory_and_audits() {
     let fx = Fixture::start().await;
-    let repo = fx.create_repo("alice/delete-me", RepoType::Dataset, false).await;
+    let repo = fx
+        .create_repo("alice/delete-me", RepoType::Dataset, false)
+        .await;
     let git_path = fx.hub.repo_path(&repo);
     assert!(git_path.exists());
     let (session, csrf) = fx.login("alice").await;
@@ -694,7 +1031,10 @@ async fn typed_full_id_deletion_removes_repo_git_directory_and_audits() {
     assert!(fx.hub.db.repo_by_id(&repo.id).await.unwrap().is_none());
     assert!(fx
         .hub
-        .find_repo(RepoType::Dataset, &RepoId::parse("alice/delete-me").unwrap())
+        .find_repo(
+            RepoType::Dataset,
+            &RepoId::parse("alice/delete-me").unwrap()
+        )
         .await
         .unwrap()
         .is_none());
@@ -714,7 +1054,9 @@ async fn typed_full_id_deletion_removes_repo_git_directory_and_audits() {
 async fn large_file_inventory_is_admin_only_indexed_and_paginated() {
     let fx = Fixture::start().await;
     let repo = fx.create_repo("alice/big", RepoType::Model, false).await;
-    let other = fx.create_repo("alice/other-big", RepoType::Model, false).await;
+    let other = fx
+        .create_repo("alice/other-big", RepoType::Model, false)
+        .await;
     for index in 1..=55 {
         let object = oid(index);
         fx.hub
@@ -724,16 +1066,8 @@ async fn large_file_inventory_is_admin_only_indexed_and_paginated() {
             .unwrap();
         fx.hub.db.mark_lfs_ref(&repo.id, &object).await.unwrap();
     }
-    fx.hub
-        .db
-        .upsert_lfs_object(&oid(999), 1000)
-        .await
-        .unwrap();
-    fx.hub
-        .db
-        .mark_lfs_ref(&other.id, &oid(999))
-        .await
-        .unwrap();
+    fx.hub.db.upsert_lfs_object(&oid(999), 1000).await.unwrap();
+    fx.hub.db.mark_lfs_ref(&other.id, &oid(999)).await.unwrap();
     let (session, _) = fx.login("alice").await;
     let (bob_session, _) = fx.login("bob").await;
 

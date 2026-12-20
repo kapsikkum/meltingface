@@ -33,6 +33,9 @@ tracing.workspace = true
 unicode-normalization = "0.1"
 url = "2.5"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
 [dev-dependencies]
 reqwest = { version = "0.12.28", default-features = false }
 sqlx = { version = "0.8.6", default-features = false, features = ["sqlite"] }

@@ -17,13 +17,25 @@
 
 use meltingface_auth::{can_create_in, is_reserved, Action, Actor, AuthDenied};
 use meltingface_core::{HfError, RepoId, RepoType};
-use meltingface_db::Repo;
+use meltingface_db::{Db, DbError, Repo};
+use sqlx::{Sqlite, Transaction};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::error::db_error;
 use crate::hub::Hub;
 
 /// Default branch of a freshly created repository.
 pub const DEFAULT_BRANCH: &str = "main";
+
+const STALE_REPO: &str =
+    "The repository changed or this form is stale. Reload settings and try again.";
+
+struct LockedAdminRepo {
+    _guard: OwnedMutexGuard<()>,
+    tx: Transaction<'static, Sqlite>,
+    repo: Repo,
+    actor: Actor,
+}
 
 /// Body of `POST /api/repos/create`, union of the 0.x and 1.x/2.x shapes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,7 +178,8 @@ impl Hub {
         repo_type: RepoType,
         id: &RepoId,
     ) -> Result<Repo, HfError> {
-        self.delete_repo_inner(actor, repo_type, id, None).await
+        self.delete_repo_inner(actor, repo_type, id, None, None)
+            .await
     }
 
     /// Delete a repo only when `id` still names the expected repository UUID.
@@ -179,8 +192,9 @@ impl Hub {
         repo_type: RepoType,
         id: &RepoId,
         expected_id: &str,
+        confirmation: &str,
     ) -> Result<Repo, HfError> {
-        self.delete_repo_inner(actor, repo_type, id, Some(expected_id))
+        self.delete_repo_inner(actor, repo_type, id, Some(expected_id), Some(confirmation))
             .await
     }
 
@@ -190,24 +204,33 @@ impl Hub {
         repo_type: RepoType,
         id: &RepoId,
         expected_id: Option<&str>,
+        confirmation: Option<&str>,
     ) -> Result<Repo, HfError> {
-        let requested = self.require_repo(actor, repo_type, id).await?;
-        let _guard = self.lock_push(&requested.id).await;
-        let repo = self.require_repo(actor, repo_type, id).await?;
-        if repo.id != requested.id || expected_id.is_some_and(|expected| repo.id != expected) {
-            return Err(HfError::Conflict("Repository changed; retry".into()));
+        let LockedAdminRepo {
+            _guard,
+            mut tx,
+            repo,
+            actor,
+        } = self
+            .lock_admin_repo(actor, repo_type, id, expected_id)
+            .await?;
+        if confirmation.is_some_and(|text| text != repo.full_id()) {
+            return Err(HfError::Conflict(STALE_REPO.into()));
         }
-        self.authorize(actor, &repo, Action::Admin).await?;
-        ensure_writable(&repo)?;
-
-        self.db.delete_repo(&repo.id).await.map_err(db_error)?;
+        if !Db::delete_repo_on(&mut tx, &repo.id)
+            .await
+            .map_err(db_error)?
+        {
+            return Err(HfError::Conflict(STALE_REPO.into()));
+        }
+        tx.commit().await.map_err(DbError::from).map_err(db_error)?;
         let path = self.repo_path(&repo);
         if let Err(err) = tokio::fs::remove_dir_all(&path).await {
             if err.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(repo = %repo.id, path = %path.display(), error = %err, "could not remove the git directory");
             }
         }
-        self.audit(actor, "repo.delete", repo_type, id, None).await;
+        self.audit(&actor, "repo.delete", repo_type, id, None).await;
         Ok(repo)
     }
 
@@ -247,20 +270,25 @@ impl Hub {
         to: &RepoId,
         expected_id: Option<&str>,
     ) -> Result<Repo, HfError> {
-        let requested = self.require_repo(actor, repo_type, from).await?;
-        let _guard = self.lock_push(&requested.id).await;
-        let repo = self.require_repo(actor, repo_type, from).await?;
-        if repo.id != requested.id || expected_id.is_some_and(|expected| repo.id != expected) {
-            return Err(HfError::Conflict("Repository changed; retry".into()));
-        }
-        self.authorize(actor, &repo, Action::Admin).await?;
-        ensure_writable(&repo)?;
-
+        let LockedAdminRepo {
+            _guard,
+            mut tx,
+            repo,
+            actor,
+        } = self
+            .lock_admin_repo(actor, repo_type, from, expected_id)
+            .await?;
         let Some(namespace) = to.namespace() else {
             return Err(HfError::BadRequest(
                 "toRepo must be a namespace/name repository id".into(),
             ));
         };
+        if is_reserved(to.name()) {
+            return Err(HfError::BadRequest(format!(
+                "repo name {:?} is reserved",
+                to.name()
+            )));
+        }
         let destination = self
             .db
             .resolve_namespace(namespace)
@@ -269,54 +297,51 @@ impl Hub {
             .ok_or_else(|| {
                 HfError::BadRequest(format!("namespace {namespace:?} does not exist"))
             })?;
-        can_create_in(&self.db, actor, &destination)
+        can_create_in(&self.db, &actor, &destination)
             .await
             .map_err(AuthDenied::into_hf_error)?;
 
-        let moved = self
-            .db
-            .rename_repo(&repo.id, Some(namespace), to.name())
+        let moved = Db::rename_repo_in(&mut tx, &repo.id, Some(&destination.name), to.name())
             .await
-            .map_err(|err| match err {
-                meltingface_db::DbError::Conflict(message) => HfError::Conflict(message),
-                other => db_error(other),
-            })?;
+            .map_err(db_error)?;
+        let moved_id = moved
+            .repo_id()
+            .map_err(|err| HfError::Internal(err.into()))?;
+        tx.commit().await.map_err(DbError::from).map_err(db_error)?;
         self.audit(
-            actor,
+            &actor,
             "repo.move",
             repo_type,
-            to,
+            &moved_id,
             Some(serde_json::json!({ "from": from.to_string() }).to_string()),
         )
         .await;
         Ok(moved)
     }
 
-    /// Apply the web visibility form with the same admin check, CSRF-bound
-    /// repository UUID and audit trail as the API settings endpoint.
+    /// Apply the web visibility form only to its expected repository UUID.
     pub async fn set_visibility_for_checked(
         &self,
         actor: &Actor,
         repo_type: RepoType,
         id: &RepoId,
-        expected_id: Option<&str>,
+        expected_id: &str,
         private: bool,
     ) -> Result<Repo, HfError> {
-        let requested = self.require_repo(actor, repo_type, id).await?;
-        let _guard = self.lock_push(&requested.id).await;
-        let repo = self.require_repo(actor, repo_type, id).await?;
-        if repo.id != requested.id || expected_id.is_some_and(|expected| repo.id != expected) {
-            return Err(HfError::Conflict("Repository changed; retry".into()));
-        }
-        self.authorize(actor, &repo, Action::Admin).await?;
-        ensure_writable(&repo)?;
-        let updated = self
-            .db
-            .update_repo_settings(&repo.id, Some(private), None, None)
+        let LockedAdminRepo {
+            _guard,
+            mut tx,
+            repo,
+            actor,
+        } = self
+            .lock_admin_repo(actor, repo_type, id, Some(expected_id))
+            .await?;
+        let updated = Db::update_repo_settings_on(&mut tx, &repo.id, Some(private), None, None)
             .await
             .map_err(db_error)?;
+        tx.commit().await.map_err(DbError::from).map_err(db_error)?;
         self.audit(
-            actor,
+            &actor,
             "repo.settings",
             repo_type,
             id,
@@ -339,17 +364,19 @@ impl Hub {
                 "settings payload must contain `visibility`/`private` or `gated`".into(),
             ));
         }
-        let repo = self.require_repo(actor, repo_type, id).await?;
-        self.authorize(actor, &repo, Action::Admin).await?;
-        ensure_writable(&repo)?;
-
-        let updated = self
-            .db
-            .update_repo_settings(&repo.id, settings.private, settings.gated, None)
-            .await
-            .map_err(db_error)?;
-        self.audit(
+        let LockedAdminRepo {
+            _guard,
+            mut tx,
+            repo,
             actor,
+        } = self.lock_admin_repo(actor, repo_type, id, None).await?;
+        let updated =
+            Db::update_repo_settings_on(&mut tx, &repo.id, settings.private, settings.gated, None)
+                .await
+                .map_err(db_error)?;
+        tx.commit().await.map_err(DbError::from).map_err(db_error)?;
+        self.audit(
+            &actor,
             "repo.settings",
             repo_type,
             id,
@@ -363,6 +390,61 @@ impl Hub {
         )
         .await;
         Ok(updated)
+    }
+
+    /// Take the Git lock first; never wait for it while holding the SQLite writer.
+    /// Once the immediate transaction starts, fresh reads from the WAL read pool
+    /// see stable repo names, namespaces, memberships and collaborator grants
+    /// through the mutation. Destination checks must use this same write window.
+    async fn lock_admin_repo(
+        &self,
+        actor: &Actor,
+        repo_type: RepoType,
+        id: &RepoId,
+        expected_id: Option<&str>,
+    ) -> Result<LockedAdminRepo, HfError> {
+        let requested = self.require_repo(actor, repo_type, id).await?;
+        self.authorize(actor, &requested, Action::Admin).await?;
+        ensure_writable(&requested)?;
+        if expected_id.is_some_and(|expected| requested.id != expected) {
+            return Err(HfError::Conflict(STALE_REPO.into()));
+        }
+        let guard = self.lock_push(&requested.id).await;
+        let tx = self
+            .db
+            .write_pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(DbError::from)
+            .map_err(db_error)?;
+        let repo = self.require_repo(actor, repo_type, id).await?;
+        if repo.id != requested.id || expected_id.is_some_and(|expected| repo.id != expected) {
+            return Err(HfError::Conflict(STALE_REPO.into()));
+        }
+        // A queued request must not retain a site admin flag or active account
+        // status revoked while it waited. Never expand its authenticated scope.
+        let user_id = actor.id().ok_or(HfError::Unauthorized)?;
+        let user = self
+            .db
+            .user_by_id(user_id)
+            .await
+            .map_err(db_error)?
+            .filter(meltingface_db::User::is_active)
+            .ok_or(HfError::Unauthorized)?;
+        let actor = Actor::user(
+            user_id,
+            user.username,
+            user.is_admin && actor.is_admin(),
+            actor.scope(),
+        );
+        self.authorize(&actor, &repo, Action::Admin).await?;
+        ensure_writable(&repo)?;
+        Ok(LockedAdminRepo {
+            _guard: guard,
+            tx,
+            repo,
+            actor,
+        })
     }
 
     /// Load a repo or report "not found", honouring the anonymous/401 split.

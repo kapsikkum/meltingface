@@ -36,33 +36,32 @@ pub struct RepoLfsUsage {
     pub total_bytes: i64,
 }
 
+const REPO_USAGE: &str = r#"SELECT COUNT(*) AS object_count, COALESCE(SUM(o.size), 0) AS total_bytes
+    FROM repo_lfs_refs f JOIN lfs_objects o ON o.oid = f.oid WHERE f.repo_id = ?"#;
+
 impl Db {
     /// Unique indexed LFS bytes and object count attributed to a repository.
     ///
     /// Counts distinct `repo_lfs_refs` rows joined to `lfs_objects`; shared
     /// storage is attributed to every repository that references an object.
     pub async fn repo_lfs_usage(&self, repo_id: &str) -> Result<RepoLfsUsage> {
-        let usage = sqlx::query_as::<_, RepoLfsUsage>(
-            r#"SELECT COUNT(*) AS object_count, COALESCE(SUM(o.size), 0) AS total_bytes
-               FROM repo_lfs_refs f
-               JOIN lfs_objects o ON o.oid = f.oid
-               WHERE f.repo_id = ?"#,
-        )
-        .bind(repo_id)
-        .fetch_one(self.read_pool())
-        .await?;
+        let usage = sqlx::query_as::<_, RepoLfsUsage>(REPO_USAGE)
+            .bind(repo_id)
+            .fetch_one(self.read_pool())
+            .await?;
         Ok(usage)
     }
 
-    /// One bounded page of a repository's indexed LFS objects, ordered by oid.
+    /// One bounded page of a repository's indexed LFS objects, ordered by oid,
+    /// and the repository's totals from the same snapshot.
     pub async fn repo_lfs_inventory(
         &self,
         repo_id: &str,
         limit: i64,
         offset: i64,
-    ) -> Result<(Vec<LfsObject>, i64)> {
+    ) -> Result<(Vec<LfsObject>, RepoLfsUsage)> {
         let mut tx = self.read_pool().begin().await?;
-        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repo_lfs_refs WHERE repo_id = ?")
+        let usage = sqlx::query_as::<_, RepoLfsUsage>(REPO_USAGE)
             .bind(repo_id)
             .fetch_one(&mut *tx)
             .await?;
@@ -80,7 +79,7 @@ impl Db {
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok((objects, total))
+        Ok((objects, usage))
     }
 
     /// Record an object, refreshing its size if it already exists.

@@ -36,6 +36,7 @@
   {% endif %}
 </section>
 
+{% if let Some(storage) = storage %}
 <section class="panel settings-section" aria-labelledby="settings-storage">
   <div class="settings-section-head">
     <div>
@@ -56,16 +57,17 @@
       {% if let Some(bytes) = storage.git_bytes %}
       <strong class="settings-stat-value">{{ bytes }}</strong>
       {% if let Some(exact) = storage.git_bytes_exact %}<span class="muted small">{{ exact }} bytes</span>{% endif %}
-      <p class="muted small">Measured by a bounded walk of this repository’s bare Git directory. Excludes shared large-file payloads, Xet CAS, staging and the database.</p>
+      <p class="muted small">Sum of regular file lengths in this repository’s bare Git directory, not allocated disk space. Excludes shared large-file payloads, Xet CAS, staging and the database.</p>
       {% else %}
       <strong class="settings-stat-value">Unavailable</strong>
       <span class="muted small">Not measured</span>
-      <p class="muted small">A bounded safe measurement could not complete (budget, symlink or read error). Git storage was not estimated.</p>
+      <p class="muted small">The bounded Git directory scan was busy, unsupported, or could not finish safely. Git storage was not estimated.</p>
       {% endif %}
     </div>
   </div>
   <p class="muted small">Large-file bytes exclude Git objects, Xet CAS, staging files, reserved uploads and objects missing from the database index. The inventory lists this repository’s indexed large-file objects.</p>
 </section>
+{% endif %}
 
 <section class="panel settings-section" aria-labelledby="settings-xet">
   <div class="settings-section-head">
@@ -124,7 +126,7 @@
     </div>
   </div>
   {% if let Some(error) = delete_error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
-  <p>Delete <strong class="mono">{{ repo.id }}</strong> and its Git repository directory. Shared large-file payloads remain content-addressed and are reclaimed only by normal garbage collection.</p>
+  <p>Remove <strong class="mono">{{ repo.id }}</strong> from the hub and remove its Git directory. This does not purge Xet storage or immediately remove shared LFS payloads.</p>
   <form class="stack" method="post" action="{{ repo.base }}/settings">
     <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
     <input type="hidden" name="action" value="delete">
