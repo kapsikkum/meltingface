@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
@@ -6,11 +6,11 @@ use axum::response::Response;
 use axum::Router;
 use meltingface_api::AppState;
 use meltingface_auth::AuthConfig;
-use meltingface_core::{Config, RepoId, RepoType};
+use meltingface_core::{Config, RepoId, RepoType, S3Config};
 use meltingface_db::Repo;
 use meltingface_git::{CommitBuilder, RefExpect, Signature};
 use meltingface_service::{users, Hub};
-use meltingface_store::{read_stream, LfsPointer};
+use meltingface_store::{read_stream, FsBlobStore, LfsPointer};
 use tower::ServiceExt;
 
 const PASSWORD: &str = "test-password";
@@ -26,10 +26,26 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
+        Self::with_s3(None).await
+    }
+
+    async fn with_s3(addr: Option<SocketAddr>) -> Self {
         let temp = tempfile::tempdir().unwrap();
+        let lfs_s3 = addr.map(|addr| S3Config {
+            bucket: "melt-test".into(),
+            region: "us-east-1".into(),
+            prefix: format!(
+                "test/web/{}",
+                temp.path().file_name().unwrap().to_str().unwrap()
+            ),
+            endpoint: Some(format!("http://{addr}")),
+            allow_http: true,
+            virtual_hosted_style: false,
+        });
         let hub = Arc::new(
             Hub::open(&Config {
                 data_dir: temp.path().join("hub"),
+                lfs_s3,
                 ..Config::default()
             })
             .await
@@ -59,7 +75,8 @@ impl Fixture {
     }
 
     async fn get(&self, uri: &str, cookie: &str) -> Response {
-        self.request(web_request(Method::GET, uri, cookie, "")).await
+        self.request(web_request(Method::GET, uri, cookie, ""))
+            .await
     }
 
     async fn login(&self, username: &str) -> String {
@@ -117,16 +134,18 @@ fn hidden(page: &str, name: &str) -> String {
 }
 
 fn row<'a>(body: &'a str, name: &str) -> &'a str {
-    let start = body.find(name).unwrap_or_else(|| panic!("missing row {name}"));
-    let rest = &body[start..];
-    let end = rest.find("</tr>").unwrap_or(rest.len());
-    &rest[..end]
+    body.split("</tr>")
+        .find(|row| row.contains(&format!(">{name}</a>")))
+        .unwrap_or_else(|| panic!("missing row {name}"))
 }
 
-async fn store_object(hub: &Hub, bytes: &'static [u8]) -> LfsPointer {
+async fn store_object(hub: &Hub, bytes: &[u8]) -> LfsPointer {
     let (oid, size) = hub
         .store
-        .put_stream(None, read_stream(bytes, bytes.len()))
+        .put_stream(
+            None,
+            read_stream(std::io::Cursor::new(bytes.to_vec()), 64 * 1024),
+        )
         .await
         .unwrap();
     hub.db
@@ -139,7 +158,7 @@ async fn store_object(hub: &Hub, bytes: &'static [u8]) -> LfsPointer {
 async fn commit(hub: &Hub, repo: &Repo, files: &[(&str, Vec<u8>)]) -> String {
     let mut builder = CommitBuilder::new(hub.open_git(repo).unwrap(), None);
     for (path, bytes) in files {
-        builder.put_file(*path, bytes.to_vec()).unwrap();
+        builder.put_file(path, bytes.to_vec()).unwrap();
     }
     let sig = Signature::now("Fixture", "fixture@example.test");
     builder
@@ -157,7 +176,24 @@ async fn commit(hub: &Hub, repo: &Repo, files: &[(&str, Vec<u8>)]) -> String {
 
 #[tokio::test]
 async fn filtered_lfs_is_labelled_unavailable_without_dead_download_links() {
-    let fx = Fixture::start().await;
+    exercise_lfs_availability(Fixture::start().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable loopback S3-compatible service; see docs/storage.md"]
+async fn s3_lfs_browser_checks_metadata_and_preview() {
+    let addr: SocketAddr = std::env::var("MELTFACE_TEST_S3_ADDR")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(addr.ip().is_loopback());
+    assert!(std::env::var("AWS_ACCESS_KEY_ID").is_ok_and(|s| s == "melt-test-key"));
+    assert!(std::env::var("AWS_SECRET_ACCESS_KEY").is_ok_and(|s| s == "melt-test-secret"));
+    assert!(std::env::var_os("AWS_SESSION_TOKEN").is_none());
+    exercise_lfs_availability(Fixture::with_s3(Some(addr)).await).await;
+}
+
+async fn exercise_lfs_availability(fx: Fixture) {
     let demo = fx
         .hub
         .create_repo(
@@ -195,7 +231,7 @@ async fn filtered_lfs_is_labelled_unavailable_without_dead_download_links() {
         .unwrap();
 
     // The filtered object exists in the shared store and in another repository,
-    // but not in this repository's references or configured store metadata.
+    // but this repository has no reference or grant for it.
     let filtered = store_object(&fx.hub, FILTERED).await;
     fx.hub
         .db
@@ -215,7 +251,7 @@ async fn filtered_lfs_is_labelled_unavailable_without_dead_download_links() {
         ],
     )
     .await;
-    let base = "/models/acme/demo";
+    let base = "/acme/demo";
 
     let tree_response = fx.get(&format!("{base}/tree/main"), "").await;
     assert_eq!(tree_response.status(), StatusCode::OK);
@@ -226,10 +262,12 @@ async fn filtered_lfs_is_labelled_unavailable_without_dead_download_links() {
     assert!(tree.contains("notes.txt"));
     let present_row = row(&tree, "present.txt");
     assert!(present_row.contains("LFS"));
-    assert!(!present_row.contains("Not downloaded"));
+    assert!(!present_row.contains("Not indexed"));
     let filtered_row = row(&tree, "filtered.bin");
     assert!(filtered_row.contains("LFS"));
-    assert!(filtered_row.contains("Not downloaded"));
+    assert!(filtered_row.contains("Not indexed"));
+    assert!(!row(&tree, "notes.txt").contains("pill-lfs"));
+    assert!(!row(&tree, "notes.txt").contains("pill-warn"));
 
     let present_response = fx.get(&format!("{base}/blob/main/present.txt"), "").await;
     assert_eq!(present_response.status(), StatusCode::OK);
@@ -249,16 +287,172 @@ async fn filtered_lfs_is_labelled_unavailable_without_dead_download_links() {
     let filtered_response = fx.get(&format!("{base}/blob/main/filtered.bin"), "").await;
     assert_eq!(filtered_response.status(), StatusCode::OK);
     let filtered_page = text(filtered_response).await;
-    assert!(filtered_page.contains("Not downloaded"));
     assert!(filtered_page.contains("not downloaded"));
     assert!(filtered_page.contains("unavailable"));
     assert!(!filtered_page.contains("Storage unavailable"));
     assert!(!filtered_page.contains("filtered lfs text"));
-    assert!(!filtered_page.contains(&format!("{base}/resolve/{sha}/filtered.bin")));
-    assert!(!filtered_page.contains("resolve/"));
-    assert!(!filtered_page.contains(">Raw<"));
-    assert!(!filtered_page.contains("Download the file"));
-    assert!(!filtered_page.contains("<pre class=\"code blob-code\">"));
+    assert_unavailable(&filtered_page, "Not downloaded");
+    assert_eq!(
+        fx.get(&format!("{base}/resolve/{sha}/filtered.bin"), "")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let notes_response = fx.get(&format!("{base}/blob/main/notes.txt"), "").await;
+    assert_eq!(notes_response.status(), StatusCode::OK);
+    let notes_page = text(notes_response).await;
+    assert!(notes_page.contains("plain git file"));
+    assert!(notes_page.contains(&format!("{base}/resolve/{sha}/notes.txt")));
+    assert!(!notes_page.contains("pill-lfs"));
+    assert!(!notes_page.contains("pill-warn"));
+
+    let ranged = fx
+        .request(
+            Request::builder()
+                .uri(format!("{base}/resolve/{sha}/present.txt"))
+                .header(header::RANGE, "bytes=0-6")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(ranged.headers()[header::CONTENT_RANGE], "bytes 0-6/17");
+    assert_eq!(text(ranged).await, "present");
+
+    assert!(fx.hub.store.delete(present.oid()).await.unwrap());
+    let missing = fx.get(&format!("{base}/blob/main/present.txt"), "").await;
+    assert_eq!(missing.status(), StatusCode::OK);
+    assert_unavailable(&text(missing).await, "Not downloaded");
+}
+
+#[tokio::test]
+async fn live_grants_match_resolve_but_the_index_does_not_guarantee_bytes() {
+    let fx = Fixture::start().await;
+    let demo = fx
+        .hub
+        .create_repo(
+            None,
+            RepoType::Model,
+            &RepoId::parse("acme/grants").unwrap(),
+            false,
+            "main",
+        )
+        .await
+        .unwrap();
+    let live = store_object(&fx.hub, PRESENT).await;
+    let expired = store_object(&fx.hub, FILTERED).await;
+    let corrupt = store_object(&fx.hub, b"good bytes").await;
+    let wrong_size = store_object(&fx.hub, b"valid size").await;
+    let large = store_object(&fx.hub, &vec![b'a'; 256 * 1024 + 1]).await;
+    fx.hub
+        .record_upload_grant(&demo.id, live.oid(), live.size())
+        .await
+        .unwrap();
+    fx.hub
+        .db
+        .record_upload_grant(&demo.id, expired.oid().as_str(), expired.size() as i64, 0)
+        .await
+        .unwrap();
+    for pointer in [&corrupt, &wrong_size, &large] {
+        fx.hub
+            .db
+            .mark_lfs_ref(&demo.id, pointer.oid().as_str())
+            .await
+            .unwrap();
+    }
+    for (pointer, bad_bytes) in [(&corrupt, &b"bad! bytes"[..]), (&wrong_size, &b"short"[..])] {
+        assert!(fx.hub.store.delete(pointer.oid()).await.unwrap());
+        std::fs::write(
+            FsBlobStore::blob_path(fx.hub.data_dir(), pointer.oid()),
+            bad_bytes,
+        )
+        .unwrap();
+    }
+
+    let sha = commit(
+        &fx.hub,
+        &demo,
+        &[
+            ("live.txt", live.to_bytes()),
+            ("live-copy.txt", live.to_bytes()),
+            ("expired.txt", expired.to_bytes()),
+            ("corrupt.txt", corrupt.to_bytes()),
+            ("short.txt", wrong_size.to_bytes()),
+            ("large.txt", large.to_bytes()),
+        ],
+    )
+    .await;
+    let base = "/acme/grants";
+    let tree_response = fx.get(&format!("{base}/tree/main"), "").await;
+    assert_eq!(tree_response.status(), StatusCode::OK);
+    let tree = text(tree_response).await;
+    assert!(tree.contains("Open a file to check availability"));
+    assert!(row(&tree, "expired.txt").contains("Not indexed"));
+    for name in [
+        "live.txt",
+        "live-copy.txt",
+        "corrupt.txt",
+        "short.txt",
+        "large.txt",
+    ] {
+        let row = row(&tree, name);
+        assert!(row.contains("pill-lfs"));
+        assert!(!row.contains("pill-warn"));
+    }
+
+    let live_response = fx.get(&format!("{base}/blob/main/live.txt"), "").await;
+    assert_eq!(live_response.status(), StatusCode::OK);
+    let live_page = text(live_response).await;
+    assert!(live_page.contains("present lfs text"));
+    assert!(live_page.contains(&format!("{base}/resolve/{sha}/live.txt")));
+    let resolved = fx.get(&format!("{base}/resolve/{sha}/live.txt"), "").await;
+    assert_eq!(resolved.status(), StatusCode::OK);
+    assert_eq!(text(resolved).await.as_bytes(), PRESENT);
+    let expired_response = fx.get(&format!("{base}/blob/main/expired.txt"), "").await;
+    assert_eq!(expired_response.status(), StatusCode::OK);
+    assert_unavailable(&text(expired_response).await, "Not downloaded");
+
+    for name in ["corrupt.txt", "short.txt"] {
+        let response = fx.get(&format!("{base}/blob/main/{name}"), "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = text(response).await;
+        assert_unavailable(&body, "Storage unavailable");
+        assert!(!body.contains("bad! bytes"));
+    }
+    assert_eq!(
+        fx.get(&format!("{base}/resolve/{sha}/short.txt"), "")
+            .await
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    let path = format!("{base}/blob/main/large.txt");
+    let available = fx.get(&path, "").await;
+    assert_eq!(available.status(), StatusCode::OK);
+    let available = text(available).await;
+    assert!(available.contains("exceeds the 256 KiB preview limit"));
+    assert!(available.contains(&format!("{base}/resolve/{sha}/large.txt")));
+    assert!(!available.contains("blob-code"));
+
+    assert!(fx.hub.store.delete(large.oid()).await.unwrap());
+    let missing = fx.get(&path, "").await;
+    assert_eq!(missing.status(), StatusCode::OK);
+    assert_unavailable(&text(missing).await, "Not downloaded");
+    assert_eq!(
+        fx.get(&format!("{base}/resolve/{sha}/large.txt"), "")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+fn assert_unavailable(page: &str, status: &str) {
+    assert!(page.contains(&format!("class=\"pill pill-warn\">{status}</span>")));
+    assert!(!page.contains("/resolve/"));
+    assert!(!page.contains(">Raw<"));
+    assert!(!page.contains("Download the file"));
+    assert!(!page.contains("blob-code"));
 }
 
 #[tokio::test]
@@ -285,8 +479,8 @@ async fn lfs_pages_require_repository_read_access() {
 
     let normal = fx.login("normal-user").await;
     let admin = fx.login("admin-user").await;
-    let tree = "/models/acme/private/tree/main";
-    let blob = "/models/acme/private/blob/main/secret.txt";
+    let tree = "/acme/private/tree/main";
+    let blob = "/acme/private/blob/main/secret.txt";
 
     for session in [normal.as_str(), ""] {
         for path in [tree, blob] {

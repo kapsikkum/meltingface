@@ -121,6 +121,7 @@ export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_M
 unset AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE MELT_CONFIG
 nix develop -c cargo test --locked -p meltingface-store --test backend_parity
 nix develop -c cargo test --locked -p meltingface-store --test backend_parity s3_parity -- --ignored --exact
+nix develop -c cargo test --locked -p meltingface-web --test availability s3_lfs_browser_checks_metadata_and_preview -- --ignored --exact
 nix develop -c cargo test --locked -p melt --test push_guard -- --ignored
 nix develop -c cargo test --locked -p meltingface-service s3_mirror_rejects_quota_then_publishes_on_retry -- --ignored
 SH

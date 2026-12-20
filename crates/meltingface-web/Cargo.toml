@@ -22,6 +22,7 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 rust-embed = { version = "8", features = ["debug-embed"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 subtle = "2.6"
 time = "0.3"
 tokio.workspace = true
