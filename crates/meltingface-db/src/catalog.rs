@@ -1,18 +1,18 @@
 //! Local discovery queries for the Models and Datasets browse pages.
 //!
-//! Kept separate from the Hub API listing helpers so catalog totals, facet
-//! counts and pages share one visibility scope without changing the client
-//! query surface.
+//! Shares the Hub listing visibility policy without changing its query surface.
 
 use meltingface_core::RepoType;
-use sqlx::{QueryBuilder, Sqlite};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
-use crate::repos::{Repo, RepoViewer, MAX_LIMIT};
+use crate::repos::{push_repo_visibility, Repo, RepoViewer, MAX_LIMIT, REPO_COLUMNS_QUALIFIED};
 use crate::{Db, Result};
 
-const CATALOG_COLUMNS: &str = r#"r.id, r."type", r.namespace, r.name, r.private, r.gated,
-    r.disabled, r.created_at, r.updated_at, r.default_branch, r.mirror_id, r.card_data, r.tags,
-    r.pipeline_tag, r.library_name, r.downloads, r.likes"#;
+/// Maximum number of values that can be selected per facet.
+pub const MAX_FACET_FILTERS: usize = 3;
+/// Maximum size of a selectable facet value, in UTF-8 bytes.
+pub const MAX_FACET_VALUE_BYTES: usize = 128;
+const MAX_FACET_OPTIONS: i64 = 24;
 
 /// Ordering available on the local catalogs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,7 +25,7 @@ pub enum CatalogSort {
 }
 
 /// Filters for the local browse catalogs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogFilter {
     /// Model or dataset catalog.
     pub repo_type: Option<RepoType>,
@@ -43,27 +43,15 @@ pub struct CatalogFilter {
     pub owners: Vec<String>,
 }
 
-impl Default for CatalogFilter {
-    fn default() -> Self {
-        Self {
-            repo_type: None,
-            search: None,
-            tasks: Vec::new(),
-            libraries: Vec::new(),
-            licenses: Vec::new(),
-            tags: Vec::new(),
-            owners: Vec::new(),
-        }
-    }
-}
-
-/// One page of authorized catalog results plus the exact total for the scope.
+/// One page of authorized catalog results and its counts from one snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogPage {
     /// Repositories on this page.
     pub repos: Vec<Repo>,
     /// Exact number of visible repositories matching the filters.
     pub total: i64,
+    /// Authorized facet counts, omitting each facet's own filter.
+    pub facets: CatalogFacets,
 }
 
 /// A stored metadata value and its count inside the current scope.
@@ -75,7 +63,7 @@ pub struct FacetCount {
     pub count: i64,
 }
 
-/// Facet values computed over the same authorized scope as catalog pages.
+/// Facet values computed over authorized repos that match the other filters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogFacets {
     /// Task (`pipeline_tag`) values.
@@ -90,42 +78,72 @@ pub struct CatalogFacets {
     pub owners: Vec<FacetCount>,
 }
 
-/// Append the visibility, type, name search and metadata clauses shared by
-/// totals, facet counts and pages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Facet {
+    Task,
+    Library,
+    License,
+    Tag,
+    Owner,
+}
+
+impl Facet {
+    const ALL: [Self; 5] = [
+        Self::Task,
+        Self::Library,
+        Self::License,
+        Self::Tag,
+        Self::Owner,
+    ];
+
+    fn filters(self, filter: &CatalogFilter) -> &[String] {
+        match self {
+            Self::Task => &filter.tasks,
+            Self::Library => &filter.libraries,
+            Self::License => &filter.licenses,
+            Self::Tag => &filter.tags,
+            Self::Owner => &filter.owners,
+        }
+    }
+
+    fn value(self) -> &'static str {
+        match self {
+            Self::Task => "r.pipeline_tag",
+            Self::Library => "r.library_name",
+            Self::License | Self::Tag => "j.value",
+            Self::Owner => "r.namespace",
+        }
+    }
+
+    // Ignore malformed JSON and only match a license string or text array
+    // elements. JSON objects have string keys; arrays have integer keys.
+    fn json_source(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::License => Some((
+                "json_each(CASE WHEN json_valid(r.card_data) THEN r.card_data ELSE '{}' END, '$.license') j",
+                "j.type = 'text' AND (j.key IS NULL OR typeof(j.key) = 'integer')",
+            )),
+            Self::Tag => Some((
+                "json_each(CASE WHEN json_valid(r.tags) THEN r.tags ELSE '[]' END) j",
+                "j.type = 'text' AND typeof(j.key) = 'integer'",
+            )),
+            _ => None,
+        }
+    }
+
+    fn push_value(self, qb: &mut QueryBuilder<'_, Sqlite>) {
+        qb.push("lower(trim(").push(self.value()).push("))");
+    }
+}
+
 fn push_catalog_scope(
     qb: &mut QueryBuilder<'_, Sqlite>,
     viewer: RepoViewer,
     filter: &CatalogFilter,
+    omit: Option<Facet>,
 ) {
     qb.push(" WHERE 1 = 1");
-
-    if !viewer.is_admin {
-        qb.push(" AND r.disabled = 0");
-        qb.push(" AND (r.private = 0");
-        if let Some(user_id) = viewer.user_id {
-            qb.push(
-                r#" OR EXISTS (SELECT 1 FROM namespaces vns
-                           WHERE vns.name = r.namespace AND vns.kind = 'user'
-                             AND vns.owner_id = "#,
-            )
-            .push_bind(user_id)
-            .push(")");
-            qb.push(
-                " OR EXISTS (SELECT 1 FROM repo_collaborators vc WHERE vc.repo_id = r.id AND vc.user_id = ",
-            )
-            .push_bind(user_id)
-            .push(")");
-            qb.push(
-                r#" OR EXISTS (SELECT 1 FROM org_members vom
-                           JOIN namespaces vons
-                             ON vons.kind = 'org' AND vons.owner_id = vom.org_id
-                           WHERE vons.name = r.namespace AND vom.user_id = "#,
-            )
-            .push_bind(user_id)
-            .push(")");
-        }
-        qb.push(")");
-    }
+    push_repo_visibility(qb, viewer, false);
 
     if let Some(repo_type) = filter.repo_type {
         qb.push(" AND r.\"type\" = ")
@@ -134,81 +152,42 @@ fn push_catalog_scope(
 
     if let Some(search) = filter.search.as_deref() {
         for term in crate::search::fts_terms(search) {
-            qb.push(
-                " AND instr(lower(IFNULL(r.namespace || '/', '') || r.name), lower(",
-            )
-            .push_bind(term)
-            .push(")) > 0");
+            qb.push(" AND instr(lower(IFNULL(r.namespace || '/', '') || r.name), lower(")
+                .push_bind(term)
+                .push(")) > 0");
         }
     }
 
-    if !filter.tasks.is_empty() {
-        qb.push(" AND (");
-        for (index, value) in filter.tasks.iter().enumerate() {
-            if index > 0 {
-                qb.push(" OR ");
-            }
-            qb.push("lower(trim(r.pipeline_tag)) = lower(")
-                .push_bind(value.clone())
-                .push(")");
+    for facet in Facet::ALL {
+        let values = facet.filters(filter);
+        if omit == Some(facet) || values.is_empty() {
+            continue;
+        }
+        qb.push(" AND ");
+        if let Some((source, clause)) = facet.json_source() {
+            qb.push("EXISTS (SELECT 1 FROM ")
+                .push(source)
+                .push(" WHERE ")
+                .push(clause)
+                .push(" AND ");
+        }
+        facet.push_value(qb);
+        qb.push(" IN (");
+        let mut list = qb.separated(", ");
+        for value in values.iter().take(MAX_FACET_FILTERS) {
+            list.push("lower(")
+                .push_bind_unseparated(value.clone())
+                .push_unseparated(")");
         }
         qb.push(")");
-    }
-    if !filter.libraries.is_empty() {
-        qb.push(" AND (");
-        for (index, value) in filter.libraries.iter().enumerate() {
-            if index > 0 {
-                qb.push(" OR ");
-            }
-            qb.push("lower(trim(r.library_name)) = lower(")
-                .push_bind(value.clone())
-                .push(")");
+        if facet.json_source().is_some() {
+            qb.push(")");
         }
-        qb.push(")");
-    }
-    if !filter.licenses.is_empty() {
-        qb.push(" AND (");
-        for (index, value) in filter.licenses.iter().enumerate() {
-            if index > 0 {
-                qb.push(" OR ");
-            }
-            qb.push(
-                r#"EXISTS (SELECT 1 FROM json_each(CASE WHEN r.card_data IS NOT NULL AND json_valid(r.card_data) THEN r.card_data ELSE '{}' END, '$.license') jl WHERE jl.type = 'text' AND lower(trim(jl.value)) = lower("#,
-            )
-            .push_bind(value.clone())
-            .push("))");
-        }
-        qb.push(")");
-    }
-    if !filter.tags.is_empty() {
-        qb.push(" AND (");
-        for (index, value) in filter.tags.iter().enumerate() {
-            if index > 0 {
-                qb.push(" OR ");
-            }
-            qb.push(
-                r#"EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(r.tags) THEN r.tags ELSE '[]' END) jt WHERE jt.type = 'text' AND lower(trim(jt.value)) = lower("#,
-            )
-            .push_bind(value.clone())
-            .push("))");
-        }
-        qb.push(")");
-    }
-    if !filter.owners.is_empty() {
-        qb.push(" AND (");
-        for (index, value) in filter.owners.iter().enumerate() {
-            if index > 0 {
-                qb.push(" OR ");
-            }
-            // Namespace has NOCASE collation; keep owner matching exact, not prefix.
-            qb.push("r.namespace = ").push_bind(value.clone());
-        }
-        qb.push(")");
     }
 }
 
 impl Db {
-    /// List one authorized catalog page and its exact matching total.
+    /// List one authorized catalog page with its exact total and bounded facets.
     pub async fn catalog_repos(
         &self,
         viewer: RepoViewer,
@@ -217,17 +196,18 @@ impl Db {
         limit: i64,
         offset: i64,
     ) -> Result<CatalogPage> {
+        let mut tx = self.read_pool().begin().await?;
         let mut count_qb = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM repos r");
-        push_catalog_scope(&mut count_qb, viewer, filter);
+        push_catalog_scope(&mut count_qb, viewer, filter, None);
         let (total,) = count_qb
             .build_query_as::<(i64,)>()
-            .fetch_one(self.read_pool())
+            .fetch_one(&mut *tx)
             .await?;
 
         let mut qb = QueryBuilder::<Sqlite>::new("SELECT ");
-        qb.push(CATALOG_COLUMNS);
+        qb.push(REPO_COLUMNS_QUALIFIED);
         qb.push(" FROM repos r");
-        push_catalog_scope(&mut qb, viewer, filter);
+        push_catalog_scope(&mut qb, viewer, filter, None);
         match sort {
             CatalogSort::Updated => qb.push(
                 " ORDER BY r.updated_at DESC, lower(IFNULL(r.namespace || '/', '') || r.name) ASC, r.id ASC",
@@ -241,96 +221,48 @@ impl Db {
             .push(" OFFSET ")
             .push_bind(offset.max(0));
 
-        let repos = qb
-            .build_query_as::<Repo>()
-            .fetch_all(self.read_pool())
-            .await?;
-        Ok(CatalogPage { repos, total })
-    }
-
-    /// Count stored metadata facets over the same authorized filter scope.
-    pub async fn catalog_facets(
-        &self,
-        viewer: RepoViewer,
-        filter: &CatalogFilter,
-    ) -> Result<CatalogFacets> {
-        let tasks = self
-            .catalog_facet_counts(
-                viewer,
-                filter,
-                "repos r",
-                "lower(trim(r.pipeline_tag))",
-                "r.pipeline_tag IS NOT NULL AND trim(r.pipeline_tag) <> ''",
-            )
-            .await?;
-        let libraries = self
-            .catalog_facet_counts(
-                viewer,
-                filter,
-                "repos r",
-                "lower(trim(r.library_name))",
-                "r.library_name IS NOT NULL AND trim(r.library_name) <> ''",
-            )
-            .await?;
-        let licenses = self
-            .catalog_facet_counts(
-                viewer,
-                filter,
-                "repos r, json_each(CASE WHEN r.card_data IS NOT NULL AND json_valid(r.card_data) THEN r.card_data ELSE '{}' END, '$.license') jl",
-                "lower(trim(jl.value))",
-                "jl.type = 'text' AND trim(jl.value) <> ''",
-            )
-            .await?;
-        let tags = self
-            .catalog_facet_counts(
-                viewer,
-                filter,
-                "repos r, json_each(CASE WHEN json_valid(r.tags) THEN r.tags ELSE '[]' END) jt",
-                "lower(trim(jt.value))",
-                "jt.type = 'text' AND trim(jt.value) <> ''",
-            )
-            .await?;
-        let owners = self
-            .catalog_facet_counts(
-                viewer,
-                filter,
-                "repos r",
-                "lower(trim(r.namespace))",
-                "r.namespace IS NOT NULL AND trim(r.namespace) <> ''",
-            )
-            .await?;
-        Ok(CatalogFacets {
-            tasks,
-            libraries,
-            licenses,
-            tags,
-            owners,
+        let repos = qb.build_query_as::<Repo>().fetch_all(&mut *tx).await?;
+        let facets = CatalogFacets {
+            tasks: facet_counts(&mut tx, viewer, filter, Facet::Task).await?,
+            libraries: facet_counts(&mut tx, viewer, filter, Facet::Library).await?,
+            licenses: facet_counts(&mut tx, viewer, filter, Facet::License).await?,
+            tags: facet_counts(&mut tx, viewer, filter, Facet::Tag).await?,
+            owners: facet_counts(&mut tx, viewer, filter, Facet::Owner).await?,
+        };
+        tx.commit().await?;
+        Ok(CatalogPage {
+            repos,
+            total,
+            facets,
         })
     }
+}
 
-    async fn catalog_facet_counts(
-        &self,
-        viewer: RepoViewer,
-        filter: &CatalogFilter,
-        from: &str,
-        value_expr: &str,
-        value_clause: &str,
-    ) -> Result<Vec<FacetCount>> {
-        let mut qb = QueryBuilder::<Sqlite>::new("SELECT ");
-        qb.push(value_expr);
-        qb.push(" AS value, COUNT(DISTINCT r.id) AS count FROM ");
-        qb.push(from);
-        push_catalog_scope(&mut qb, viewer, filter);
-        qb.push(" AND ");
-        qb.push(value_clause);
-        qb.push(" GROUP BY value ORDER BY 2 DESC, 1 ASC");
-        let rows = qb
-            .build_query_as::<(String, i64)>()
-            .fetch_all(self.read_pool())
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(value, count)| FacetCount { value, count })
-            .collect())
+async fn facet_counts(
+    conn: &mut SqliteConnection,
+    viewer: RepoViewer,
+    filter: &CatalogFilter,
+    facet: Facet,
+) -> Result<Vec<FacetCount>> {
+    let mut qb = QueryBuilder::<Sqlite>::new("SELECT ");
+    facet.push_value(&mut qb);
+    qb.push(" AS facet_value, COUNT(DISTINCT r.id) FROM repos r");
+    if let Some((source, _)) = facet.json_source() {
+        qb.push(" CROSS JOIN ").push(source);
     }
+    push_catalog_scope(&mut qb, viewer, filter, Some(facet));
+    if let Some((_, clause)) = facet.json_source() {
+        qb.push(" AND ").push(clause);
+    }
+    // Exclude values that can't be represented in the bounded filter URLs.
+    qb.push(" AND length(CAST(facet_value AS BLOB)) BETWEEN 1 AND ")
+        .push_bind(MAX_FACET_VALUE_BYTES as i64)
+        .push(" AND instr(facet_value, char(0)) = 0 AND facet_value NOT GLOB ('*[' || char(1) || '-' || char(31) || char(127) || ']*')")
+        .push(" GROUP BY facet_value ORDER BY 2 DESC, 1 ASC LIMIT ")
+        .push_bind(MAX_FACET_OPTIONS);
+    let rows = qb.build_query_as::<(String, i64)>().fetch_all(conn).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(value, count)| FacetCount { value, count })
+        .collect())
 }

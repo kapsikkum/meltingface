@@ -409,7 +409,7 @@ async fn profile_sections_split_visible_counts_and_keep_orgs_distinct() {
     assert!(!repos.contains("other-model"));
     assert_eq!(count(&repos, "class=\"repo-card\""), 2);
 
-    let models = text(fx.get("/users/Alice/repositories?kind=model", "").await).await;
+    let models = text(fx.get("/users/alice/repositories?kind=model", "").await).await;
     assert!(models.contains("/ALICE/public-model"));
     assert_eq!(count(&models, "class=\"repo-card\""), 1);
     for hidden in [
@@ -423,6 +423,9 @@ async fn profile_sections_split_visible_counts_and_keep_orgs_distinct() {
             "{hidden} leaked into exact owner/list type"
         );
     }
+    let datasets = text(fx.get("/users/alice/repositories?kind=dataset", "").await).await;
+    assert!(datasets.contains("/datasets/alice/public-dataset"));
+    assert_eq!(count(&datasets, "class=\"repo-card\""), 1);
 
     let (bob_session, _) = fx.login("bob").await;
     let other = text(fx.get("/users/alice", &bob_session).await).await;

@@ -8,7 +8,9 @@ use meltingface_api::util::{query_pairs, query_value};
 use meltingface_api::AppState;
 use meltingface_auth::AuthConfig;
 use meltingface_core::{Config, RepoId, RepoType};
-use meltingface_db::{CardMeta, Repo};
+use meltingface_db::{
+    CardMeta, CatalogFilter, CatalogSort, NewMirror, OrgRole, Repo, RepoFilter, RepoViewer,
+};
 use meltingface_git::{CommitBuilder, RefExpect, Signature};
 use meltingface_service::{users, Hub};
 use tower::ServiceExt;
@@ -75,7 +77,7 @@ impl Fixture {
         let old_cookie = cookie(&page);
         let csrf = hidden(&text(page).await, "csrf");
         let form = format!("csrf={csrf}&username={username}&password={PASSWORD}");
-        let mut builder = Request::builder()
+        let builder = Request::builder()
             .method(Method::POST)
             .uri("/login")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -131,13 +133,7 @@ fn hrefs(html: &str) -> Vec<String> {
         .collect()
 }
 
-fn meta(
-    description: &str,
-    task: &str,
-    library: &str,
-    license: &str,
-    tags: &[&str],
-) -> CardMeta {
+fn meta(description: &str, task: &str, library: &str, license: &str, tags: &[&str]) -> CardMeta {
     CardMeta {
         card_data: Some(
             serde_json::json!({"description": description, "license": license}).to_string(),
@@ -307,6 +303,12 @@ async fn catalog_filters_sort_query_state_and_visibility() {
     assert!(links
         .iter()
         .any(|href| href == "/models?task=text-generation&sort=name"));
+    let add_task = links
+        .iter()
+        .find(|href| href.as_str() == "/models?task=text-generation&task=text-classification")
+        .expect("a disjoint option in the same facet stays selectable");
+    let both = text(fx.get(add_task, "").await).await;
+    assert!(both.contains("<strong>3</strong> models"));
     assert!(body.contains("name=\"task\" value=\"text-generation\""));
 
     let body = text(
@@ -354,6 +356,14 @@ async fn catalog_filters_sort_query_state_and_visibility() {
     assert!(body.contains("/zeta/gamma"));
     let body = text(fx.get("/models?q=acme", "").await).await;
     assert!(body.contains("<strong>2</strong> models"));
+    for search in ["/models?q=acme+alpha", "/models?q=acme%20alpha"] {
+        let body = text(fx.get(search, "").await).await;
+        assert!(body.contains("<strong>1</strong> model"));
+        assert!(body.contains("/acme/alpha"));
+        assert!(hrefs(&body)
+            .iter()
+            .any(|href| href == "/models?q=acme%20alpha&sort=name"));
+    }
     let body = text(fx.get("/models?q=no-such-name", "").await).await;
     assert!(body.contains("<strong>0</strong> models"));
     assert!(body.contains("No models match this search."));
@@ -363,11 +373,7 @@ async fn catalog_filters_sort_query_state_and_visibility() {
     let beta = body.find("href=\"/acme/beta\"").unwrap();
     let gamma = body.find("href=\"/zeta/gamma\"").unwrap();
     assert!(alpha < beta && beta < gamma, "name order");
-    let body = text(
-        fx.get("/models?task=text-generation&sort=name", "")
-            .await,
-    )
-    .await;
+    let body = text(fx.get("/models?task=text-generation&sort=name", "").await).await;
     let alpha = body.find("href=\"/acme/alpha\"").unwrap();
     let gamma = body.find("href=\"/zeta/gamma\"").unwrap();
     assert!(alpha < gamma, "name order with filter");
@@ -458,9 +464,7 @@ async fn catalog_paginates_exact_visible_scope_and_preserves_query_state() {
     )
     .await;
 
-    let response = fx
-        .get("/models?task=text-generation&sort=name", "")
-        .await;
+    let response = fx.get("/models?task=text-generation&sort=name", "").await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = text(response).await;
     assert!(body.contains("<strong>32</strong> models"));
@@ -478,7 +482,10 @@ async fn catalog_paginates_exact_visible_scope_and_preserves_query_state() {
         .find(|href| href.contains("page=2"))
         .expect("next page link");
     let query = next.split_once('?').unwrap().1;
-    assert_eq!(query_value(&query_pairs(Some(query)), "task"), Some("text-generation"));
+    assert_eq!(
+        query_value(&query_pairs(Some(query)), "task"),
+        Some("text-generation")
+    );
     assert_eq!(query_value(&query_pairs(Some(query)), "sort"), Some("name"));
     assert_eq!(query_value(&query_pairs(Some(query)), "page"), Some("2"));
 
@@ -497,9 +504,22 @@ async fn catalog_paginates_exact_visible_scope_and_preserves_query_state() {
         .find(|href| href.contains("page=1"))
         .expect("previous page link");
     let query = prev.split_once('?').unwrap().1;
-    assert_eq!(query_value(&query_pairs(Some(query)), "task"), Some("text-generation"));
+    assert_eq!(
+        query_value(&query_pairs(Some(query)), "task"),
+        Some("text-generation")
+    );
     assert_eq!(query_value(&query_pairs(Some(query)), "sort"), Some("name"));
     assert!(!body.contains("page=3"));
+
+    let body = text(
+        fx.get("/models?task=text-generation&sort=name&page=4294967295", "")
+            .await,
+    )
+    .await;
+    assert!(body.contains("No models on this page."));
+    assert!(body.contains("Go to the last page"));
+    assert!(hrefs(&body).iter().any(|href| href == next));
+    assert!(!body.contains("page=9999"));
 }
 
 #[tokio::test]
@@ -571,15 +591,13 @@ async fn dataset_catalog_is_type_scoped_and_hides_private_repositories() {
     assert!(!body.contains("/alice/hidden-data"));
     let links = hrefs(&body);
     assert!(links.iter().any(|href| href == "/datasets?tag=tabular"));
-    assert!(links.iter().any(|href| href == "/datasets?license=cc-by-4.0"));
+    assert!(links
+        .iter()
+        .any(|href| href == "/datasets?license=cc-by-4.0"));
     assert!(!links.iter().any(|href| href.contains("task=")));
     assert!(!body.contains("id=\"facet-task\""));
 
-    let body = text(
-        fx.get("/datasets?tag=tabular&license=cc-by-4.0", "")
-            .await,
-    )
-    .await;
+    let body = text(fx.get("/datasets?tag=tabular&license=cc-by-4.0", "").await).await;
     assert!(body.contains("<strong>1</strong> dataset"));
     assert!(body.contains("/datasets/acme/data-a"));
     let body = text(fx.get("/datasets?q=data-a", "").await).await;
@@ -645,14 +663,31 @@ async fn catalog_routes_preserve_git_api_and_canonical_repository_urls() {
     )
     .await;
 
+    for namespace in ["models", "datasets", "MODELS", "DATASETS"] {
+        assert!(fx.hub.ensure_namespace(namespace).await.is_err());
+    }
+    seed_repo(
+        &fx.hub,
+        RepoType::Model,
+        "acme/resolve",
+        false,
+        None,
+        1_700_000_400,
+    )
+    .await;
     let response = fx.get("/models", "").await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = text(response).await;
     assert!(body.contains("<h1>Models</h1>"));
-    assert!(hrefs(&body).iter().any(|href| href == "/repos/model/models"));
+    assert!(hrefs(&body)
+        .iter()
+        .any(|href| href == "/repos/model/models"));
+    assert!(hrefs(&body).iter().any(|href| href == "/acme/%72esolve"));
+    assert_eq!(fx.get("/acme/%72esolve", "").await.status(), StatusCode::OK);
 
     let response = fx.request(Method::HEAD, "/models", "").await;
     assert_eq!(response.status(), StatusCode::OK);
+    assert!(text(response).await.is_empty());
 
     let response = fx.get("/repos/model/models", "").await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -663,10 +698,27 @@ async fn catalog_routes_preserve_git_api_and_canonical_repository_urls() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(text(response).await, "legacy model route");
 
+    for url in [
+        "/models/info/refs?service=git-upload-pack",
+        "/models.git/info/refs?service=git-upload-pack",
+        "/datasets/datasets.git/info/refs?service=git-upload-pack",
+    ] {
+        let response = fx.get(url, "").await;
+        assert_eq!(response.status(), StatusCode::OK, "{url}");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/x-git-upload-pack-advertisement"
+        );
+        assert!(text(response).await.contains("# service=git-upload-pack"));
+    }
+
     let response = fx.get("/api/models", "").await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = text(response).await;
     assert!(body.contains("\"id\":\"models\""), "{body}");
+    let response = fx.get("/api/models/models", "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(text(response).await.contains("\"id\":\"models\""));
 
     let response = fx.get("/datasets", "").await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -694,4 +746,306 @@ async fn catalog_routes_preserve_git_api_and_canonical_repository_urls() {
 
     let response = fx.get("/search?kind=model", "").await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn catalog_counts_and_facets_follow_the_hub_visibility_policy() {
+    let fx = Fixture::start().await;
+    let db = &fx.hub.db;
+    let hub_filter = RepoFilter {
+        repo_type: Some(RepoType::Model),
+        ..RepoFilter::default()
+    };
+    let catalog_filter = CatalogFilter {
+        repo_type: Some(RepoType::Model),
+        ..CatalogFilter::default()
+    };
+    let mut ids = Vec::new();
+    for (index, (id, private, gated, disabled, tag)) in [
+        ("alice/open", false, false, false, "open-card"),
+        ("alice/gated", false, true, false, "gated-card"),
+        ("alice/owned", true, false, false, "owned-card"),
+        ("vision-team/internal", true, true, false, "org-card"),
+        ("alice/shared", true, false, false, "shared-card"),
+        ("alice/disabled", false, false, true, "disabled-card"),
+        ("vision-team/offline", true, false, true, "offline-card"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let repo = seed_repo(
+            &fx.hub,
+            RepoType::Model,
+            id,
+            private,
+            Some(meta(
+                "Fixture",
+                "audit-task",
+                "fixture-lib",
+                "mit",
+                &[tag, "common", " COMMON "],
+            )),
+            1_700_000_000 + index as i64,
+        )
+        .await;
+        db.update_repo_settings(&repo.id, None, Some(gated), Some(disabled))
+            .await
+            .unwrap();
+        ids.push((id, tag, repo.id));
+    }
+    let bob = db.user_by_name("bob").await.unwrap().unwrap();
+    let alice = db.user_by_name("alice").await.unwrap().unwrap();
+    let admin = db.user_by_name("admin-user").await.unwrap().unwrap();
+    let org = db.org_by_name("vision-team").await.unwrap().unwrap();
+    db.add_org_member(org.id, bob.id, OrgRole::Read)
+        .await
+        .unwrap();
+    db.upsert_collaborator(&ids[4].2, bob.id, OrgRole::Read)
+        .await
+        .unwrap();
+    db.upsert_collaborator(&ids[5].2, bob.id, OrgRole::Admin)
+        .await
+        .unwrap();
+
+    for (name, viewer, expected) in [
+        (None, RepoViewer::anonymous(), &[0, 1][..]),
+        (
+            Some("bob"),
+            RepoViewer::user(bob.id, false),
+            &[0, 1, 3, 4][..],
+        ),
+        (
+            Some("alice"),
+            RepoViewer::user(alice.id, false),
+            &[0, 1, 2, 4][..],
+        ),
+        (
+            Some("admin-user"),
+            RepoViewer::user(admin.id, true),
+            &[0, 1, 2, 3, 4, 5, 6][..],
+        ),
+    ] {
+        let catalog = db
+            .catalog_repos(viewer, &catalog_filter, CatalogSort::Name, 30, 0)
+            .await
+            .unwrap();
+        let list = db.list_repos(viewer, &hub_filter).await.unwrap();
+        assert_eq!(
+            catalog.total,
+            db.count_repos_visible(viewer, &hub_filter).await.unwrap()
+        );
+        assert_eq!(catalog.total, expected.len() as i64);
+        for (index, (id, tag, _)) in ids.iter().enumerate() {
+            let visible = expected.contains(&index);
+            assert_eq!(
+                list.iter().any(|row| row.full_id() == *id),
+                visible,
+                "Hub list {name:?}: {id}"
+            );
+            assert_eq!(
+                catalog.repos.iter().any(|row| row.full_id() == *id),
+                visible,
+                "catalog {name:?}: {id}"
+            );
+            assert_eq!(
+                catalog
+                    .facets
+                    .tags
+                    .iter()
+                    .any(|facet| facet.value == *tag && facet.count == 1),
+                visible,
+                "facet {name:?}: {tag}"
+            );
+        }
+        assert_eq!(
+            catalog
+                .facets
+                .tags
+                .iter()
+                .find(|facet| facet.value == "common")
+                .unwrap()
+                .count,
+            catalog.total
+        );
+        let cookie = match name {
+            Some(name) => fx.login(name).await,
+            None => String::new(),
+        };
+        let response = fx.get("/models?tag=common", &cookie).await;
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        let body = text(response).await;
+        assert!(body.contains(&format!("data-total=\"{}\"", expected.len())));
+        assert!(body.contains(">gated</span>"));
+        for (index, (id, tag, _)) in ids.iter().enumerate() {
+            assert_eq!(
+                body.contains(&format!("href=\"/{id}\"")),
+                expected.contains(&index),
+                "{name:?}: {id}"
+            );
+            assert_eq!(
+                body.contains(tag),
+                expected.contains(&index),
+                "{name:?}: {tag}"
+            );
+        }
+    }
+    assert_eq!(
+        fx.get("/models?tag=org-card", "").await.status(),
+        StatusCode::OK
+    );
+    let body = text(fx.get("/models?tag=org-card", "").await).await;
+    assert!(body.contains("data-total=\"0\""));
+    assert!(!body.contains("vision-team"));
+    assert!(!body.contains("disabled-card"));
+}
+
+#[tokio::test]
+async fn catalog_bounds_facets_and_escapes_malformed_metadata_without_mirror_io() {
+    let fx = Fixture::start().await;
+    let db = &fx.hub.db;
+    let mut tags: Vec<_> = (0..40).map(|i| format!("value-{i:02}")).collect();
+    tags.extend([
+        "<svg onload=alert(1)>".into(),
+        "x\u{0}hidden".into(),
+        "control\tvalue".into(),
+        "long".repeat(40),
+    ]);
+    let card = CardMeta {
+        card_data: Some(serde_json::json!({"description": "<script>audit()</script>", "license": [null, " MIT ", "mit", {"nested": "ignore"}, "x+y"]}).to_string()),
+        tags,
+        pipeline_tag: Some(" Library <&> ".into()),
+        library_name: None,
+    };
+    let mirror_repo = seed_repo(
+        &fx.hub,
+        RepoType::Model,
+        "alice/mirror",
+        false,
+        Some(card),
+        1_700_000_100,
+    )
+    .await;
+    let bad = seed_repo(
+        &fx.hub,
+        RepoType::Model,
+        "alice/malformed",
+        false,
+        None,
+        1_700_000_100,
+    )
+    .await;
+    let object = seed_repo(
+        &fx.hub,
+        RepoType::Model,
+        "alice/object",
+        false,
+        None,
+        1_700_000_100,
+    )
+    .await;
+    for (repo, tags, data) in [
+        (bad, "[not-json", "not-json"),
+        (
+            object,
+            r#"{"tag":"fake-tag"}"#,
+            r#"{"license":{"x":"fake-license"}}"#,
+        ),
+    ] {
+        sqlx::query("UPDATE repos SET tags = ?, card_data = ? WHERE id = ?")
+            .bind(tags)
+            .bind(data)
+            .bind(repo.id)
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror = db
+        .create_mirror(&NewMirror::new(
+            &mirror_repo.id,
+            format!("http://{}", listener.local_addr().unwrap()),
+            "remote/not-local",
+            RepoType::Model,
+        ))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE repos SET mirror_id = ?, library_name = ? WHERE id = ?")
+        .bind(mirror.id)
+        .bind("oversized".repeat(100))
+        .bind(mirror_repo.id)
+        .execute(db.write_pool())
+        .await
+        .unwrap();
+
+    let body = text(fx.get("/models", "").await).await;
+    assert!(body.contains("data-total=\"3\""));
+    assert!(body.contains("&#60;script&#62;audit()&#60;/script&#62;"));
+    assert!(body.contains("&#60;svg onload=alert(1)&#62;"));
+    assert!(hrefs(&body)
+        .iter()
+        .any(|href| href.contains("tag=%3Csvg%20onload%3Dalert%281%29%3E")));
+    for absent in [
+        "<script>audit",
+        "<svg onload",
+        "fake-tag",
+        "fake-license",
+        "x\u{0}hidden",
+        "control\tvalue",
+        "oversizedoversized",
+        "remote/not-local",
+    ] {
+        assert!(!body.contains(absent), "unexpected metadata {absent}");
+    }
+    let tags_section = body
+        .split_once("id=\"facet-tag\"")
+        .unwrap()
+        .1
+        .split_once("</section>")
+        .unwrap()
+        .0;
+    assert_eq!(
+        tags_section
+            .matches("class=\"catalog-facet-count\"")
+            .count(),
+        24
+    );
+    assert!(!hrefs(&body)
+        .iter()
+        .any(|href| href.contains("tag=value-39")));
+    for (query, count) in [
+        ("license=x%2By", 1),
+        ("license=fake-license", 0),
+        ("tag=fake-tag", 0),
+        ("license=MIT&tag=value-39", 1),
+    ] {
+        let body = text(fx.get(&format!("/models?{query}"), "").await).await;
+        assert!(body.contains(&format!("data-total=\"{count}\"")), "{query}");
+    }
+    let body = text(
+        fx.get(
+            "/models?tag=value-00&tag=VALUE-00&tag=value-01&tag=value-02&tag=value-03",
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(body.matches("class=\"catalog-active-chip\"").count(), 3);
+    assert!(body.contains("3 selected. Remove one to add another."));
+    assert!(!hrefs(&body)
+        .iter()
+        .any(|href| href.contains("tag=value-03")));
+    assert_eq!(
+        fx.get(&format!("/models?q={}", "x".repeat(8192)), "")
+            .await
+            .status(),
+        StatusCode::URI_TOO_LONG
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
 }

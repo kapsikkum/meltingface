@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ title }} · meltingface{% endblock %}
+{% block head %}<script src="/static/catalog.js" defer></script>{% endblock %}
 {% block content %}
 <div class="page-head catalog-head">
   <div>
@@ -30,6 +31,8 @@
         {% for section in sections %}
         <section class="catalog-facet" aria-labelledby="facet-{{ section.field }}">
           <h2 id="facet-{{ section.field }}">{{ section.title }}</h2>
+          {% if section.at_limit %}<p class="muted small catalog-facet-limit">{{ selection_limit }} selected. Remove one to add another.</p>{% endif %}
+          {% if !section.options.is_empty() %}
           <ul class="catalog-facet-list">
             {% for option in section.options %}
             <li>
@@ -41,6 +44,7 @@
             </li>
             {% endfor %}
           </ul>
+          {% endif %}
         </section>
         {% endfor %}
         {% if sections.is_empty() %}
@@ -74,7 +78,7 @@
     {% if total == 0 %}
     <p class="empty">{% if !filters.q.is_empty() || !active.is_empty() %}No {{ singular }}s match this search. <a href="{{ action }}">Clear filters and search</a>{% else %}No {{ singular }}s yet.{% endif %}</p>
     {% else if repos.is_empty() %}
-    <p class="empty">No {{ singular }}s on this page.</p>
+    <p class="empty">No {{ singular }}s on this page.{% if let Some(last) = pager.last %} <a href="{{ last }}">Go to the last page</a>{% endif %}</p>
     {% else %}
     <div class="catalog-grid">
       {% for row in repos %}

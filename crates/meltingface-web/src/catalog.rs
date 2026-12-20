@@ -2,23 +2,27 @@
 
 use askama::Template;
 use axum::extract::Request;
+use axum::http::StatusCode;
 use axum::response::Response;
 use meltingface_api::util::{query_pairs, query_value};
 use meltingface_core::RepoType;
 use meltingface_db::{
-    CatalogFilter, CatalogPage, CatalogSort, FacetCount, Repo, RepoViewer,
+    CatalogFilter, CatalogPage, CatalogSort, FacetCount, Repo, MAX_FACET_FILTERS,
+    MAX_FACET_VALUE_BYTES,
 };
 use meltingface_service::db_error;
 
+use crate::browse::viewer;
 use crate::routes::{repo_url, segment};
 use crate::views::{date, render, Context, WebError};
 use crate::WebState;
 
-pub(crate) const PER_PAGE: usize = 30;
+const PER_PAGE: usize = 30;
 const MAX_PAGE: u32 = 10_000;
-const MAX_VALUES: usize = 32;
-const MAX_VALUE_CHARS: usize = 128;
 const MAX_QUERY_CHARS: usize = 160;
+// Fits every generated URL even when all selected values and the search
+// string use three URL-encoded bytes per UTF-8 byte.
+const MAX_RAW_QUERY_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CatalogQuery {
@@ -33,13 +37,23 @@ struct CatalogQuery {
 }
 
 impl CatalogQuery {
-    fn parse(raw: Option<&str>) -> Self {
-        let pairs = query_pairs(raw);
+    fn parse(raw: Option<&str>) -> Result<Self, WebError> {
+        let raw = raw.unwrap_or_default();
+        if raw.len() > MAX_RAW_QUERY_BYTES {
+            return Err(WebError(
+                StatusCode::URI_TOO_LONG,
+                "Catalog query is too long.".into(),
+            ));
+        }
+        // Native GET forms encode spaces as `+`; literal plus signs are `%2B`.
+        let encoded = raw.replace('+', " ");
+        let pairs = query_pairs(Some(&encoded));
         let q = query_value(&pairs, "q")
             .map(|value| {
                 value
                     .trim()
                     .chars()
+                    .filter(|character| !character.is_ascii_control())
                     .take(MAX_QUERY_CHARS)
                     .collect::<String>()
             })
@@ -56,7 +70,7 @@ impl CatalogQuery {
             .and_then(|value| value.trim().parse::<u32>().ok())
             .unwrap_or(1)
             .clamp(1, MAX_PAGE);
-        Self {
+        Ok(Self {
             q,
             tasks: values_for(&pairs, "task"),
             libraries: values_for(&pairs, "library"),
@@ -65,7 +79,7 @@ impl CatalogQuery {
             owners: values_for(&pairs, "author"),
             sort,
             page,
-        }
+        })
     }
 
     fn url(&self, kind: RepoType, page: Option<u32>) -> String {
@@ -151,16 +165,12 @@ fn values_for(pairs: &[(String, String)], key: &str) -> Vec<String> {
         if name != key {
             continue;
         }
-        let value: String = raw
-            .trim()
-            .chars()
-            .take(MAX_VALUE_CHARS)
-            .collect::<String>();
-        if value.is_empty() || values.iter().any(|item| item.eq_ignore_ascii_case(&value)) {
+        let value = raw.trim_matches(' ');
+        if !valid_facet_value(value) || values.iter().any(|item| item.eq_ignore_ascii_case(value)) {
             continue;
         }
-        values.push(value);
-        if values.len() >= MAX_VALUES {
+        values.push(value.to_owned());
+        if values.len() >= MAX_FACET_FILTERS {
             break;
         }
     }
@@ -173,17 +183,15 @@ fn toggle_value(values: &mut Vec<String>, value: &str) {
         .position(|item| item.eq_ignore_ascii_case(value))
     {
         values.remove(index);
-    } else if values.len() < MAX_VALUES {
+    } else if values.len() < MAX_FACET_FILTERS {
         values.push(value.to_owned());
     }
 }
 
-fn viewer(ctx: &Context) -> RepoViewer {
-    ctx.actor
-        .id()
-        .map_or_else(RepoViewer::anonymous, |id| {
-            RepoViewer::user(id, ctx.actor.is_admin())
-        })
+fn valid_facet_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_FACET_VALUE_BYTES
+        && !value.bytes().any(|byte| byte.is_ascii_control())
 }
 
 struct CatalogCard {
@@ -215,11 +223,10 @@ impl CatalogCard {
         let task = clean_optional(repo.pipeline_tag.as_deref());
         let library = clean_optional(repo.library_name.as_deref());
         let owner = clean_optional(repo.namespace.as_deref());
-        let tags = repo
-            .tag_list()
-            .into_iter()
-            .map(|tag| tag.trim().to_owned())
-            .filter(|tag| !tag.is_empty())
+        let tags = serde_json::from_str::<Vec<serde_json::Value>>(&repo.tags)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|tag| clean_optional(tag.as_str()))
             .take(4)
             .collect();
         Self {
@@ -241,8 +248,8 @@ impl CatalogCard {
 
 fn clean_optional(value: Option<&str>) -> Option<String> {
     value
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
+        .map(|text| text.trim_matches(' '))
+        .filter(|text| valid_facet_value(text))
         .map(str::to_owned)
 }
 
@@ -276,6 +283,7 @@ struct FacetSection {
     field: &'static str,
     title: &'static str,
     options: Vec<FacetOption>,
+    at_limit: bool,
 }
 
 struct ActiveFilter {
@@ -289,6 +297,7 @@ struct CatalogPager {
     pages: u32,
     prev: Option<String>,
     next: Option<String>,
+    last: Option<String>,
 }
 
 #[derive(Template)]
@@ -309,6 +318,7 @@ struct Catalog {
     sort_updated_url: String,
     sort_name_url: String,
     sort_name: bool,
+    selection_limit: usize,
 }
 
 pub(crate) async fn page(
@@ -317,7 +327,7 @@ pub(crate) async fn page(
     kind: RepoType,
     request: Request,
 ) -> Result<Response, WebError> {
-    let query = CatalogQuery::parse(request.uri().query());
+    let query = CatalogQuery::parse(request.uri().query())?;
     let (title, singular, action) = match kind {
         RepoType::Model => ("Models", "model", "/models"),
         RepoType::Dataset => ("Datasets", "dataset", "/datasets"),
@@ -332,19 +342,17 @@ pub(crate) async fn page(
         owners: query.owners.clone(),
     };
     let offset = (i64::from(query.page) - 1) * PER_PAGE as i64;
-    let viewer = viewer(&ctx);
-    let (page_result, facets) = tokio::try_join!(
-        state.app.hub.db.catalog_repos(
-            viewer,
-            &filter,
-            query.sort,
-            PER_PAGE as i64,
-            offset,
-        ),
-        state.app.hub.db.catalog_facets(viewer, &filter),
-    )
-    .map_err(db_error)?;
-    let CatalogPage { repos, total } = page_result;
+    let CatalogPage {
+        repos,
+        total,
+        facets,
+    } = state
+        .app
+        .hub
+        .db
+        .catalog_repos(viewer(&ctx), &filter, query.sort, PER_PAGE as i64, offset)
+        .await
+        .map_err(db_error)?;
 
     let sections = [
         facet_section(kind, "task", "Task", facets.tasks, &query),
@@ -354,7 +362,7 @@ pub(crate) async fn page(
         facet_section(kind, "author", "Owner", facets.owners, &query),
     ]
     .into_iter()
-    .filter(|section| !section.options.is_empty())
+    .filter(|section| section.at_limit || !section.options.is_empty())
     .collect();
     let active = active_filters(kind, &query);
     let clear_filters_url = query.filter_url_without_all(kind);
@@ -363,19 +371,19 @@ pub(crate) async fn page(
     let sort_name_url = query.sort_url(kind, CatalogSort::Name);
     let sort_name = query.sort == CatalogSort::Name;
 
-    let pages = if total > 0 {
-        ((total as u64 + (PER_PAGE as u64 - 1)) / PER_PAGE as u64).min(u64::from(MAX_PAGE)) as u32
-    } else {
-        0
-    };
-    let prev = (query.page > 1).then(|| query.url(kind, Some(query.page - 1)));
-    let next = (query.page < MAX_PAGE && i64::from(query.page) * PER_PAGE as i64 < total)
-        .then(|| query.url(kind, Some(query.page + 1)));
+    let pages = (total as u64)
+        .div_ceil(PER_PAGE as u64)
+        .min(u64::from(MAX_PAGE)) as u32;
+    let prev =
+        (query.page > 1 && query.page <= pages).then(|| query.url(kind, Some(query.page - 1)));
+    let next = (query.page < pages).then(|| query.url(kind, Some(query.page + 1)));
+    let last = (pages > 0 && query.page > pages).then(|| query.url(kind, Some(pages)));
     let pager = CatalogPager {
         page: query.page,
         pages,
         prev,
         next,
+        last,
     };
     let cards = repos.into_iter().map(CatalogCard::from_repo).collect();
 
@@ -395,6 +403,7 @@ pub(crate) async fn page(
         sort_updated_url,
         sort_name_url,
         sort_name,
+        selection_limit: MAX_FACET_FILTERS,
     })
 }
 
@@ -413,25 +422,30 @@ fn facet_section(
         "author" => &query.owners,
         _ => &query.tasks,
     };
+    let at_limit = selected_values.len() >= MAX_FACET_FILTERS;
     let options = counts
         .into_iter()
-        .map(|facet| {
+        .filter_map(|facet| {
             let selected = selected_values
                 .iter()
                 .any(|value| value.eq_ignore_ascii_case(&facet.value));
+            if at_limit && !selected {
+                return None;
+            }
             let url = query.toggled_url(kind, field, &facet.value);
-            FacetOption {
+            Some(FacetOption {
                 value: facet.value,
                 count: facet.count,
                 url,
                 selected,
-            }
+            })
         })
         .collect();
     FacetSection {
         field,
         title,
         options,
+        at_limit,
     }
 }
 
