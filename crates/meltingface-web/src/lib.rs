@@ -3,6 +3,7 @@
 mod account;
 mod browse;
 mod cards;
+mod catalog;
 mod discovery;
 mod jobs;
 mod mirrors;
@@ -197,6 +198,7 @@ async fn dispatch(
     match page.as_ref() {
         Page::Home => browse::home(&state, ctx).await,
         Page::Search => browse::search(&state, ctx, request).await,
+        Page::Catalog(kind) => catalog::page(&state, ctx, *kind, request).await,
         Page::Profile(name) => browse::profile(&state, ctx, name, request).await,
         Page::Login if !post => account::login_form(ctx, &session).await,
         Page::Login => account::login(&state, ctx, session, request).await,

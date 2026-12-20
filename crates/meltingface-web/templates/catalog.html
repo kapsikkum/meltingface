@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} · meltingface{% endblock %}
+{% block content %}
+<div class="page-head catalog-head">
+  <div>
+    <h1>{{ title }}</h1>
+    <p class="lede">{% if singular == "model" %}Locally published models, filtered by stored card metadata.{% else %}Locally published datasets, filtered by stored card metadata.{% endif %}</p>
+  </div>
+</div>
+
+<div class="catalog-layout">
+  <aside class="catalog-rail" aria-label="Filter {{ title|lowercase }}">
+    <details class="catalog-filter-drawer" open>
+      <summary class="catalog-filter-summary">Filters{% if !active.is_empty() %} <span class="pill pill-muted">{{ active.len() }}</span>{% endif %}</summary>
+      <div class="catalog-filter-body">
+        {% if !active.is_empty() %}
+        <div class="catalog-active">
+          <div class="catalog-active-head">
+            <h2>Selected</h2>
+            <a href="{{ clear_filters_url }}">Clear filters</a>
+          </div>
+          <div class="catalog-active-list">
+            {% for item in active %}
+            <a class="catalog-active-chip" href="{{ item.url }}" aria-label="Remove {{ item.label }} filter {{ item.value }}"><span>{{ item.label }}: {{ item.value }}</span><span aria-hidden="true">×</span></a>
+            {% endfor %}
+          </div>
+        </div>
+        {% endif %}
+
+        {% for section in sections %}
+        <section class="catalog-facet" aria-labelledby="facet-{{ section.field }}">
+          <h2 id="facet-{{ section.field }}">{{ section.title }}</h2>
+          <ul class="catalog-facet-list">
+            {% for option in section.options %}
+            <li>
+              <a class="catalog-facet-option{% if option.selected %} is-selected{% endif %}" href="{{ option.url }}"{% if option.selected %} aria-current="true"{% endif %}>
+                <span class="catalog-check" aria-hidden="true"></span>
+                <span class="catalog-facet-label">{{ option.value }}</span>
+                <span class="catalog-facet-count">{{ option.count }}</span>
+              </a>
+            </li>
+            {% endfor %}
+          </ul>
+        </section>
+        {% endfor %}
+        {% if sections.is_empty() %}
+        <p class="muted small catalog-no-facets">No stored filter values match this search.</p>
+        {% endif %}
+      </div>
+    </details>
+  </aside>
+
+  <div class="catalog-results">
+    <div class="catalog-toolbar">
+      <p class="catalog-total" role="status" data-total="{{ total }}"><strong>{{ total }}</strong> {{ singular }}{% if total != 1 %}s{% endif %}</p>
+      <form class="catalog-search" method="get" action="{{ action }}" role="search">
+        <input type="search" name="q" value="{{ filters.q }}" placeholder="Search {{ title|lowercase }} by name" aria-label="Search {{ title|lowercase }} by name">
+        {% for value in filters.tasks %}<input type="hidden" name="task" value="{{ value }}">{% endfor %}
+        {% for value in filters.libraries %}<input type="hidden" name="library" value="{{ value }}">{% endfor %}
+        {% for value in filters.licenses %}<input type="hidden" name="license" value="{{ value }}">{% endfor %}
+        {% for value in filters.tags %}<input type="hidden" name="tag" value="{{ value }}">{% endfor %}
+        {% for value in filters.owners %}<input type="hidden" name="author" value="{{ value }}">{% endfor %}
+        {% if sort_name %}<input type="hidden" name="sort" value="name">{% endif %}
+        <button class="btn btn-small" type="submit">Search</button>
+        {% if let Some(url) = clear_search_url %}<a class="btn btn-small btn-ghost" href="{{ url }}">Clear</a>{% endif %}
+      </form>
+      <nav class="catalog-sort" aria-label="Sort {{ title|lowercase }}">
+        <span class="catalog-sort-label">Sort</span>
+        <a href="{{ sort_updated_url }}"{% if !sort_name %} aria-current="true"{% endif %}>Recently updated</a>
+        <a href="{{ sort_name_url }}"{% if sort_name %} aria-current="true"{% endif %}>Name</a>
+      </nav>
+    </div>
+
+    {% if total == 0 %}
+    <p class="empty">{% if !filters.q.is_empty() || !active.is_empty() %}No {{ singular }}s match this search. <a href="{{ action }}">Clear filters and search</a>{% else %}No {{ singular }}s yet.{% endif %}</p>
+    {% else if repos.is_empty() %}
+    <p class="empty">No {{ singular }}s on this page.</p>
+    {% else %}
+    <div class="catalog-grid">
+      {% for row in repos %}
+      <article class="catalog-card">
+        <div class="catalog-card-head">
+          <h2 class="catalog-card-title"><a href="{{ row.url }}">{% if let Some(owner) = row.owner %}<span class="owner">{{ owner }}/</span>{% endif %}{{ row.name }}</a></h2>
+          {% if row.private %}<span class="pill pill-muted">private</span>{% endif %}
+          {% if row.gated %}<span class="pill pill-muted">gated</span>{% endif %}
+          {% if row.disabled %}<span class="pill pill-warn">disabled</span>{% endif %}
+        </div>
+        {% if let Some(description) = row.description %}<p class="catalog-card-desc">{{ description }}</p>{% endif %}
+        {% if row.task.is_some() || row.library.is_some() || row.license.is_some() %}
+        <div class="catalog-card-meta">
+          {% if let Some(task) = row.task %}<span class="catalog-meta-item"><span class="catalog-meta-key">Task</span> {{ task }}</span>{% endif %}
+          {% if let Some(library) = row.library %}<span class="catalog-meta-item"><span class="catalog-meta-key">Library</span> {{ library }}</span>{% endif %}
+          {% if let Some(license) = row.license %}<span class="catalog-meta-item"><span class="catalog-meta-key">License</span> {{ license }}</span>{% endif %}
+        </div>
+        {% endif %}
+        {% if !row.tags.is_empty() %}
+        <div class="catalog-card-tags">
+          {% for tag in row.tags %}<span class="tag">{{ tag }}</span>{% endfor %}
+        </div>
+        {% endif %}
+        <p class="catalog-card-updated">Updated {{ row.updated }}</p>
+      </article>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    {% if pager.prev.is_some() || pager.next.is_some() %}
+    <nav class="pager" aria-label="Pagination">
+      {% if let Some(prev) = pager.prev %}<a class="btn btn-small" href="{{ prev }}" rel="prev">Previous</a>{% endif %}
+      <span class="muted">Page {{ pager.page }}{% if pager.pages > 0 %} of {{ pager.pages }}{% endif %}</span>
+      {% if let Some(next) = pager.next %}<a class="btn btn-small" href="{{ next }}" rel="next">Next</a>{% endif %}
+    </nav>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

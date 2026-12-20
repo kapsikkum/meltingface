@@ -31,7 +31,7 @@
   <section class="panel">
     <div class="panel-head">
       <h2>Recent models</h2>
-      <a href="/search?kind=model">All models</a>
+      <a href="/models">All models</a>
     </div>
     {% if models.is_empty() %}
     <p class="empty">No models yet.{% if !ctx.actor.is_anonymous() %} <a href="/new">Create one</a> or push with git.{% endif %}</p>
@@ -45,7 +45,7 @@
   <section class="panel">
     <div class="panel-head">
       <h2>Recent datasets</h2>
-      <a href="/search?kind=dataset">All datasets</a>
+      <a href="/datasets">All datasets</a>
     </div>
     {% if datasets.is_empty() %}
     <p class="empty">No datasets yet.</p>
