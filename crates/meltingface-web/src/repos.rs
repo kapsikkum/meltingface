@@ -105,7 +105,9 @@ pub(crate) async fn page(
         }
         return match tab {
             RepoPage::Settings => crate::settings::page(state, ctx, repo, &row, request).await,
-            RepoPage::SettingsFiles => crate::settings::files(state, ctx, repo, &row, request).await,
+            RepoPage::SettingsFiles => {
+                crate::settings::files(state, ctx, repo, &row, request).await
+            }
             _ => unreachable!("settings tab handled above"),
         };
     }

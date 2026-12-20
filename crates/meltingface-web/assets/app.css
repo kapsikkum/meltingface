@@ -1125,7 +1125,13 @@ a.file:hover { color: var(--accent); }
 
 /* Repository settings */
 
-.settings-page { display: grid; gap: 1.25rem; max-width: 64rem; }
+.settings-page {
+  display: grid;
+  /* Keep intrinsically wide tables and commands inside their own scroll areas. */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.25rem;
+  max-width: 64rem;
+}
 .settings-page .panel { margin-bottom: 0; }
 .settings-section-head {
   display: flex;

@@ -1051,6 +1051,136 @@ async fn typed_full_id_deletion_removes_repo_git_directory_and_audits() {
 }
 
 #[tokio::test]
+async fn hub_api_uses_the_same_admin_gate_and_destination_quota() {
+    let fx = Fixture::start().await;
+    users::create_org(&fx.hub, "limited").await.unwrap();
+    users::add_org_member(&fx.hub, "limited", "alice", "write")
+        .await
+        .unwrap();
+    fx.hub
+        .db
+        .set_quota_limit(Some("limited"), Some(0))
+        .await
+        .unwrap();
+    let repo = fx
+        .create_repo("alice/api-source", RepoType::Dataset, false)
+        .await;
+    let object = oid(1);
+    fx.hub.db.upsert_lfs_object(&object, 1).await.unwrap();
+    fx.hub.db.mark_lfs_ref(&repo.id, &object).await.unwrap();
+    let token = users::create_token(&fx.hub, "alice", "test", "write")
+        .await
+        .unwrap();
+    let bearer = format!("Bearer {token}");
+    // Base64 for the disposable fixture's alice:test-password. Password auth
+    // is enabled only on this test's API router so we can exercise full scope.
+    let basic = "Basic YWxpY2U6dGVzdC1wYXNzd29yZA==";
+    let api = meltingface_api::router(Arc::new(AppState::new(
+        fx.hub.clone(),
+        "http://meltingface.test",
+        AuthConfig::with_password_git_auth(),
+    )));
+    let request = |method, path: &str, auth: &str, body: &'static str| {
+        api.clone().oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::AUTHORIZATION, auth)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+    let source = "/api/datasets/alice/api-source/settings";
+    let rename = r#"{"fromRepo":"alice/api-source","toRepo":"alice/api-moved","type":"dataset"}"#;
+    let visibility = r#"{"visibility":"private","gated":false}"#;
+    for (method, path, body) in [
+        (Method::PUT, source, visibility),
+        (Method::POST, "/api/repos/move", rename),
+        (
+            Method::DELETE,
+            "/api/repos/delete",
+            r#"{"name":"alice/api-source","type":"dataset"}"#,
+        ),
+    ] {
+        assert_eq!(
+            request(method, path, &bearer, body).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let transfer =
+        r#"{"fromRepo":"alice/api-source","toRepo":"limited/api-source","type":"dataset"}"#;
+    assert_eq!(
+        request(Method::POST, "/api/repos/move", basic, transfer)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+    assert_eq!(
+        fx.hub.db.repo_by_id(&repo.id).await.unwrap().as_ref(),
+        Some(&repo)
+    );
+    assert!(fx
+        .hub
+        .db
+        .list_repos_in_namespace("limited")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(audit_actions(&fx, "dataset:alice/api-source")
+        .await
+        .is_empty());
+    assert!(audit_actions(&fx, "dataset:limited/api-source")
+        .await
+        .is_empty());
+    assert!(fx.hub.repo_path(&repo).is_dir());
+
+    let moved = request(Method::POST, "/api/repos/move", basic, rename)
+        .await
+        .unwrap();
+    assert_eq!(moved.status(), StatusCode::OK);
+    assert!(text(moved)
+        .await
+        .contains("http://meltingface.test/datasets/alice/api-moved"));
+    assert_eq!(
+        request(Method::PUT, source, basic, visibility)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let new_path = "/api/datasets/alice/api-moved/settings";
+    assert_eq!(
+        request(Method::PUT, new_path, basic, visibility)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let changed = fx.hub.db.repo_by_id(&repo.id).await.unwrap().unwrap();
+    assert!(changed.private);
+    assert_eq!(changed.name, "api-moved");
+    assert_eq!(
+        request(
+            Method::DELETE,
+            "/api/repos/delete",
+            basic,
+            r#"{"name":"alice/api-moved","type":"dataset"}"#
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::OK
+    );
+    assert!(fx.hub.db.repo_by_id(&repo.id).await.unwrap().is_none());
+    assert!(!fx.hub.repo_path(&repo).exists());
+    let mut actions = audit_actions(&fx, "dataset:alice/api-moved").await;
+    actions.sort();
+    assert_eq!(actions, ["repo.delete", "repo.move", "repo.settings"]);
+}
+
+#[tokio::test]
 async fn large_file_inventory_is_admin_only_indexed_and_paginated() {
     let fx = Fixture::start().await;
     let repo = fx.create_repo("alice/big", RepoType::Model, false).await;
@@ -1081,7 +1211,7 @@ async fn large_file_inventory_is_admin_only_indexed_and_paginated() {
     assert_eq!(first.status(), StatusCode::OK);
     let first = text(first).await;
     assert!(first.contains("55 unique objects"));
-    assert!(first.contains(&format!("{} bytes", (1..=55).sum::<usize>())));
+    assert!(first.contains(&format!("{} indexed bytes", (1..=55).sum::<usize>())));
     assert!(first.contains(&oid(1)));
     assert!(first.contains(&oid(50)));
     assert!(!first.contains(&oid(51)));
