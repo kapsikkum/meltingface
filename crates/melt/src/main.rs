@@ -236,6 +236,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     // Cancels the workers and the scheduler and waits for in-flight jobs to
     // notice, so leases are released instead of expiring.
     background.shutdown().await;
+    hub.shutdown_activity().await;
     hub.db.close().await;
     result
 }

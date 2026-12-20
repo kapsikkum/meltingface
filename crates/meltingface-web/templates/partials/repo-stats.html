@@ -3,9 +3,9 @@
   <h2 id="repo-activity-heading">Repository activity</h2>
   {% if stats.has_data %}
   <dl class="kv repo-activity-totals">
-    <dt>Full-file responses</dt><dd class="repo-value">{{ stats.total }}</dd>
-    <dt>Last 30 days</dt><dd class="repo-value">{{ stats.window_total }}</dd>
-    <dt>Measured since</dt><dd class="repo-value">{{ stats.since }}</dd>
+    <dt>Total full-file responses</dt><dd class="repo-value">{{ stats.total }}</dd>
+    {% if !stats.bars.is_empty() %}<dt>Last 30 UTC days</dt><dd class="repo-value">{{ stats.window_total }}</dd>{% endif %}
+    <dt>First recorded (UTC)</dt><dd class="repo-value">{{ stats.since }}</dd>
   </dl>
   {% if !stats.bars.is_empty() %}
   <figure class="repo-activity-figure">
@@ -13,7 +13,7 @@
     <svg class="activity-chart" viewBox="0 0 300 72" preserveAspectRatio="none" role="img" aria-labelledby="repo-activity-chart-title repo-activity-chart-desc">
       <title id="repo-activity-chart-title">Daily full-file responses (UTC)</title>
       <desc id="repo-activity-chart-desc">{{ stats.chart_description }}</desc>
-      <line x1="0" y1="71" x2="300" y2="71" class="activity-baseline"/>
+      <line x1="0" y1="70" x2="300" y2="70" class="activity-baseline"/>
       {% for bar in stats.bars %}
       <rect x="{{ bar.x }}" y="{{ bar.y }}" width="{{ bar.width }}" height="{{ bar.height }}" class="activity-bar"><title>{{ bar.label }}</title></rect>
       {% endfor %}
@@ -30,10 +30,12 @@
       </table>
     </div>
   </details>
+  {% else %}
+  <p class="muted small">No daily counts are available for the current UTC window.</p>
   {% endif %}
   {% else %}
-  <p class="empty repo-activity-empty">No measured activity yet. Measurement starts with this repository's first successful full-file GET response; earlier activity is not recorded.</p>
+  <p class="empty repo-activity-empty">No full-file responses have been recorded yet. Earlier usage is unknown.</p>
   {% endif %}
-  <p class="muted small repo-activity-note">Counts successful full-file HTTP GET responses served, once per response. HEAD, ranged or partial (206) requests, 304s, failed or denied requests, Git pack transfers and native Xet transfers are excluded. These are response counts, not unique users, model downloads or completed transfers.</p>
+  <p class="muted small repo-activity-note">Counts full-file HTTP 200 GET responses as they start. HEAD, any request with a Range header, errors, Git pack transfers and native Xet transfers are excluded. Counts are best-effort: some responses may not be recorded. These are response counts, not unique users, model downloads or completed transfers.</p>
 </section>
 {% endmacro %}

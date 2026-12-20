@@ -309,9 +309,14 @@ impl Hub {
         self.activity.record(repo_id);
     }
 
-    /// Wait for queued activity measurements to be applied (tests/shutdown).
+    /// Wait for queued activity measurements to be processed (tests).
     pub async fn flush_activity(&self) {
         self.activity.flush().await;
+    }
+
+    /// Stop the activity writer after HTTP stops accepting measurements.
+    pub async fn shutdown_activity(&self) {
+        self.activity.shutdown().await;
     }
 
     /// Measurements dropped because the bounded activity queue was full/closed.

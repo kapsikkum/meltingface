@@ -26,7 +26,6 @@
         {% if let Some(license) = license %}<dt>License</dt><dd>{{ license }}</dd>{% endif %}
         {% if let Some(pipeline) = pipeline %}<dt>Pipeline</dt><dd><a href="/search?tag={{ pipeline|urlencode }}">{{ pipeline }}</a></dd>{% endif %}
         {% if let Some(library) = library %}<dt>Library</dt><dd><a href="/search?tag={{ library|urlencode }}">{{ library }}</a></dd>{% endif %}
-        <dt>Downloads</dt><dd class="repo-value">{{ downloads }}</dd>
         <dt>Updated</dt><dd class="repo-value">{{ updated }}</dd>
       </dl>
       {% if !tags.is_empty() %}

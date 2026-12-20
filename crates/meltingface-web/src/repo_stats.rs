@@ -4,7 +4,7 @@
 //! the all-time total plus at most 30 UTC daily buckets; no historical usage is
 //! synthesized and no unrelated repository or hub metrics are queried.
 
-use meltingface_db::{now, RepoActivity, ACTIVITY_WINDOW_DAYS};
+use meltingface_db::{now, RepoActivity, ACTIVITY_WINDOW_DAYS, SECONDS_PER_DAY};
 use meltingface_service::db_error;
 
 use crate::views::{date, WebError};
@@ -61,30 +61,26 @@ impl View {
         };
         let days = &activity.days;
         let window_total: i64 = days.iter().map(|day| day.file_responses).sum();
-        let peak = days
-            .iter()
-            .map(|day| day.file_responses)
-            .max()
-            .unwrap_or(0);
+        let peak = days.iter().map(|day| day.file_responses).max().unwrap_or(0);
         let rows: Vec<DayRow> = days
             .iter()
             .map(|day| DayRow {
-                day: date(day.day.saturating_mul(86_400)),
+                day: date(day.day.saturating_mul(SECONDS_PER_DAY)),
                 count: day.file_responses,
             })
             .collect();
-        let bars = bars(&rows, days.iter().map(|day| day.file_responses), peak);
+        let bars = bars(&rows, peak);
         let first_day = rows.first().map(|row| row.day.as_str()).unwrap_or("");
         let last_day = rows.last().map(|row| row.day.as_str()).unwrap_or("");
-        let chart_caption = if days.len() <= 1 {
-            format!("UTC daily counts for {last_day}")
-        } else {
-            format!(
+        let chart_caption = match days.len() {
+            0 => String::new(),
+            1 => format!("UTC daily counts for {last_day}"),
+            _ => format!(
                 "UTC daily counts, {first_day} to {last_day} (up to {ACTIVITY_WINDOW_DAYS} days)"
-            )
+            ),
         };
         let chart_description = format!(
-            "{window_total} full-file responses across {} measured UTC days; peak {peak} in one day.",
+            "{window_total} recorded full-file responses over {} UTC days; peak {peak} in one day.",
             days.len()
         );
         Self {
@@ -100,7 +96,7 @@ impl View {
     }
 }
 
-fn bars(rows: &[DayRow], counts: impl Iterator<Item = i64>, peak: i64) -> Vec<Bar> {
+fn bars(rows: &[DayRow], peak: i64) -> Vec<Bar> {
     let count = rows.len();
     if count == 0 {
         return Vec::new();
@@ -110,11 +106,10 @@ fn bars(rows: &[DayRow], counts: impl Iterator<Item = i64>, peak: i64) -> Vec<Ba
     let baseline = 70.0;
     let usable = 64.0;
     rows.iter()
-        .zip(counts)
         .enumerate()
-        .map(|(index, (row, responses))| {
-            let height = if peak > 0 && responses > 0 {
-                ((responses as f64 / peak as f64) * usable).max(1.0)
+        .map(|(index, row)| {
+            let height = if peak > 0 {
+                row.count as f64 / peak as f64 * usable
             } else {
                 0.0
             };
@@ -122,9 +117,9 @@ fn bars(rows: &[DayRow], counts: impl Iterator<Item = i64>, peak: i64) -> Vec<Ba
             let y = baseline - height;
             Bar {
                 x: format!("{x:.2}"),
-                y: format!("{y:.2}"),
+                y: y.to_string(),
                 width: format!("{width:.2}"),
-                height: format!("{height:.2}"),
+                height: height.to_string(),
                 label: format!("{} UTC: {} full-file responses", row.day, row.count),
             }
         })

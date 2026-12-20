@@ -17,6 +17,13 @@ pub const ACTIVITY_RETENTION_DAYS: i64 = 90;
 /// Days returned by the bounded activity read path (today inclusive).
 pub const ACTIVITY_WINDOW_DAYS: i64 = 30;
 
+const PRUNE_BATCH_SIZE: u64 = 256;
+// The index on day finds expired rows without scanning live buckets. Bound
+// each DELETE so cleanup cannot hold the SQLite write lock for the backlog.
+const PRUNE_DAILY: &str = r#"DELETE FROM repo_activity_daily WHERE rowid IN (
+    SELECT rowid FROM repo_activity_daily WHERE day < ? ORDER BY day LIMIT ?
+)"#;
+
 /// One UTC day with its measured full-file response count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoActivityDay {
@@ -34,9 +41,8 @@ pub struct RepoActivity {
     /// Unix seconds of the first measured response, when any exist.
     pub first_recorded_at: Option<i64>,
     /// At most [`ACTIVITY_WINDOW_DAYS`] UTC days, ascending, ending today.
-    /// Days before measurement started or without activity are zero-filled so
-    /// only measured days are represented and the day range never precedes
-    /// measurement start.
+    /// Starts no earlier than the first recorded day; gaps within that span
+    /// have zero recorded responses.
     pub days: Vec<RepoActivityDay>,
 }
 
@@ -51,42 +57,65 @@ impl Db {
     /// The all-time total and the UTC daily bucket are updated atomically in
     /// one immediate transaction. Daily rows older than
     /// [`ACTIVITY_RETENTION_DAYS`] relative to the current wall clock are
-    /// pruned by the same transaction; the totals row is kept until the
-    /// repository is deleted.
+    /// pruned in bounded batches; delayed older events still update the total
+    /// and first timestamp. Events for deleted repositories are ignored.
     pub async fn record_repo_file_response(&self, repo_id: &str, at: i64) -> Result<()> {
         let day = utc_day(at);
-        let cutoff = utc_day(now()).saturating_sub(ACTIVITY_RETENTION_DAYS - 1);
-        let mut tx = self.write_pool().begin_with("BEGIN IMMEDIATE").await?;
+        let pool = self.activity.as_ref().unwrap_or_else(|| self.write_pool());
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let cutoff = retention_cutoff();
 
-        sqlx::query(
+        let updated = sqlx::query(
             r#"INSERT INTO repo_activity_totals (repo_id, file_responses, first_recorded_at)
-               VALUES (?, 1, ?)
+               SELECT id, 1, ? FROM repos WHERE id = ?
                ON CONFLICT (repo_id) DO UPDATE SET
-                 file_responses = repo_activity_totals.file_responses + 1"#,
+                 file_responses = repo_activity_totals.file_responses + 1,
+                 first_recorded_at = MIN(repo_activity_totals.first_recorded_at, excluded.first_recorded_at)"#,
         )
-        .bind(repo_id)
         .bind(at)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            r#"INSERT INTO repo_activity_daily (repo_id, day, file_responses)
-               VALUES (?, ?, 1)
-               ON CONFLICT (repo_id, day) DO UPDATE SET
-                 file_responses = repo_activity_daily.file_responses + 1"#,
-        )
         .bind(repo_id)
-        .bind(day)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
 
-        sqlx::query("DELETE FROM repo_activity_daily WHERE day < ?")
+        if updated != 0 && day >= cutoff {
+            sqlx::query(
+                r#"INSERT INTO repo_activity_daily (repo_id, day, file_responses)
+                   VALUES (?, ?, 1)
+                   ON CONFLICT (repo_id, day) DO UPDATE SET
+                     file_responses = repo_activity_daily.file_responses + 1"#,
+            )
+            .bind(repo_id)
+            .bind(day)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query(PRUNE_DAILY)
             .bind(cutoff)
+            .bind(PRUNE_BATCH_SIZE as i64)
             .execute(&mut *tx)
             .await?;
 
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Prune expired daily rows even when the hub is not recording responses.
+    pub async fn prune_repo_activity(&self) -> Result<()> {
+        let pool = self.activity.as_ref().unwrap_or_else(|| self.write_pool());
+        let cutoff = retention_cutoff();
+        loop {
+            let removed = sqlx::query(PRUNE_DAILY)
+                .bind(cutoff)
+                .bind(PRUNE_BATCH_SIZE as i64)
+                .execute(pool)
+                .await?
+                .rows_affected();
+            if removed < PRUNE_BATCH_SIZE {
+                return Ok(());
+            }
+        }
     }
 
     /// Read a bounded activity summary for `repo_id` at unix time `at`.
@@ -96,55 +125,43 @@ impl Db {
     /// never starts before the recorded measurement start day.
     pub async fn repo_activity(&self, repo_id: &str, at: i64) -> Result<RepoActivity> {
         let today = utc_day(at);
-        let totals: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT file_responses, first_recorded_at FROM repo_activity_totals WHERE repo_id = ?",
+        let window_start = today.saturating_sub(ACTIVITY_WINDOW_DAYS - 1);
+        // One statement gives the totals and buckets from the same snapshot.
+        let rows: Vec<(i64, i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+            r#"SELECT t.file_responses, t.first_recorded_at, d.day, d.file_responses
+               FROM repo_activity_totals AS t
+               LEFT JOIN repo_activity_daily AS d
+                 ON d.repo_id = t.repo_id AND d.day BETWEEN ? AND ?
+               WHERE t.repo_id = ?"#,
         )
+        .bind(window_start)
+        .bind(today)
         .bind(repo_id)
-        .fetch_optional(self.read_pool())
+        .fetch_all(self.read_pool())
         .await?;
-        let Some((total, first_recorded_at)) = totals else {
+        let Some(&(total, first_recorded_at, _, _)) = rows.first() else {
             return Ok(RepoActivity::default());
         };
 
-        let first_day = utc_day(first_recorded_at);
-        let window_start = today.saturating_sub(ACTIVITY_WINDOW_DAYS - 1);
-        let start = first_day.max(window_start);
-        if start > today {
-            return Ok(RepoActivity {
-                total,
-                first_recorded_at: Some(first_recorded_at),
-                days: Vec::new(),
-            });
-        }
-
-        let rows: Vec<(i64, i64)> = sqlx::query_as(
-            r#"SELECT day, file_responses FROM repo_activity_daily
-               WHERE repo_id = ? AND day >= ? AND day <= ?
-               ORDER BY day ASC"#,
-        )
-        .bind(repo_id)
-        .bind(start)
-        .bind(today)
-        .fetch_all(self.read_pool())
-        .await?;
         let counts: BTreeMap<i64, i64> = rows
             .into_iter()
-            .filter(|(day, _)| *day >= start && *day <= today)
+            .filter_map(|(_, _, day, count)| day.zip(count))
             .collect();
-
-        let mut days = Vec::with_capacity((today - start + 1).min(ACTIVITY_WINDOW_DAYS) as usize);
-        let mut day = start;
-        while day <= today && days.len() < ACTIVITY_WINDOW_DAYS as usize {
-            days.push(RepoActivityDay {
+        let start = utc_day(first_recorded_at).max(window_start);
+        let days = (start..=today)
+            .map(|day| RepoActivityDay {
                 day,
                 file_responses: counts.get(&day).copied().unwrap_or(0),
-            });
-            day += 1;
-        }
+            })
+            .collect();
         Ok(RepoActivity {
             total,
             first_recorded_at: Some(first_recorded_at),
             days,
         })
     }
+}
+
+fn retention_cutoff() -> i64 {
+    utc_day(now()).saturating_sub(ACTIVITY_RETENTION_DAYS - 1)
 }

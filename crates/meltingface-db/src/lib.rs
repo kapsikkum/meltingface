@@ -1,10 +1,10 @@
 //! sqlx models, migrations, and queries for meltingface.
 //!
-//! [`Db`] owns two SQLite pools: a single-connection write pool (SQLite has one
-//! writer) and a small read pool that can run concurrently under WAL. All query
-//! functions use the sqlx *runtime* API (`sqlx::query`, `query_as` + `FromRow`),
-//! never the compile-time checked macros, so the crate builds without a live
-//! database or offline query data.
+//! [`Db`] uses a single-connection pool for foreground writes and a small read
+//! pool that can run concurrently under WAL. Best-effort activity writes have a
+//! separate connection that does not wait on SQLite locks. Queries use the sqlx
+//! *runtime* API, not compile-time checked macros, so the crate builds without
+//! a live database or offline query data.
 //!
 //! Functions are grouped by domain in sibling modules but exposed as inherent
 //! methods on [`Db`], e.g. [`Db::create_user`], [`Db::claim_next_job`].
@@ -73,6 +73,7 @@ pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 pub struct Db {
     write: SqlitePool,
     read: SqlitePool,
+    activity: Option<SqlitePool>,
 }
 
 impl Db {
@@ -100,12 +101,22 @@ impl Db {
         let read = SqlitePoolOptions::new()
             .max_connections(8)
             .acquire_timeout(Duration::from_secs(30))
-            .connect_with(options)
+            .connect_with(options.clone())
             .await?;
 
         MIGRATOR.run(&write).await?;
 
-        Ok(Self { write, read })
+        // A busy activity transaction must not hold the connection used for
+        // foreground writes or wait out its five-second SQLite busy timeout.
+        let activity = SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_millis(250))
+            .connect_lazy_with(options.busy_timeout(Duration::ZERO));
+        Ok(Self {
+            write,
+            read,
+            activity: Some(activity),
+        })
     }
 
     /// Open an **existing** database read-only, without creating it or running
@@ -131,6 +142,7 @@ impl Db {
         Ok(Self {
             write: read.clone(),
             read,
+            activity: None,
         })
     }
 
@@ -149,6 +161,7 @@ impl Db {
         Ok(Self {
             write: pool.clone(),
             read: pool,
+            activity: None,
         })
     }
 
@@ -162,8 +175,11 @@ impl Db {
         &self.read
     }
 
-    /// Close both pools, waiting for in-flight queries.
+    /// Close the pools, waiting for in-flight queries.
     pub async fn close(&self) {
+        if let Some(activity) = &self.activity {
+            activity.close().await;
+        }
         self.read.close().await;
         // Keep a standalone connection alive until the pool (including any
         // returned connections) closes. Its explicitly awaited close gives
@@ -194,6 +210,7 @@ impl Db {
         Ok(Self {
             write: read.clone(),
             read,
+            activity: None,
         })
     }
 

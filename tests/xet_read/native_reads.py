@@ -243,6 +243,13 @@ def test_verified_reads(start, tmp_path, monkeypatch):
     api.upload_file(repo_id=repo, path_in_repo=path, path_or_fileobj=data[::-1])
     assert head(url, owner).headers["X-Xet-Hash"] == other_hash
     harness.stop_env(env)
+    # Graceful shutdown drains the activity queue. For the native repository
+    # only the HTTP fallback above counts, not native reads, refreshes or HEADs.
+    with sqlite3.connect(env.data_dir / "meltingface.db") as db:
+        assert db.execute(
+            "SELECT file_responses FROM repo_activity_totals WHERE repo_id = ?",
+            (info["casUrl"].rsplit("/", 1)[1],),
+        ).fetchone() == (1,)
     env = start()
     assert layout(pinned_info, file_hash, "bytes=0-19").status_code == 200
     assert get_range(pinned_fetch, pinned_range).status_code == 206
