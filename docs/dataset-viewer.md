@@ -44,11 +44,9 @@ Cookie` so private previews are never reused by shared caches.
 - Regular Git-stored Parquet files (for example small files committed without
   LFS) are read through the Git blob store up to 16 MiB and then served from a
   bounded in-memory range source. They do not use host filesystem paths.
-- Local filesystem blob storage is the verified path for this change. The same
-  range adapter is implemented over the existing store trait for S3-compatible
-  storage, but S3 dataset previews have not been verified here and should not
-  be treated as supported until the ignored S3 test is run against a disposable
-  endpoint.
+- Preview range reads are covered by local filesystem tests and by a disposable
+  loopback MinIO integration test. See [the S3 parity fixture](storage.md#local-s3-parity-fixture)
+  for setup. The MinIO result does not verify every S3-compatible service.
 
 ## Support envelope
 

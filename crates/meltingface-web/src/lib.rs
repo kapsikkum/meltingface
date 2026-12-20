@@ -3,10 +3,16 @@
 mod account;
 mod browse;
 mod cards;
+mod catalog;
 mod discovery;
+mod git_storage;
+mod jobs;
 mod mirrors;
+mod overview;
+mod profile;
 mod repos;
 mod routes;
+mod settings;
 mod viewer;
 mod views;
 mod watches;
@@ -44,6 +50,7 @@ pub(crate) struct WebState {
     pub login: Arc<LoginLimits>,
     pub metadata_checks: Arc<Semaphore>,
     pub mirror_plans: Arc<Semaphore>,
+    pub git_measurements: Arc<Semaphore>,
     pub parquet_previews: Arc<Semaphore>,
 }
 
@@ -87,6 +94,7 @@ pub async fn router(app: Arc<AppState>) -> anyhow::Result<Router> {
         login: Arc::new(LoginLimits::default()),
         metadata_checks: Arc::new(Semaphore::new(METADATA_CONCURRENCY)),
         mirror_plans: Arc::new(Semaphore::new(2)),
+        git_measurements: Arc::new(Semaphore::new(2)),
         parquet_previews: Arc::new(Semaphore::new(VIEWER_CONCURRENCY)),
     };
     let mcp_enabled = app.hub.cfg.mcp_enabled;
@@ -199,7 +207,13 @@ async fn dispatch(
     match page.as_ref() {
         Page::Home => browse::home(&state, ctx).await,
         Page::Search => browse::search(&state, ctx, request).await,
-        Page::Profile(name) => browse::profile(&state, ctx, name, request).await,
+        Page::Catalog(kind) => catalog::page(&state, ctx, *kind, request).await,
+        Page::Profile(name, tab) => profile::page(&state, ctx, name, *tab, request).await,
+        Page::ProfileSettings => profile::own_edit(&state, ctx, request).await,
+        Page::Follow(name) | Page::Unfollow(name) => {
+            let following = matches!(page.as_ref(), Page::Follow(_));
+            profile::set_following(&state, ctx, name, following, request).await
+        }
         Page::Login if !post => account::login_form(ctx, &session).await,
         Page::Login => account::login(&state, ctx, session, request).await,
         Page::Logout => account::logout(ctx, session, request).await,
@@ -208,7 +222,9 @@ async fn dispatch(
         Page::Tokens if !post => account::tokens(&state, ctx).await,
         Page::Tokens => account::create_token(&state, ctx, request).await,
         Page::RevokeToken => account::revoke_token(&state, ctx, request).await,
+        Page::AdminOverview => overview::page(&state, ctx).await,
         Page::AdminUsers => account::admin_users(&state, ctx).await,
+        Page::AdminJobs => jobs::page(&state, ctx, request).await,
         Page::AdminMirrors => mirrors::dashboard(&state, ctx, false).await,
         Page::AdminMirrorStatus => mirrors::dashboard(&state, ctx, true).await,
         Page::AdminMirrorNew => mirrors::new_form(&state, ctx, &request),
@@ -248,8 +264,8 @@ struct Assets;
 fn static_asset(path: &str) -> Response {
     let name = path.strip_prefix("/static/").unwrap_or_default();
     let mime = match name {
-        "app.css" => "text/css; charset=utf-8",
-        "htmx.min.js" => "text/javascript; charset=utf-8",
+        "app.css" | "admin.css" => "text/css; charset=utf-8",
+        "htmx.min.js" | "header.js" | "catalog.js" => "text/javascript; charset=utf-8",
         "favicon.svg" => "image/svg+xml",
         _ => return StatusCode::NOT_FOUND.into_response(),
     };

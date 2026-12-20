@@ -48,7 +48,9 @@
 
 {% macro admin_nav(active) %}
 <nav class="subnav" aria-label="Admin">
+  <a href="/admin"{% if active == "overview" %} aria-current="page"{% endif %}>Overview</a>
   <a href="/admin/users"{% if active == "users" %} aria-current="page"{% endif %}>Users</a>
+  <a href="/admin/jobs"{% if active == "jobs" %} aria-current="page"{% endif %}>Jobs</a>
   <a href="/admin/mirrors"{% if active == "mirrors" %} aria-current="page"{% endif %}>Mirrors</a>
   <a href="/admin/watches"{% if active == "watches" %} aria-current="page"{% endif %}>Watches</a>
 </nav>

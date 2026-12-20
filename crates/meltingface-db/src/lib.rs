@@ -16,9 +16,12 @@ use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Connection, SqlitePool};
 
+mod admin;
 mod audit;
+mod catalog;
 mod collaborators;
 mod error;
+mod follows;
 mod jobs;
 mod lfs;
 mod mirrors;
@@ -31,11 +34,17 @@ mod time;
 mod tokens;
 mod users;
 
+pub use admin::{AdminCounts, AdminJobRow, AdminStorage, ADMIN_JOB_KIND_MAX_BYTES};
 pub use audit::AuditEntry;
+pub use catalog::{
+    CatalogFacets, CatalogFilter, CatalogPage, CatalogSort, FacetCount, MAX_FACET_FILTERS,
+    MAX_FACET_VALUE_BYTES,
+};
 pub use collaborators::Collaborator;
 pub use error::{DbError, Result};
+pub use follows::FollowUser;
 pub use jobs::{Job, JobState, DEFAULT_LEASE, DEFAULT_MAX_ATTEMPTS};
-pub use lfs::LfsObject;
+pub use lfs::{LfsObject, RepoLfsUsage};
 pub use mirrors::{Mirror, NewMirror};
 pub use namespaces::{Namespace, NamespaceKind};
 pub use orgs::{Org, OrgMember, OrgRole};

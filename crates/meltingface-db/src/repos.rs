@@ -1,7 +1,7 @@
 //! Repositories.
 
 use meltingface_core::{InvalidRepoId, RepoId, RepoType};
-use sqlx::{QueryBuilder, Sqlite};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection, Transaction};
 
 use crate::error::DbError;
 use crate::search::escape_fts_query;
@@ -17,7 +17,7 @@ pub(crate) const REPO_COLUMNS: &str = r#"id, "type", namespace, name, private, g
 
 /// Same columns, qualified for joins. The selected names stay identical so
 /// `FromRow` keeps working.
-const REPO_COLUMNS_QUALIFIED: &str = r#"r.id, r."type", r.namespace, r.name, r.private, r.gated,
+pub(crate) const REPO_COLUMNS_QUALIFIED: &str = r#"r.id, r."type", r.namespace, r.name, r.private, r.gated,
     r.disabled, r.created_at, r.updated_at, r.default_branch, r.mirror_id, r.card_data, r.tags,
     r.pipeline_tag, r.library_name, r.downloads, r.likes"#;
 
@@ -262,6 +262,82 @@ impl RepoFilter {
     }
 }
 
+/// Append search, visibility, type, author and tag clauses shared by repo
+/// listings and profile counts.
+fn push_repo_filter_clauses(
+    qb: &mut QueryBuilder<'_, Sqlite>,
+    viewer: RepoViewer,
+    filter: &RepoFilter,
+    match_query: Option<&str>,
+    readable_ids_only: bool,
+) {
+    if let Some(query) = match_query {
+        let query = if readable_ids_only {
+            format!("full_id : ({query})")
+        } else {
+            query.to_owned()
+        };
+        qb.push(" AND repos_fts MATCH ").push_bind(query);
+    }
+
+    push_repo_visibility(qb, viewer, readable_ids_only);
+
+    if let Some(repo_type) = filter.repo_type {
+        qb.push(" AND r.\"type\" = ")
+            .push_bind(repo_type.as_str().to_owned());
+    }
+    if let Some(author) = &filter.author {
+        // The namespace column and its index both use NOCASE collation.
+        qb.push(" AND r.namespace = ").push_bind(author.clone());
+    }
+    for tag in &filter.tags {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM json_each(r.tags) WHERE lower(json_each.value) = lower(",
+        )
+        .push_bind(tag.clone())
+        .push("))");
+    }
+}
+
+/// Append the shared listing visibility predicate for the `repos r` alias.
+pub(crate) fn push_repo_visibility(
+    qb: &mut QueryBuilder<'_, Sqlite>,
+    viewer: RepoViewer,
+    readable_ids_only: bool,
+) {
+    // HF lists public gated metadata. Readable-ID search requires the
+    // explicit grant used by the shared read authorization gate, before LIMIT.
+    if !viewer.is_admin {
+        qb.push(" AND r.disabled = 0 AND (r.private = 0");
+        if readable_ids_only {
+            qb.push(" AND r.gated = 0");
+        }
+        if let Some(user_id) = viewer.user_id {
+            qb.push(
+                r#" OR EXISTS (SELECT 1 FROM namespaces vns
+                           WHERE vns.name = r.namespace AND vns.kind = 'user'
+                             AND vns.owner_id = "#,
+            )
+            .push_bind(user_id)
+            .push(")");
+            qb.push(
+                " OR EXISTS (SELECT 1 FROM repo_collaborators vc WHERE vc.repo_id = r.id AND vc.user_id = ",
+            )
+            .push_bind(user_id)
+            .push(")");
+            qb.push(
+                r#" OR EXISTS (SELECT 1 FROM org_members vom
+                           JOIN namespaces vons
+                             ON vons.kind = 'org' AND vons.owner_id = vom.org_id
+                           WHERE vons.name = r.namespace AND vom.user_id = "#,
+            )
+            .push_bind(user_id)
+            .push(")");
+        }
+        qb.push(")");
+    }
+}
+
 impl Db {
     /// Insert a repo; [`DbError::Conflict`] when the id already exists.
     pub async fn create_repo(&self, new: &NewRepo) -> Result<Repo> {
@@ -409,66 +485,13 @@ impl Db {
         }
 
         qb.push(" WHERE 1 = 1");
-
-        if let Some(query) = match_query {
-            let query = if readable_ids_only {
-                format!("full_id : ({query})")
-            } else {
-                query
-            };
-            qb.push(" AND repos_fts MATCH ").push_bind(query);
-        }
-
-        if !viewer.is_admin {
-            qb.push(" AND r.disabled = 0");
-        }
-
-        // HF lists public gated metadata. Readable-ID search requires the
-        // explicit grant used by the shared read authorization gate, before LIMIT.
-        if !viewer.is_admin {
-            qb.push(" AND (r.private = 0");
-            if readable_ids_only {
-                qb.push(" AND r.gated = 0");
-            }
-            if let Some(user_id) = viewer.user_id {
-                qb.push(
-                    r#" OR EXISTS (SELECT 1 FROM namespaces vns
-                               WHERE vns.name = r.namespace AND vns.kind = 'user'
-                                 AND vns.owner_id = "#,
-                )
-                .push_bind(user_id)
-                .push(")");
-                qb.push(
-                " OR EXISTS (SELECT 1 FROM repo_collaborators vc WHERE vc.repo_id = r.id AND vc.user_id = ",
-            )
-            .push_bind(user_id)
-            .push(")");
-                qb.push(
-                    r#" OR EXISTS (SELECT 1 FROM org_members vom
-                               JOIN namespaces vons
-                                 ON vons.kind = 'org' AND vons.owner_id = vom.org_id
-                               WHERE vons.name = r.namespace AND vom.user_id = "#,
-                )
-                .push_bind(user_id)
-                .push(")");
-            }
-            qb.push(")");
-        }
-
-        if let Some(repo_type) = filter.repo_type {
-            qb.push(" AND r.\"type\" = ")
-                .push_bind(repo_type.as_str().to_owned());
-        }
-        if let Some(author) = &filter.author {
-            qb.push(" AND lower(r.namespace) = lower(")
-                .push_bind(author.clone())
-                .push(")");
-        }
-        for tag in &filter.tags {
-            qb.push(" AND EXISTS (SELECT 1 FROM json_each(r.tags) WHERE lower(json_each.value) = lower(")
-                .push_bind(tag.clone())
-                .push("))");
-        }
+        push_repo_filter_clauses(
+            &mut qb,
+            viewer,
+            filter,
+            match_query.as_deref(),
+            readable_ids_only,
+        );
 
         // Each key is (expression, natural-descending?). `ascending` flips every key,
         // except that bm25 is lower-is-better so its natural direction is ASC.
@@ -507,9 +530,44 @@ impl Db {
         Ok(repos)
     }
 
+    /// Count visible repos matching `filter` for `viewer`.
+    ///
+    /// Uses the same visibility and classification clauses as [`Db::list_repos`]
+    /// so profile section counts cannot diverge from listed cards.
+    pub async fn count_repos_visible(
+        &self,
+        viewer: RepoViewer,
+        filter: &RepoFilter,
+    ) -> Result<i64> {
+        let mut qb = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM repos r");
+        let match_query = filter.search.as_deref().and_then(escape_fts_query);
+        if match_query.is_some() {
+            qb.push(" JOIN repos_fts ON repos_fts.repo_id = r.id");
+        }
+        qb.push(" WHERE 1 = 1");
+        push_repo_filter_clauses(&mut qb, viewer, filter, match_query.as_deref(), false);
+        let row = qb
+            .build_query_as::<(i64,)>()
+            .fetch_one(self.read_pool())
+            .await?;
+        Ok(row.0)
+    }
+
     /// Change visibility flags; `None` leaves a flag untouched.
     pub async fn update_repo_settings(
         &self,
+        id: &str,
+        private: Option<bool>,
+        gated: Option<bool>,
+        disabled: Option<bool>,
+    ) -> Result<Repo> {
+        let mut conn = self.write_pool().acquire().await?;
+        Self::update_repo_settings_on(&mut conn, id, private, gated, disabled).await
+    }
+
+    /// Change visibility flags using the caller's connection or transaction.
+    pub async fn update_repo_settings_on(
+        conn: &mut SqliteConnection,
         id: &str,
         private: Option<bool>,
         gated: Option<bool>,
@@ -530,7 +588,7 @@ impl Db {
             .bind(disabled)
             .bind(now())
             .bind(id)
-            .fetch_optional(self.write_pool())
+            .fetch_optional(conn)
             .await?
             .ok_or(DbError::NotFound)?;
         Ok(repo)
@@ -562,11 +620,23 @@ impl Db {
     /// content did not change.
     pub async fn rename_repo(&self, id: &str, namespace: Option<&str>, name: &str) -> Result<Repo> {
         let mut tx = self.write_pool().begin_with("BEGIN IMMEDIATE").await?;
+        let repo = Self::rename_repo_in(&mut tx, id, namespace, name).await?;
+        tx.commit().await?;
+        Ok(repo)
+    }
+
+    /// Move a repo and check quota within the caller's immediate transaction.
+    pub async fn rename_repo_in(
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &str,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<Repo> {
         let at = now();
-        let source = crate::quotas::repo_namespace(&mut tx, id).await?;
+        let source = crate::quotas::repo_namespace(tx, id).await?;
         let destination = namespace.unwrap_or_default().to_ascii_lowercase();
         let before = if source != destination {
-            crate::quotas::baseline(&mut tx, &destination, at).await?
+            crate::quotas::baseline(tx, &destination, at).await?
         } else {
             None
         };
@@ -577,21 +647,26 @@ impl Db {
             .bind(namespace)
             .bind(name)
             .bind(id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(|err| DbError::unique_conflict(err, "repository already exists"))?
             .ok_or(DbError::NotFound)?;
-        crate::quotas::check_growth(&mut tx, &destination, at, before).await?;
-        tx.commit().await?;
+        crate::quotas::check_growth(tx, &destination, at, before).await?;
         Ok(repo)
     }
 
     /// Delete a repo row. Collaborators, LFS refs and mirrors cascade; git data
     /// on disk is the caller's responsibility.
     pub async fn delete_repo(&self, id: &str) -> Result<bool> {
+        let mut conn = self.write_pool().acquire().await?;
+        Self::delete_repo_on(&mut conn, id).await
+    }
+
+    /// Delete a repo row using the caller's connection or transaction.
+    pub async fn delete_repo_on(conn: &mut SqliteConnection, id: &str) -> Result<bool> {
         let rows = sqlx::query("DELETE FROM repos WHERE id = ?")
             .bind(id)
-            .execute(self.write_pool())
+            .execute(conn)
             .await?
             .rows_affected();
         Ok(rows > 0)

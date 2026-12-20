@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% import "partials/ui.html" as ui %}
+{% block title %}Admin: jobs · meltingface{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/admin.css">{% endblock %}
+{% block content %}
+{% call ui::admin_nav("jobs") %}
+<div class="admin-view admin-jobs">
+<div class="page-head">
+  <div>
+    <h1>Jobs</h1>
+    <p class="lede">Read-only view of the background queue. Failed mirror syncs are retried from the Mirrors page.</p>
+  </div>
+</div>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Filter queue</h2>
+    <span class="muted">{{ total }} matching</span>
+  </div>
+  <form class="admin-job-filters" method="get" action="/admin/jobs" role="search">
+    <label class="field"><span>State</span>
+      <select name="state">
+        <option value=""{% if filters.state.is_empty() %} selected{% endif %}>All states</option>
+        <option value="queued"{% if filters.state == "queued" %} selected{% endif %}>Queued</option>
+        <option value="running"{% if filters.state == "running" %} selected{% endif %}>Running</option>
+        <option value="done"{% if filters.state == "done" %} selected{% endif %}>Done</option>
+        <option value="failed"{% if filters.state == "failed" %} selected{% endif %}>Failed</option>
+      </select>
+    </label>
+    <label class="field"><span>Kind</span>
+      <select name="kind">
+        <option value=""{% if filters.kind.is_empty() %} selected{% endif %}>All kinds</option>
+        {% for kind in kinds %}<option value="{{ kind }}"{% if filters.kind.as_str() == kind.as_str() %} selected{% endif %}>{{ kind }}</option>{% endfor %}
+      </select>
+    </label>
+    <button class="btn btn-primary" type="submit">Apply filters</button>
+    {% if filtered %}<a class="btn" href="/admin/jobs">Clear</a>{% endif %}
+  </form>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Job queue</h2>
+    {% if !jobs.is_empty() %}<span class="muted">{{ shown_from }}–{{ shown_to }} of {{ total }}</span>{% endif %}
+  </div>
+  {% if total > page_limit %}<p class="muted">Only the newest {{ page_limit }} matching jobs can be paged. Narrow the filters to see older jobs.</p>{% endif %}
+  {% if jobs.is_empty() %}
+    {% if total > 0 %}
+    <p class="empty">No jobs on this page. <a href="{{ first_url }}">Go to the first page</a></p>
+    {% else if filtered %}
+    <p class="empty">No jobs match these filters. <a href="/admin/jobs">Clear filters</a></p>
+    {% else %}
+    <p class="empty">No jobs have been queued yet.</p>
+    {% endif %}
+  {% else %}
+  <div class="tbl-wrap" tabindex="0" role="region" aria-label="Background jobs">
+    <table class="tbl admin-job-table">
+      <thead><tr><th scope="col">Job</th><th scope="col">State</th><th scope="col">Attempts</th><th scope="col">Progress</th><th scope="col">Timestamps</th><th scope="col">Error</th><th scope="col">Links</th></tr></thead>
+      <tbody>
+      {% for job in jobs %}
+      <tr class="admin-job-row">
+        <td><strong class="mono">#{{ job.id }}</strong><div class="muted mono">{% if let Some(kind) = job.kind %}{{ kind }}{% else %}Kind unavailable{% endif %}</div></td>
+        <td><span class="{{ job.state_class }}">{{ job.state }}</span></td>
+        <td class="num">{{ job.attempts }}/{{ job.max_attempts }}</td>
+        <td>
+          {% if job.bytes.is_some() || job.files.is_some() %}
+            {% if let Some(bytes) = job.bytes %}{% if bytes.total > 0 && bytes.done <= bytes.total %}<progress aria-label="Job {{ job.id }} byte progress" value="{{ bytes.done }}" max="{{ bytes.total }}"></progress>{% endif %}{% endif %}
+            <div class="muted">{% if let Some(files) = job.files %}{{ files }}{% endif %}{% if let Some(bytes) = job.bytes %}{% if job.files.is_some() %} · {% endif %}{{ bytes.label }}{% endif %}</div>
+          {% else %}<span class="muted">Not reported</span>{% endif %}
+        </td>
+        <td class="admin-job-times">
+          <div><span class="muted">Created</span> <span class="mono">{{ job.created }}</span></div>
+          <div><span class="muted">Started</span> <span class="mono">{{ job.started }}</span></div>
+          <div><span class="muted">Finished</span> <span class="mono">{{ job.finished }}</span></div>
+        </td>
+        <td>{% if job.has_error %}<span class="admin-job-error">Error recorded; details hidden.</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td class="admin-job-links">
+          {% if let Some(url) = job.repo_url %}<div><a href="{{ url }}">{{ job.repo_label }}</a></div>{% endif %}
+          {% if job.mirror_exists %}<div><a href="/admin/mirrors">Mirror controls</a></div>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+
+{% call ui::pager_nav(pager) %}
+</div>
+{% endblock %}

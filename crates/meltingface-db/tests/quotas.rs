@@ -15,6 +15,79 @@ fn object(hex: char) -> [QuotaObject; 1] {
 }
 
 #[tokio::test]
+async fn admin_storage_matches_quota_ledger_and_keeps_index_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::connect(&sqlite_url(dir.path().join("quota.db")))
+        .await
+        .unwrap();
+    let alpha = repo(&db, "alpha/a").await;
+    let same = repo(&db, "ALPHA/b").await;
+    let beta = repo(&db, "beta/a").await;
+    let root = repo(&db, "legacy").await;
+    let at = now();
+    let [shared] = object('a');
+    let zero = ("b".repeat(64), 0);
+    let grant = ("c".repeat(64), 13);
+    let orphan = ("d".repeat(64), 7);
+    for (oid, size) in [&shared, &zero, &grant, &orphan] {
+        db.upsert_lfs_object(oid, *size).await.unwrap();
+    }
+    for repo in [&alpha, &same, &beta] {
+        db.mark_lfs_ref(&repo.id, &shared.0).await.unwrap();
+    }
+    for repo in [&same, &root] {
+        db.mark_lfs_ref(&repo.id, &zero.0).await.unwrap();
+    }
+    db.record_upload_grant(&alpha.id, &grant.0, grant.1, at + 3600)
+        .await
+        .unwrap();
+    db.record_upload_grant(&beta.id, &orphan.0, orphan.1, at - 3600)
+        .await
+        .unwrap();
+    let hold = ("e".repeat(64), 11);
+    let held = [shared, grant, hold, ("f".repeat(64), 0)];
+    db.reserve_lfs("live", &same.id, &held, at + 3600, false)
+        .await
+        .unwrap();
+    db.reserve_lfs("expired", &beta.id, &object('1'), at + 3600, false)
+        .await
+        .unwrap();
+    db.reserve_lfs(
+        "publishing",
+        &root.id,
+        &[("2".repeat(64), 17)],
+        at + 3600,
+        false,
+    )
+    .await
+    .unwrap();
+    db.begin_quota_publication("publishing", &root.id, "push", &BTreeMap::new())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE lfs_quota_reservations SET expires_at = 0 WHERE id IN ('expired', 'publishing')",
+    )
+    .execute(db.write_pool())
+    .await
+    .unwrap();
+
+    let mut used = 0;
+    let mut reserved = 0;
+    for ns in [Some("ALPHA"), Some("beta"), None] {
+        let usage = db.quota_usage(ns).await.unwrap();
+        used += usage.used_bytes;
+        reserved += usage.reserved_bytes;
+    }
+    assert_eq!((used, reserved), (16, 41));
+    let totals = db.admin_storage().await.unwrap();
+    assert_eq!(totals.logical_lfs_bytes, used);
+    assert_eq!(totals.reserved_lfs_bytes, reserved);
+    assert_eq!(totals.logical_lfs_objects, 4);
+    assert_eq!(totals.indexed_lfs_bytes, 28);
+    assert_eq!(totals.indexed_lfs_objects, 4);
+}
+
+#[tokio::test]
 async fn concurrent_writers_cannot_oversubscribe_and_failed_attempt_can_retry() {
     let dir = tempfile::tempdir().unwrap();
     let url = sqlite_url(dir.path().join("quota.db"));

@@ -10,12 +10,15 @@ use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 pub(crate) enum Page {
     Home,
     Search,
+    Catalog(RepoType),
     Login,
     Logout,
     Tokens,
     RevokeToken,
     New,
+    AdminOverview,
     AdminUsers,
+    AdminJobs,
     AdminMirrors,
     AdminMirrorStatus,
     AdminMirrorNew,
@@ -24,9 +27,21 @@ pub(crate) enum Page {
     AdminMirrorEnqueue,
     AdminMirrorRetry,
     AdminWatches,
-    Profile(String),
+    Profile(String, ProfileTab),
+    ProfileSettings,
+    Follow(String),
+    Unfollow(String),
     Static,
     Repo(RepoType, RepoId, RepoPage),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileTab {
+    Overview,
+    Repositories,
+    Followers,
+    Following,
+    Edit,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,6 +53,7 @@ pub(crate) enum RepoPage {
     Commit(String),
     Refs,
     Settings,
+    SettingsFiles,
 }
 
 pub(crate) fn page(method: &Method, path: &str) -> Option<Page> {
@@ -49,11 +65,18 @@ pub(crate) fn page(method: &Method, path: &str) -> Option<Page> {
             | Page::AdminMirrorPreview
             | Page::AdminMirrorSelect
             | Page::AdminMirrorEnqueue
-            | Page::AdminMirrorRetry,
+            | Page::AdminMirrorRetry
+            | Page::Follow(_)
+            | Page::Unfollow(_),
             &Method::POST,
         )
         | (
-            Page::Login | Page::New | Page::Tokens | Page::Repo(_, _, RepoPage::Settings),
+            Page::Login
+            | Page::New
+            | Page::Tokens
+            | Page::Repo(_, _, RepoPage::Settings)
+            | Page::Profile(_, ProfileTab::Edit)
+            | Page::ProfileSettings,
             &Method::POST,
         ) => Some(page),
         (Page::AdminWatches, &Method::POST) => Some(page),
@@ -63,7 +86,9 @@ pub(crate) fn page(method: &Method, path: &str) -> Option<Page> {
             | Page::AdminMirrorPreview
             | Page::AdminMirrorSelect
             | Page::AdminMirrorEnqueue
-            | Page::AdminMirrorRetry,
+            | Page::AdminMirrorRetry
+            | Page::Follow(_)
+            | Page::Unfollow(_),
             _,
         ) => None,
         (_, &Method::GET | &Method::HEAD) => Some(page),
@@ -77,12 +102,17 @@ fn parse(path: &str) -> Option<Page> {
     Some(match parts.as_slice() {
         [""] => Page::Home,
         ["search"] => Page::Search,
+        ["models"] => Page::Catalog(RepoType::Model),
+        ["datasets"] => Page::Catalog(RepoType::Dataset),
         ["login"] => Page::Login,
         ["logout"] => Page::Logout,
         ["settings", "tokens"] | ["settings"] => Page::Tokens,
+        ["settings", "profile"] => Page::ProfileSettings,
         ["settings", "tokens", "revoke"] => Page::RevokeToken,
         ["new"] => Page::New,
-        ["admin"] | ["admin", "users"] => Page::AdminUsers,
+        ["admin"] => Page::AdminOverview,
+        ["admin", "users"] => Page::AdminUsers,
+        ["admin", "jobs"] => Page::AdminJobs,
         ["admin", "mirrors"] => Page::AdminMirrors,
         ["admin", "mirrors", "status"] => Page::AdminMirrorStatus,
         ["admin", "mirrors", "new"] => Page::AdminMirrorNew,
@@ -92,8 +122,22 @@ fn parse(path: &str) -> Option<Page> {
         ["admin", "mirrors", "retry"] => Page::AdminMirrorRetry,
         ["admin", "watches"] => Page::AdminWatches,
         ["users" | "organizations", name] if !name.is_empty() => {
-            Page::Profile(percent_decode(name))
+            Page::Profile(percent_decode(name), ProfileTab::Overview)
         }
+        ["users" | "organizations", name, "repositories"] if !name.is_empty() => {
+            Page::Profile(percent_decode(name), ProfileTab::Repositories)
+        }
+        ["users" | "organizations", name, "followers"] if !name.is_empty() => {
+            Page::Profile(percent_decode(name), ProfileTab::Followers)
+        }
+        ["users" | "organizations", name, "following"] if !name.is_empty() => {
+            Page::Profile(percent_decode(name), ProfileTab::Following)
+        }
+        ["users", name, "edit"] if !name.is_empty() => {
+            Page::Profile(percent_decode(name), ProfileTab::Edit)
+        }
+        ["users", name, "follow"] if !name.is_empty() => Page::Follow(percent_decode(name)),
+        ["users", name, "unfollow"] if !name.is_empty() => Page::Unfollow(percent_decode(name)),
         ["static", _] => Page::Static,
         ["repos", kind, rest @ ..] => repo(RepoType::parse(kind)?, rest, true)?,
         ["datasets", rest @ ..] => repo(RepoType::Dataset, rest, false)?,
@@ -165,6 +209,7 @@ fn repo(kind: RepoType, parts: &[&str], force_legacy: bool) -> Option<Page> {
         }
         ["refs"] => RepoPage::Refs,
         ["settings"] => RepoPage::Settings,
+        ["settings", "files"] => RepoPage::SettingsFiles,
         _ => return None,
     };
     Some(Page::Repo(kind, id, tab))
@@ -203,16 +248,20 @@ fn escaped_name(name: &str) -> String {
 }
 
 pub(crate) fn repo_url(repo: &Repo) -> String {
-    if let Some(owner) = repo.namespace.as_deref() {
+    repo_url_parts(repo.kind(), repo.namespace.as_deref(), &repo.name)
+}
+
+pub(crate) fn repo_url_parts(kind: RepoType, namespace: Option<&str>, name: &str) -> String {
+    if let Some(owner) = namespace {
         format!(
             "/{}{}/{}",
-            repo.kind().url_prefix(),
+            kind.url_prefix(),
             segment(owner),
-            escaped_name(&repo.name)
+            escaped_name(name)
         )
     } else {
         // Avoid ambiguity with namespaced repos and top-level pages.
-        format!("/repos/{}/{}", repo.kind(), segment(&repo.name))
+        format!("/repos/{}/{}", kind, segment(name))
     }
 }
 

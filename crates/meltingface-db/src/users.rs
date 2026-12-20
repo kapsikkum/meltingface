@@ -6,8 +6,7 @@ use crate::Db;
 use crate::Result;
 
 /// Columns selected for every [`User`] query.
-pub(crate) const USER_COLUMNS: &str =
-    "id, username, email, password_hash, is_admin, disabled, created_at";
+pub(crate) const USER_COLUMNS: &str = "id, username, email, password_hash, is_admin, disabled, created_at, display_name, bio, website, location, readme";
 
 /// A user account.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -26,6 +25,16 @@ pub struct User {
     pub disabled: bool,
     /// Unix seconds.
     pub created_at: i64,
+    /// Optional profile display name.
+    pub display_name: Option<String>,
+    /// Optional short biography.
+    pub bio: Option<String>,
+    /// Optional external website URL (http/https only).
+    pub website: Option<String>,
+    /// Optional location text.
+    pub location: Option<String>,
+    /// Editable Markdown profile README.
+    pub readme: String,
 }
 
 impl User {
@@ -153,5 +162,34 @@ impl Db {
             .fetch_all(self.read_pool())
             .await?;
         Ok(users)
+    }
+
+    /// Replace the editable profile fields of an active user.
+    pub async fn update_user_profile(
+        &self,
+        id: i64,
+        display_name: Option<&str>,
+        bio: Option<&str>,
+        website: Option<&str>,
+        location: Option<&str>,
+        readme: &str,
+    ) -> Result<User> {
+        let sql = format!(
+            r#"UPDATE users
+               SET display_name = ?, bio = ?, website = ?, location = ?, readme = ?
+               WHERE id = ? AND disabled = 0
+               RETURNING {USER_COLUMNS}"#
+        );
+        let user = sqlx::query_as::<_, User>(&sql)
+            .bind(display_name)
+            .bind(bio)
+            .bind(website)
+            .bind(location)
+            .bind(readme)
+            .bind(id)
+            .fetch_optional(self.write_pool())
+            .await?
+            .ok_or(DbError::NotFound)?;
+        Ok(user)
     }
 }

@@ -2155,7 +2155,7 @@ fn bounded_type_label(data_type: &DataType) -> String {
     clean_text(prefix)
 }
 
-fn downcast<'a, T: Array + 'static>(array: &'a dyn Array) -> Result<&'a T, ViewerError> {
+fn downcast<T: Array + 'static>(array: &dyn Array) -> Result<&T, ViewerError> {
     array.as_any().downcast_ref::<T>().ok_or_else(|| {
         ViewerError::Read("The Parquet decoder returned an unexpected array type.".into())
     })

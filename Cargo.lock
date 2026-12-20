@@ -3258,6 +3258,7 @@ dependencies = [
  "pulldown-cmark",
  "reqwest 0.12.28",
  "rust-embed",
+ "rustix",
  "serde",
  "serde_json",
  "serde_norway",
@@ -3272,6 +3273,8 @@ dependencies = [
  "tower-sessions",
  "tower-sessions-sqlx-store",
  "tracing",
+ "unicode-normalization",
+ "url",
 ]
 
 [[package]]

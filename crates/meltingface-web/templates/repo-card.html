@@ -8,7 +8,15 @@
   <div class="repo-main">
     {% if let Some(viewer_html) = viewer_html %}{{ viewer_html|safe }}{% endif %}
     <article class="panel readme">
-      {% if let Some(html) = html %}{{ html|safe }}{% else %}<p class="empty">{{ empty }}</p>{% endif %}
+      <div class="readme-bar">
+        {% if html.is_some() %}<span class="ficon ficon-file" aria-hidden="true"></span>{% endif %}
+        <span class="readme-file">{% if html.is_some() %}README.md{% else %}README{% endif %}</span>
+      </div>
+      {% if let Some(html) = html %}
+      <div class="markdown readme-body" hx-disable>{{ html|safe }}</div>
+      {% else %}
+      <p class="empty readme-empty">{{ empty }}</p>
+      {% endif %}
     </article>
   </div>
   <aside class="repo-side">

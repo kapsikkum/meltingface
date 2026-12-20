@@ -10,7 +10,6 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
 use axum::response::Response;
-use bytes::Bytes;
 use meltingface_api::AppState;
 use meltingface_auth::AuthConfig;
 use meltingface_core::{Config, RepoId, RepoType, S3Config};
@@ -504,7 +503,7 @@ async fn private_previews_require_read_access_and_are_not_shared_cached() {
         .headers()
         .get_all(header::VARY)
         .iter()
-        .any(|value| value.to_str() == Ok("Cookie")));
+        .any(|value| value.as_bytes().eq_ignore_ascii_case(b"Cookie")));
     let body = text(allowed).await;
     assert!(body.contains("row-01"));
     assert!(body.contains("File metadata reports 3 rows"));
@@ -596,6 +595,14 @@ async fn split_grouping_uses_declared_metadata_and_falls_back_to_paths() {
     assert!(body.contains("data/test.parquet"));
     assert!(!body.contains("viewer-file-flat"));
     assert!(body.contains("File metadata reports 2 rows"));
+    let preview = body.find("id=\"dataset-preview\"").unwrap();
+    let readme = body.find("class=\"readme-bar\"").unwrap();
+    assert!(
+        preview < readme,
+        "preview must precede the real README chrome"
+    );
+    assert!(body[readme..].contains("class=\"markdown readme-body\" hx-disable"));
+    assert!(body[readme..].contains(">Grouped</h1>"));
     let selected = text(
         fx.get(
             &format!("/datasets/acme/grouped?commit={sha}&config=tiny&split=test"),
