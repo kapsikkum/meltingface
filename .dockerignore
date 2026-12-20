@@ -9,3 +9,7 @@
 !crates/**
 !migrations
 !migrations/**
+**/.env
+**/.env.*
+**/.git
+**/target

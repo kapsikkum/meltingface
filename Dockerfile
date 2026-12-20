@@ -31,7 +31,7 @@ FROM debian:bookworm-slim AS runtime
 
 # Runtime dependencies: Git and Git LFS for smart-HTTP, mirroring and imports;
 # the SQLite shared library linked by `melt`; and CA roots for HTTPS upstreams
-# and package validation. No compilers or package managers remain.
+# and package validation. The runtime does not include the build toolchain.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -49,7 +49,8 @@ COPY --from=builder /out/melt /usr/local/bin/melt
 # Keep the home directory on the persistent, writable data volume. The
 # service reads secrets from the runtime environment or mounted config, never
 # from files baked into the image.
-ENV HOME=/data
+ENV HOME=/data \
+    MELT_PUBLIC_URL=http://127.0.0.1:8080
 
 WORKDIR /data
 VOLUME ["/data"]
@@ -67,4 +68,4 @@ ENTRYPOINT ["/usr/local/bin/melt"]
 # The localhost public URL is only a safe default for `-p 127.0.0.1:8080:8080`;
 # deployments behind a proxy or on another host must pass --public-url (or
 # MELT_PUBLIC_URL) with their external URL.
-CMD ["serve", "--data-dir", "/data", "--listen", "0.0.0.0:8080", "--public-url", "http://127.0.0.1:8080"]
+CMD ["serve", "--data-dir", "/data", "--listen", "0.0.0.0:8080"]
