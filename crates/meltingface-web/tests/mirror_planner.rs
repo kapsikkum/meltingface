@@ -17,6 +17,7 @@ const HELLO: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938
 const PREVIEW: &str = "/admin/mirrors/preview";
 const SELECT: &str = "/admin/mirrors/select";
 const ENQUEUE: &str = "/admin/mirrors/enqueue";
+const RAW_UPSTREAM_ERROR: &str = "private diagnostic from fake upstream";
 
 fn git(path: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -235,6 +236,7 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
                                     "gated": "manual",
                                 })).into_response();
                             }
+                            5 => return (StatusCode::BAD_GATEWAY, RAW_UPSTREAM_ERROR).into_response(),
                             _ => {}
                         }
                     }
@@ -249,7 +251,7 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
     let hub = Arc::new(
         Hub::open(&Config {
             data_dir: dir.path().join("local"),
-            upstream_allowlist: vec![endpoint.clone()],
+            upstream_allowlist: vec!["http://unused.test/hub".to_owned(), endpoint.clone()],
             upstream_token_env: [(endpoint.clone(), "HOME".to_owned())].into(),
             storage_reserve_bytes: 1,
             ..Config::default()
@@ -378,11 +380,27 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
     for (mode, status) in [
         (1, StatusCode::CONFLICT),
         (2, StatusCode::INTERNAL_SERVER_ERROR),
+        (5, StatusCode::INTERNAL_SERVER_ERROR),
     ] {
         visibility.store(mode, Ordering::Relaxed);
         let response = browser.request(Method::POST, PREVIEW, &admin, &args).await;
         assert_eq!(response.status(), status);
-        assert!(!html(response).await.contains("Queue sync"));
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        let page = html(response).await;
+        assert!(!page.contains(RAW_UPSTREAM_ERROR));
+        assert!(!page.contains("name=\"draft\""));
+        assert!(!page.contains("Queue sync"));
+        if status == StatusCode::CONFLICT {
+            assert!(page.contains("role=\"alert\">The upstream or local state changed."));
+            assert!(page.contains(&format!("value=\"{endpoint}\" selected")));
+            assert!(page.contains("refs/tags/v1</textarea>"));
+        } else {
+            assert!(page.contains("The hub could not complete this mirror preview."));
+            assert!(!page.contains("Source and selection"));
+        }
     }
     visibility.store(0, Ordering::Relaxed);
     // The new mirror has no claim. The planner must not consult someone
@@ -404,6 +422,7 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
     let response = browser.request(Method::POST, PREVIEW, &admin, &args).await;
     assert_eq!(response.status(), StatusCode::OK);
     let page = html(response).await;
+    assert!(page.contains(&format!("value=\"{endpoint}\" selected")));
     assert!(bad_cache.contains("0 objects") && page.contains("0 objects"));
     assert!(page.contains(&tip) && page.contains(&tag));
     assert!(page.contains("refs/heads/trunk") && page.contains("refs/tags/v1"));
@@ -411,6 +430,16 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
     assert!(page.contains("script") && page.contains("Not enough disk space"));
     assert!(!page.contains("Queue sync"));
     let draft = hidden(&page, "draft");
+    let bad_revision = args.replace("refs%2Ftags%2Fv1", "refs%2Ftags%2Fmissing");
+    let rejected = browser
+        .request(Method::POST, PREVIEW, &admin, &bad_revision)
+        .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let rejected = html(rejected).await;
+    assert!(rejected.contains("role=\"alert\">Unable to plan this mirror."));
+    assert!(rejected.contains("refs/tags/missing</textarea>"));
+    assert!(!rejected.contains("Revision(s) not found upstream"));
+    assert!(!rejected.contains("name=\"draft\""));
     let low_disk = browser
         .request(
             Method::POST,
@@ -644,6 +673,7 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
     )
     .await;
     assert!(page.contains(&tip) && page.contains("done") && page.contains("8 B / 8 B"));
+    assert!(page.contains("href=\"/datasets/acme/demo\">acme/demo</a>"));
     assert!(!page.contains("every 3s"));
     let watch = browser
         .request(
@@ -697,6 +727,25 @@ async fn planner_checks_permissions_selection_disk_drift_and_publication() {
         scheduled.upstream_sha,
         Some(git(&work, &["rev-parse", "HEAD"]))
     );
+    let protected = hub.db.repo_by_id(&repo.id).await.unwrap().unwrap();
+    assert!(protected.private && protected.gated);
+    let settings_path = "/datasets/acme/demo/settings";
+    let settings = browser
+        .request(Method::GET, settings_path, &admin, "")
+        .await;
+    assert_eq!(settings.status(), StatusCode::OK);
+    let settings = html(settings).await;
+    assert!(settings.contains("Mirrors are read-only."));
+    assert!(!settings.contains("Save visibility"));
+    let denied = browser
+        .request(
+            Method::POST,
+            settings_path,
+            &admin,
+            &format!("csrf={csrf}&visibility=public"),
+        )
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     let protected = hub.db.repo_by_id(&repo.id).await.unwrap().unwrap();
     assert!(protected.private && protected.gated);
     let anon = browser

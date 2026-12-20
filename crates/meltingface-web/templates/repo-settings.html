@@ -6,21 +6,27 @@
 
 <section class="panel narrow-left">
   <h2>Visibility</h2>
-  <p class="muted">Private repositories are visible only to their owner, organization members and collaborators.</p>
+  {% if mirrored %}
+  <p class="muted">Mirrors are read-only. Sync can make a mirror private when its upstream becomes private or gated, but does not make a private mirror public.</p>
+  {% else %}
+  <p class="muted">Private repositories are visible only to their owner, authorized organization members and collaborators, and site administrators.</p>
+  {% if let Some(error) = error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
   <form class="stack" method="post" action="{{ repo.base }}/settings">
     <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
     <fieldset class="field">
       <legend>Who can see this repository</legend>
-      <label class="radio"><input type="radio" name="visibility" value="public"{% if !repo.private %} checked{% endif %}> Public</label>
-      <label class="radio"><input type="radio" name="visibility" value="private"{% if repo.private %} checked{% endif %}> Private</label>
+      <label class="radio"><input type="radio" name="visibility" value="public"{% if !repo.private %} checked{% endif %} required> Public</label>
+      <label class="radio"><input type="radio" name="visibility" value="private"{% if repo.private %} checked{% endif %} required> Private</label>
     </fieldset>
     <button class="btn btn-primary" type="submit">Save visibility</button>
   </form>
+  {% endif %}
 </section>
 
+{% if !mirrored %}
 <section class="panel narrow-left">
   <h2>Other settings</h2>
-  <p class="muted">Gated access lists, collaborators and repository rename or deletion are managed with the admin CLI for now.</p>
-  <pre class="code">melt admin repo --help</pre>
+  <p class="muted">Repository administrators can rename or move a repository with <code class="mono">POST /api/repos/move</code> and delete it with <code class="mono">DELETE /api/repos/delete</code>. To change visibility or gating, use <code class="mono">PUT /api/models/&lt;id&gt;/settings</code> for models or <code class="mono">PUT /api/datasets/&lt;id&gt;/settings</code> for datasets. Managing individual access grants or collaborators is not supported in the web UI or Hub API.</p>
 </section>
+{% endif %}
 {% endblock %}

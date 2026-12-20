@@ -201,7 +201,7 @@ async fn dispatch(
         Page::Logout => account::logout(ctx, session, request).await,
         Page::New if !post => account::new_form(&state, ctx).await,
         Page::New => account::new_repo(&state, ctx, request).await,
-        Page::Tokens if !post => account::tokens(&state, ctx, None).await,
+        Page::Tokens if !post => account::tokens(&state, ctx).await,
         Page::Tokens => account::create_token(&state, ctx, request).await,
         Page::RevokeToken => account::revoke_token(&state, ctx, request).await,
         Page::AdminUsers => account::admin_users(&state, ctx).await,

@@ -118,6 +118,15 @@ pub(crate) fn render(template: impl Template) -> Result<Response, WebError> {
     Ok(Html(template.render().map_err(WebError::internal)?).into_response())
 }
 
+pub(crate) fn render_with_status(
+    template: impl Template,
+    status: StatusCode,
+) -> Result<Response, WebError> {
+    let mut response = render(template)?;
+    *response.status_mut() = status;
+    Ok(response)
+}
+
 pub(crate) async fn form<T: DeserializeOwned>(request: Request) -> Result<T, WebError> {
     let Form(data) = Form::<T>::from_request(request, &()).await.map_err(|err| {
         WebError(

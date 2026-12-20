@@ -526,3 +526,35 @@ async fn watch_checks_are_authorized_read_only_and_report_sha_and_file_changes()
     );
     assert_eq!(fx.hub.db.queued_job_count(None).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn clearing_tag_keeps_selected_upstream() {
+    let fx = Fixture::start().await;
+    let admin = fx.login("admin-user").await;
+    let url = format!(
+        "/search?q=tiny&kind=dataset&tag=example&upstream={}",
+        encoded(&fx.endpoint)
+    );
+    let response = fx.request(Method::GET, &url, &admin, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = text(response).await;
+    let (before_label, _) = body.split_once(">Clear</a>").expect("clear tag link");
+    let clear = hrefs(before_label.rsplit_once("<a ").unwrap().1)
+        .next()
+        .unwrap();
+    let (path, query) = clear.split_once('?').unwrap();
+    assert_eq!(path, "/search");
+    assert_eq!(
+        query_pairs(Some(query)),
+        vec![
+            ("q".to_owned(), "tiny".to_owned()),
+            ("kind".to_owned(), "dataset".to_owned()),
+            ("upstream".to_owned(), fx.endpoint.clone()),
+        ]
+    );
+    let response = fx.request(Method::GET, &clear, &admin, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = text(response).await;
+    assert!(!body.contains("Filtered by tag"));
+    assert!(body.contains("remote/data"));
+}

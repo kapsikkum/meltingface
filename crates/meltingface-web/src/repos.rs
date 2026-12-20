@@ -2,12 +2,13 @@ use std::collections::HashSet;
 
 use askama::Template;
 use axum::extract::Request;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use meltingface_auth::Action;
 use meltingface_core::{HfError, RepoId, RepoType};
 use meltingface_db::Repo;
 use meltingface_git::{CommitInfo, EntryKind, FileChange, GitRepo, Refs, TreeEntry};
-use meltingface_service::{db_error, Hub};
+use meltingface_service::{db_error, ensure_writable, Hub};
 use meltingface_store::{BlobReader, LfsPointer, Oid, StoreError};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
@@ -16,7 +17,7 @@ use crate::account::VisibilityForm;
 use crate::browse::{PageQuery, Pager, PER_PAGE};
 use crate::cards::render_card;
 use crate::routes::{file_url, repo_url, segment, transport_url, RepoPage};
-use crate::views::{date, form, query, render, size, Context, WebError};
+use crate::views::{date, form, query, render, render_with_status, size, Context, WebError};
 use crate::WebState;
 
 const CARD_CAP: usize = 512 * 1024;
@@ -104,14 +105,25 @@ pub(crate) async fn page(
         if !can_admin {
             return Err(HfError::Forbidden.into());
         }
+        let mut settings = Settings {
+            ctx,
+            repo,
+            mirrored: row.mirror_id.is_some(),
+            error: None,
+        };
         if request.method() == axum::http::Method::POST {
             let input = form::<VisibilityForm>(request).await?;
-            ctx.check_csrf(&input.csrf)?;
-            hub.set_visibility(&ctx.actor, &row, input.visibility.private())
+            settings.ctx.check_csrf(&input.csrf)?;
+            ensure_writable(&row)?;
+            let Some(private) = input.private() else {
+                settings.error = Some("Choose public or private visibility.");
+                return render_with_status(settings, StatusCode::BAD_REQUEST);
+            };
+            hub.set_visibility(&settings.ctx.actor, &row, private)
                 .await?;
-            return Ok(Redirect::to(&format!("{}/settings", repo.base)).into_response());
+            return Ok(Redirect::to(&format!("{}/settings", settings.repo.base)).into_response());
         }
-        return render(Settings { ctx, repo });
+        return render(settings);
     }
     let git = hub.open_git(&row)?;
     match tab {
@@ -840,4 +852,6 @@ async fn refs(ctx: Context, repo: Header, git: &GitRepo) -> Result<Response, Web
 struct Settings {
     ctx: Context,
     repo: Header,
+    mirrored: bool,
+    error: Option<&'static str>,
 }

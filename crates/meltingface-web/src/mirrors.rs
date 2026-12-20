@@ -12,7 +12,7 @@ use tokio::sync::SemaphorePermit;
 use tower_sessions::Session;
 
 use crate::routes::segment;
-use crate::views::{date, form, query, render, size, Context, WebError};
+use crate::views::{date, form, query, render, render_with_status, size, Context, WebError};
 use crate::WebState;
 
 const DRAFT_KEY: &str = "mirror_preview";
@@ -31,11 +31,36 @@ struct PlannerFields {
 }
 
 impl PlannerFields {
-    fn kind(&self) -> Result<RepoType, HfError> {
+    fn request(&self, state: &WebState) -> Result<PlannerRequest, &'static str> {
+        let endpoint = mirror::configured_endpoint(
+            &state.app.hub,
+            self.endpoint.as_deref().unwrap_or_default(),
+        )
+        .map_err(|_| "Choose a configured upstream endpoint.")?;
+        let repo = RepoId::parse(self.repo.trim())
+            .map_err(|_| "Enter a valid upstream repository ID (owner/name or name).")?;
+        let kind = self.kind()?;
+        let local = self.local.trim();
+        let local = (!local.is_empty())
+            .then(|| RepoId::parse(local))
+            .transpose()
+            .map_err(|_| "Enter a valid local repository ID (owner/name or name).")?;
+        Ok(PlannerRequest {
+            endpoint: endpoint.to_owned(),
+            repo,
+            kind,
+            local,
+            revisions: lines(&self.revisions),
+            include: lines(&self.include),
+            exclude: lines(&self.exclude),
+            omitted_paths: Default::default(),
+        })
+    }
+
+    fn kind(&self) -> Result<RepoType, &'static str> {
         match self.kind.as_deref() {
             None => Ok(RepoType::Model),
-            Some(kind) => RepoType::parse(kind)
-                .ok_or_else(|| HfError::BadRequest("Choose a model or dataset.".into())),
+            Some(kind) => RepoType::parse(kind).ok_or("Choose a model or dataset."),
         }
     }
 
@@ -58,6 +83,7 @@ impl PlannerFields {
 
 #[derive(Deserialize)]
 struct PreviewForm {
+    #[serde(default)]
     csrf: String,
     #[serde(flatten)]
     fields: PlannerFields,
@@ -84,10 +110,11 @@ struct DraftForm {
 struct NewMirror {
     ctx: Context,
     fields: PlannerFields,
-    kind: RepoType,
+    kind: &'static str,
     endpoint: String,
     endpoints: Vec<String>,
     preview: Option<PreviewView>,
+    error: Option<&'static str>,
 }
 
 struct PreviewView {
@@ -111,25 +138,39 @@ fn planner_page(
     ctx: Context,
     fields: PlannerFields,
     preview: Option<PreviewView>,
+    failure: Option<(StatusCode, &'static str)>,
 ) -> Result<Response, WebError> {
     let hub = &state.app.hub;
-    let kind = fields.kind()?;
     let endpoint = fields
         .endpoint
         .as_deref()
         .map(|s| mirror::configured_endpoint(hub, s))
-        .transpose()?
-        .or_else(|| mirror::planner_endpoints(hub).next())
-        .unwrap_or_default()
-        .to_owned();
-    render(NewMirror {
-        ctx: ctx.titled("Plan a mirror"),
-        fields,
-        kind,
-        endpoint,
-        endpoints: mirror::planner_endpoints(hub).map(str::to_owned).collect(),
-        preview,
-    })
+        .transpose();
+    let kind = fields.kind().map(RepoType::as_str);
+    let (kind, endpoint) = if failure.is_some() {
+        (kind.unwrap_or_default(), endpoint.unwrap_or(None))
+    } else {
+        (
+            kind.map_err(|message| HfError::BadRequest(message.into()))?,
+            endpoint?.or_else(|| mirror::planner_endpoints(hub).next()),
+        )
+    };
+    let endpoint = endpoint.unwrap_or_default().to_owned();
+    let (status, error) = failure.map_or((StatusCode::OK, None), |(status, message)| {
+        (status, Some(message))
+    });
+    render_with_status(
+        NewMirror {
+            ctx: ctx.titled("Plan a mirror"),
+            fields,
+            kind,
+            endpoint,
+            endpoints: mirror::planner_endpoints(hub).map(str::to_owned).collect(),
+            preview,
+            error,
+        },
+        status,
+    )
 }
 
 pub(crate) fn new_form(
@@ -138,7 +179,7 @@ pub(crate) fn new_form(
     request: &Request,
 ) -> Result<Response, WebError> {
     ctx.require_admin()?;
-    planner_page(state, ctx, query(request)?, None)
+    planner_page(state, ctx, query(request)?, None, None)
 }
 
 fn planner_slot(state: &WebState) -> Result<SemaphorePermit<'_>, WebError> {
@@ -148,10 +189,6 @@ fn planner_slot(state: &WebState) -> Result<SemaphorePermit<'_>, WebError> {
             "Mirror planning is busy. Try again in a moment.".into(),
         )
     })
-}
-
-fn parse_repo(text: &str) -> Result<RepoId, HfError> {
-    RepoId::parse(text.trim()).map_err(|e| HfError::BadRequest(e.to_string()))
 }
 
 fn lines(text: &str) -> Vec<String> {
@@ -172,42 +209,56 @@ pub(crate) async fn preview(
     let input = form::<PreviewForm>(request).await?;
     ctx.check_csrf(&input.csrf)?;
     let fields = input.fields;
-    let endpoint = fields
-        .endpoint
-        .as_deref()
-        .ok_or_else(|| HfError::BadRequest("Choose a configured upstream endpoint.".into()))?;
-    let plan = PlannerRequest {
-        endpoint: mirror::configured_endpoint(&state.app.hub, endpoint)?.to_owned(),
-        repo: parse_repo(&fields.repo)?,
-        kind: fields.kind()?,
-        local: if fields.local.trim().is_empty() {
-            None
-        } else {
-            Some(parse_repo(&fields.local)?)
-        },
-        revisions: lines(&fields.revisions),
-        include: lines(&fields.include),
-        exclude: lines(&fields.exclude),
-        omitted_paths: Default::default(),
+    let plan = match fields.request(state) {
+        Ok(plan) => plan,
+        Err(message) => {
+            return planner_page(
+                state,
+                ctx,
+                fields,
+                None,
+                Some((StatusCode::BAD_REQUEST, message)),
+            );
+        }
     };
-    show_preview(state, ctx, session, plan, None).await
+    let _slot = planner_slot(state)?;
+    match mirror::preview(&state.app.hub, &plan).await {
+        Ok(preview) => save_preview(state, ctx, session, plan, preview).await,
+        Err(err) => {
+            let (status, message) = preview_failure(err);
+            if matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT) {
+                planner_page(state, ctx, fields, None, Some((status, message)))
+            } else {
+                Err(WebError(status, message.into()))
+            }
+        }
+    }
 }
 
-async fn show_preview(
+fn preview_failure(err: HfError) -> (StatusCode, &'static str) {
+    let status = err.status();
+    // Service error strings can contain upstream diagnostics, URLs or responses.
+    let message = match err {
+        HfError::BadRequest(_) => {
+            "Unable to plan this mirror. Check the selected upstream, revisions and LFS patterns."
+        }
+        HfError::Conflict(_) => "The upstream or local state changed. Preview again.",
+        HfError::Disabled => "The upstream repository is disabled.",
+        _ => {
+            tracing::warn!(%status, "mirror preview failed");
+            "The hub could not complete this mirror preview."
+        }
+    };
+    (status, message)
+}
+
+async fn save_preview(
     state: &WebState,
     ctx: Context,
     session: &Session,
     plan: PlannerRequest,
-    previous_snapshot: Option<&str>,
+    preview: MirrorPreview,
 ) -> Result<Response, WebError> {
-    let _slot = planner_slot(state)?;
-    let preview = mirror::preview(&state.app.hub, &plan).await?;
-    if previous_snapshot.is_some_and(|snapshot| snapshot != preview.snapshot) {
-        return Err(HfError::Conflict(
-            "Upstream refs or visibility changed. Preview again.".into(),
-        )
-        .into());
-    }
     let fields = PlannerFields::from_plan(&plan);
     let local = plan.local.as_ref().unwrap_or(&plan.repo).to_string();
     let files = preview
@@ -256,6 +307,7 @@ async fn show_preview(
             local,
             files,
         }),
+        None,
     )
 }
 
@@ -292,7 +344,20 @@ pub(crate) async fn select(
         .map(meltingface_api::util::percent_decode)
         .ok_or_else(|| HfError::BadRequest("Choose an LFS path.".into()))?;
     draft.plan.toggle_path(path);
-    show_preview(state, ctx, session, draft.plan, Some(&draft.snapshot)).await
+    let _slot = planner_slot(state)?;
+    let preview = mirror::preview(&state.app.hub, &draft.plan)
+        .await
+        .map_err(|err| {
+            let (status, message) = preview_failure(err);
+            WebError(status, message.into())
+        })?;
+    if draft.snapshot != preview.snapshot {
+        return Err(HfError::Conflict(
+            "Upstream refs or visibility changed. Preview again.".into(),
+        )
+        .into());
+    }
+    save_preview(state, ctx, session, draft.plan, preview).await
 }
 
 pub(crate) async fn enqueue(

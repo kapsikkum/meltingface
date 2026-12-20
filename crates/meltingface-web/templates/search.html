@@ -29,7 +29,7 @@
 </form>
 
 {% if !filters.tag.is_empty() %}
-<p class="filter-note">Filtered by tag <span class="tag">{{ filters.tag }}</span> <a href="/search?q={{ filters.q|urlencode }}&amp;kind={{ filters.kind|urlencode }}">Clear</a></p>
+<p class="filter-note">Filtered by tag <span class="tag">{{ filters.tag }}</span> <a href="/search?q={{ filters.q|urlencode }}&amp;kind={{ filters.kind|urlencode }}{% if !filters.upstream.is_empty() %}&amp;upstream={{ filters.upstream|urlencode }}{% endif %}">Clear</a></p>
 {% endif %}
 
 <section class="panel">
