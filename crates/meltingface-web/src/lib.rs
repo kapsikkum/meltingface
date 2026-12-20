@@ -245,7 +245,7 @@ fn static_asset(path: &str) -> Response {
     let name = path.strip_prefix("/static/").unwrap_or_default();
     let mime = match name {
         "app.css" => "text/css; charset=utf-8",
-        "htmx.min.js" => "text/javascript; charset=utf-8",
+        "htmx.min.js" | "header.js" => "text/javascript; charset=utf-8",
         "favicon.svg" => "image/svg+xml",
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
