@@ -216,14 +216,19 @@ pub(crate) async fn page(
             };
             overview(state, ctx, target.view, html).await
         }
-        ProfileTab::Repositories => repositories(state, ctx, target.view, &request).await,
+        ProfileTab::Repositories => {
+            let params = query::<RepositoryPageQuery>(&request)?;
+            repositories(state, ctx, target.view, params).await
+        }
         ProfileTab::Followers => {
             let user = target.user.ok_or_else(WebError::not_found)?;
-            follows(state, ctx, target.view, user, &request, true).await
+            let page = query::<PageQuery>(&request)?.page;
+            follows(state, ctx, target.view, user, page, true).await
         }
         ProfileTab::Following => {
             let user = target.user.ok_or_else(WebError::not_found)?;
-            follows(state, ctx, target.view, user, &request, false).await
+            let page = query::<PageQuery>(&request)?.page;
+            follows(state, ctx, target.view, user, page, false).await
         }
         ProfileTab::Edit => {
             let user = target.user.ok_or_else(WebError::not_found)?;
@@ -316,9 +321,8 @@ async fn repositories(
     state: &WebState,
     ctx: Context,
     profile: ProfileView,
-    request: &Request,
+    params: RepositoryPageQuery,
 ) -> Result<Response, WebError> {
-    let params = query::<RepositoryPageQuery>(request)?;
     let page = params.page.unwrap_or(1).clamp(1, MAX_PAGE);
     let (kind, heading) = match params.kind.as_deref() {
         None => (None, "Repositories"),
@@ -404,10 +408,10 @@ async fn follows(
     ctx: Context,
     profile: ProfileView,
     user: User,
-    request: &Request,
+    page: u32,
     followers: bool,
 ) -> Result<Response, WebError> {
-    let page = query::<PageQuery>(request)?.page.clamp(1, MAX_PAGE);
+    let page = page.clamp(1, MAX_PAGE);
     let base = if followers {
         profile.followers_url.clone()
     } else {
