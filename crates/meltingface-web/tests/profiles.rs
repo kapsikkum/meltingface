@@ -148,6 +148,19 @@ fn count(haystack: &str, needle: &str) -> usize {
     haystack.match_indices(needle).count()
 }
 
+fn assert_sidebar_first(page: &str) {
+    let sidebar = page
+        .find("<aside class=\"profile-side\"")
+        .expect("profile sidebar");
+    let main = page
+        .find("<div class=\"profile-main\"")
+        .expect("profile main column");
+    assert!(
+        sidebar < main,
+        "profile identity should come before the main column"
+    );
+}
+
 #[tokio::test]
 async fn profile_edit_persists_escaped_fields_and_safe_markdown() {
     let fx = Fixture::start().await;
@@ -241,12 +254,15 @@ async fn profile_edit_persists_escaped_fields_and_safe_markdown() {
     let response = fx.get("/users/alice", "").await;
     assert_eq!(response.status(), StatusCode::OK);
     let page = text(response).await;
+    assert_sidebar_first(&page);
     assert!(
         page.contains(escaped),
         "display name should be escaped: {page}"
     );
     assert!(!page.contains(markup), "raw markup leaked");
     assert!(page.contains("<h1 id=\"readme-about-alice\">About Alice</h1>"));
+    assert!(page.contains("class=\"markdown readme-body\" hx-disable"));
+    assert!(!page.contains("class=\"readme-file\""));
     assert!(page.contains("<strong>Hello</strong>"));
     assert!(page.contains("href=\"#readme-about-alice\""));
     assert!(!page.contains("href=\"README.md\""));
@@ -260,6 +276,18 @@ async fn profile_edit_persists_escaped_fields_and_safe_markdown() {
         "demo\"><tag>&",
     ] {
         assert!(!page.contains(banned), "{banned} leaked: {page}");
+    }
+
+    for tab in ["repositories", "followers", "following"] {
+        let url = format!("/users/alice/{tab}");
+        let response = fx.get(&url, "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let tab_page = text(response).await;
+        assert_sidebar_first(&tab_page);
+        assert!(tab_page.contains(&format!("href=\"{url}\" aria-current=\"page\"")));
+        assert!(!tab_page.contains("profile-overview"));
+        assert!(!tab_page.contains("No overview yet."));
+        assert!(!tab_page.contains("readme-about-alice"));
     }
 
     let (bob_session, bob_csrf) = fx.login("bob").await;

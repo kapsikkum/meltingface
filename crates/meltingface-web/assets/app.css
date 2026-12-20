@@ -846,11 +846,18 @@ a.file:hover { color: var(--accent); }
 
 /* Profile pages */
 
-.profile-main, .profile-side { min-width: 0; }
-.profile-side { order: 0; }
-@media (max-width: 899px) {
-  .profile-side { order: -1; }
+.profile-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.25rem;
+  align-items: start;
 }
+@media (min-width: 900px) {
+  .profile-layout { grid-template-columns: clamp(250px, 26%, 280px) minmax(0, 1fr); }
+}
+.profile-main, .profile-side { min-width: 0; }
+.profile-card { margin-bottom: 0; }
+.profile-main .repo-card-name { overflow-wrap: anywhere; }
 .profile-tab-count, .profile-count {
   display: inline-block;
   padding: 0 .4rem;
@@ -865,10 +872,10 @@ a.file:hover { color: var(--accent); }
   vertical-align: middle;
 }
 .panel-head h2 .profile-count { margin-left: .2rem; }
-.profile-identity { display: flex; align-items: center; gap: .9rem; }
-.profile-identity-text { min-width: 0; }
-.profile-identity h1 { margin: 0 0 .15rem; font-size: 1.3rem; overflow-wrap: anywhere; }
-.profile-handle { margin: 0; color: var(--muted); font-size: .875rem; overflow-wrap: anywhere; }
+.profile-identity { display: flex; align-items: flex-start; gap: .9rem; }
+.profile-identity-text { min-width: 0; overflow-wrap: anywhere; }
+.profile-identity h1 { margin: 0 0 .15rem; font-size: 1.3rem; line-height: 1.25; }
+.profile-handle { margin: 0; color: var(--muted); font-size: .875rem; }
 .profile-meta { margin: .15rem 0 0; color: var(--muted); font-size: .8125rem; }
 .profile-bio { margin: .9rem 0 0; white-space: pre-line; overflow-wrap: anywhere; }
 .profile-details { margin: .9rem 0 0; }
