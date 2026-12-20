@@ -464,6 +464,7 @@ async fn hostile_cells_are_escaped_and_long_cells_are_truncated() {
     assert!(body.contains("&#60;script&#62;alert"));
     assert!(body.contains("&#60;b&#62;payload&#60;/b&#62;"));
     assert!(body.contains("viewer-ellipsis"));
+    assert!(body.contains(&format!("<div class=\"viewer-value\">{}", "z".repeat(256))));
     assert!(!body.contains(&"z".repeat(300)));
 }
 

@@ -63,7 +63,7 @@
         {% for row in viewer.rows %}
         <tr>
           {% for cell in row.cells %}
-          <td class="viewer-cell">{% if cell.null %}<span class="muted viewer-null">null</span>{% else %}{{ cell.text }}{% if cell.truncated %}<span class="viewer-ellipsis" title="Cell truncated">…</span>{% endif %}{% endif %}</td>
+          <td class="viewer-cell">{% if cell.null %}<span class="muted viewer-null">null</span>{% else %}<div class="viewer-value">{{ cell.text }}{% if cell.truncated %}<span class="viewer-ellipsis" title="Cell truncated">…</span>{% endif %}</div>{% endif %}</td>
           {% endfor %}
         </tr>
         {% endfor %}

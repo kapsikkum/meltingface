@@ -94,6 +94,8 @@ UTF-8, binary, dates and INT64 timestamps. V2 pages, other codecs/encodings,
 nested or repeated fields, INT96, fixed-length binary, decimals, time-of-day,
 and encrypted/external chunks are not supported. Cell text is truncated before
 the template escapes it; control and bidi override characters are neutralized.
+The table displays at most three lines per cell so a multiline value cannot
+take over the viewport.
 
 The footer and every selected row group are validated against these limits
 before decode. Column offsets must lie inside the file before the footer, and

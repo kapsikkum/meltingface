@@ -863,7 +863,19 @@ a.file:hover { color: var(--accent); }
 .viewer-table-wrap { max-height: 32rem; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); }
 .viewer-table { font-size: .8125rem; }
 .viewer-table th { position: sticky; top: 0; background: var(--panel); z-index: 1; white-space: nowrap; }
-.viewer-table td.viewer-cell { max-width: 24rem; overflow-wrap: anywhere; white-space: pre-wrap; vertical-align: top; font-family: var(--mono); }
+.viewer-table td.viewer-cell { vertical-align: top; font-family: var(--mono); }
+.viewer-value {
+  width: max-content;
+  max-width: 24rem;
+  line-height: 1.5;
+  max-block-size: 4.5em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
 .viewer-col-name { color: var(--text); }
 .viewer-col-type { color: var(--muted); font-weight: 400; }
 .viewer-ellipsis { color: var(--muted); }
