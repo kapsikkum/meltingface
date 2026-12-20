@@ -1,7 +1,7 @@
 //! Repositories.
 
 use meltingface_core::{InvalidRepoId, RepoId, RepoType};
-use sqlx::{QueryBuilder, Sqlite};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection, Transaction};
 
 use crate::error::DbError;
 use crate::search::escape_fts_query;
@@ -561,6 +561,18 @@ impl Db {
         gated: Option<bool>,
         disabled: Option<bool>,
     ) -> Result<Repo> {
+        let mut conn = self.write_pool().acquire().await?;
+        Self::update_repo_settings_on(&mut conn, id, private, gated, disabled).await
+    }
+
+    /// Change visibility flags using the caller's connection or transaction.
+    pub async fn update_repo_settings_on(
+        conn: &mut SqliteConnection,
+        id: &str,
+        private: Option<bool>,
+        gated: Option<bool>,
+        disabled: Option<bool>,
+    ) -> Result<Repo> {
         let sql = format!(
             r#"UPDATE repos
                SET private = COALESCE(?, private),
@@ -576,7 +588,7 @@ impl Db {
             .bind(disabled)
             .bind(now())
             .bind(id)
-            .fetch_optional(self.write_pool())
+            .fetch_optional(conn)
             .await?
             .ok_or(DbError::NotFound)?;
         Ok(repo)
@@ -608,11 +620,23 @@ impl Db {
     /// content did not change.
     pub async fn rename_repo(&self, id: &str, namespace: Option<&str>, name: &str) -> Result<Repo> {
         let mut tx = self.write_pool().begin_with("BEGIN IMMEDIATE").await?;
+        let repo = Self::rename_repo_in(&mut tx, id, namespace, name).await?;
+        tx.commit().await?;
+        Ok(repo)
+    }
+
+    /// Move a repo and check quota within the caller's immediate transaction.
+    pub async fn rename_repo_in(
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &str,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<Repo> {
         let at = now();
-        let source = crate::quotas::repo_namespace(&mut tx, id).await?;
+        let source = crate::quotas::repo_namespace(tx, id).await?;
         let destination = namespace.unwrap_or_default().to_ascii_lowercase();
         let before = if source != destination {
-            crate::quotas::baseline(&mut tx, &destination, at).await?
+            crate::quotas::baseline(tx, &destination, at).await?
         } else {
             None
         };
@@ -623,21 +647,26 @@ impl Db {
             .bind(namespace)
             .bind(name)
             .bind(id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(|err| DbError::unique_conflict(err, "repository already exists"))?
             .ok_or(DbError::NotFound)?;
-        crate::quotas::check_growth(&mut tx, &destination, at, before).await?;
-        tx.commit().await?;
+        crate::quotas::check_growth(tx, &destination, at, before).await?;
         Ok(repo)
     }
 
     /// Delete a repo row. Collaborators, LFS refs and mirrors cascade; git data
     /// on disk is the caller's responsibility.
     pub async fn delete_repo(&self, id: &str) -> Result<bool> {
+        let mut conn = self.write_pool().acquire().await?;
+        Self::delete_repo_on(&mut conn, id).await
+    }
+
+    /// Delete a repo row using the caller's connection or transaction.
+    pub async fn delete_repo_on(conn: &mut SqliteConnection, id: &str) -> Result<bool> {
         let rows = sqlx::query("DELETE FROM repos WHERE id = ?")
             .bind(id)
-            .execute(self.write_pool())
+            .execute(conn)
             .await?
             .rows_affected();
         Ok(rows > 0)

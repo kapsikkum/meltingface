@@ -49,7 +49,7 @@ pub use collaborators::Collaborator;
 pub use error::{DbError, Result};
 pub use follows::FollowUser;
 pub use jobs::{Job, JobState, DEFAULT_LEASE, DEFAULT_MAX_ATTEMPTS};
-pub use lfs::LfsObject;
+pub use lfs::{LfsObject, RepoLfsUsage};
 pub use mirrors::{Mirror, NewMirror};
 pub use namespaces::{Namespace, NamespaceKind};
 pub use orgs::{Org, OrgMember, OrgRole};

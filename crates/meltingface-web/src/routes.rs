@@ -53,6 +53,7 @@ pub(crate) enum RepoPage {
     Commit(String),
     Refs,
     Settings,
+    SettingsFiles,
 }
 
 pub(crate) fn page(method: &Method, path: &str) -> Option<Page> {
@@ -208,6 +209,7 @@ fn repo(kind: RepoType, parts: &[&str], force_legacy: bool) -> Option<Page> {
         }
         ["refs"] => RepoPage::Refs,
         ["settings"] => RepoPage::Settings,
+        ["settings", "files"] => RepoPage::SettingsFiles,
         _ => return None,
     };
     Some(Page::Repo(kind, id, tab))

@@ -3,16 +3,29 @@
 {% block title %}{{ repo.id }} · Settings · meltingface{% endblock %}
 {% block content %}
 {% call ui::repo_header(repo) %}
-
-<section class="panel narrow-left">
-  <h2>Visibility</h2>
+<div class="settings-page">
+<section class="panel settings-section" aria-labelledby="settings-visibility">
+  <div class="settings-section-head">
+    <div>
+      <h2 id="settings-visibility">Visibility and access</h2>
+      <p class="muted">Who can find, read and manage this repository under this server’s policy.</p>
+    </div>
+    <div class="settings-status">
+      <span class="pill">{% if repo.private %}Private{% else %}Public{% endif %}</span>
+      {% if repo.gated %}<span class="pill pill-muted">Gated</span>{% endif %}
+      {% if repo.disabled %}<span class="pill pill-warn">Disabled</span>{% endif %}
+      {% if mirrored %}<span class="pill pill-muted">Mirror · read-only</span>{% endif %}
+    </div>
+  </div>
+  <p>{{ visibility_policy }}</p>
   {% if mirrored %}
-  <p class="muted">Mirrors are read-only. Sync can make a mirror private when its upstream becomes private or gated, but does not make a private mirror public.</p>
+  <p class="muted">Visibility and mirror controls are managed by mirror sync, not by this page. Rename, transfer and deletion are unavailable for read-only mirrors.</p>
   {% else %}
-  <p class="muted">Private repositories are visible only to their owner, authorized organization members and collaborators, and site administrators.</p>
-  {% if let Some(error) = error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
-  <form class="stack" method="post" action="{{ repo.base }}/settings">
+  {% if let Some(error) = visibility_error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+  <form class="stack settings-form" method="post" action="{{ repo.base }}/settings">
     <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <input type="hidden" name="action" value="visibility">
+    <input type="hidden" name="expected_id" value="{{ expected_id }}">
     <fieldset class="field">
       <legend>Who can see this repository</legend>
       <label class="radio"><input type="radio" name="visibility" value="public"{% if !repo.private %} checked{% endif %} required> Public</label>
@@ -23,10 +36,109 @@
   {% endif %}
 </section>
 
-{% if !mirrored %}
-<section class="panel narrow-left">
-  <h2>Other settings</h2>
-  <p class="muted">Repository administrators can rename or move a repository with <code class="mono">POST /api/repos/move</code> and delete it with <code class="mono">DELETE /api/repos/delete</code>. To change visibility or gating, use <code class="mono">PUT /api/models/&lt;id&gt;/settings</code> for models or <code class="mono">PUT /api/datasets/&lt;id&gt;/settings</code> for datasets. Managing individual access grants or collaborators is not supported in the web UI or Hub API.</p>
+{% if let Some(storage) = storage %}
+<section class="panel settings-section" aria-labelledby="settings-storage">
+  <div class="settings-section-head">
+    <div>
+      <h2 id="settings-storage">Storage</h2>
+      <p class="muted">Repository-attributed large-file index and measured Git storage are reported separately.</p>
+    </div>
+    <a class="btn btn-small" href="{{ repo.base }}/settings/files">Large-file inventory</a>
+  </div>
+  <div class="settings-grid">
+    <div class="settings-stat">
+      <span class="settings-stat-label">Indexed large-file bytes</span>
+      <strong class="settings-stat-value">{{ storage.lfs_bytes }}</strong>
+      <span class="muted small">{{ storage.lfs_bytes_exact }} bytes · {{ storage.lfs_objects }} unique indexed objects</span>
+      <p class="muted small">Unique LFS objects referenced by this repository ({{ storage.lfs_backend }}). Objects are shared content-addressed payloads, so this is indexed attribution, not a physical per-repository disk footprint.</p>
+    </div>
+    <div class="settings-stat">
+      <span class="settings-stat-label">Measured Git storage</span>
+      {% if let Some(bytes) = storage.git_bytes %}
+      <strong class="settings-stat-value">{{ bytes }}</strong>
+      {% if let Some(exact) = storage.git_bytes_exact %}<span class="muted small">{{ exact }} bytes</span>{% endif %}
+      <p class="muted small">Sum of regular file lengths in this repository’s bare Git directory, not allocated disk space. Excludes shared large-file payloads, Xet CAS, staging and the database.</p>
+      {% else %}
+      <strong class="settings-stat-value">Unavailable</strong>
+      <span class="muted small">Not measured</span>
+      <p class="muted small">The bounded Git directory scan was busy, unsupported, or could not finish safely. Git storage was not estimated.</p>
+      {% endif %}
+    </div>
+  </div>
+  <p class="muted small">Large-file bytes exclude Git objects, Xet CAS, staging files, reserved uploads and objects missing from the database index. The inventory lists this repository’s indexed large-file objects.</p>
 </section>
 {% endif %}
+
+<section class="panel settings-section" aria-labelledby="settings-xet">
+  <div class="settings-section-head">
+    <div>
+      <h2 id="settings-xet">Xet transfers</h2>
+      <p class="muted">Status reflects this server instance and this repository’s read-only state. There is no per-repository Xet switch.</p>
+    </div>
+  </div>
+  <div class="settings-grid">
+    <div class="settings-stat">
+      <span class="settings-stat-label">Xet uploads</span>
+      <span class="pill {% if xet.upload_enabled %}pill-lfs{% else %}pill-muted{% endif %}">{{ xet.upload_state }}</span>
+      <p class="muted small">{{ xet.upload_detail }}</p>
+    </div>
+    <div class="settings-stat">
+      <span class="settings-stat-label">Xet downloads</span>
+      <span class="pill {% if xet.download_enabled %}pill-lfs{% else %}pill-muted{% endif %}">{{ xet.download_state }}</span>
+      <p class="muted small">{{ xet.download_detail }}</p>
+    </div>
+  </div>
+</section>
+
+{% if !mirrored %}
+<section class="panel settings-section" aria-labelledby="settings-move">
+  <div class="settings-section-head">
+    <div>
+      <h2 id="settings-move">Rename or transfer</h2>
+      <p class="muted">Change the owner namespace or repository name. Moving is database-only and rechecks destination permissions and quota.</p>
+    </div>
+  </div>
+  {% if let Some(error) = move_error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+  <form class="stack" method="post" action="{{ repo.base }}/settings">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <input type="hidden" name="action" value="move">
+    <input type="hidden" name="expected_id" value="{{ expected_id }}">
+    <div class="settings-form-grid">
+      <label class="field">
+        <span>Owner namespace</span>
+        <input type="text" name="owner" value="{{ move_owner }}" required maxlength="96" autocomplete="off" placeholder="owner" pattern="[A-Za-z0-9][A-Za-z0-9._\-]*" title="1–96 letters, digits, '.', '_' or '-', starting with a letter or digit">
+      </label>
+      <label class="field">
+        <span>Repository name</span>
+        <input type="text" name="name" value="{{ move_name }}" required maxlength="96" autocomplete="off" pattern="[A-Za-z0-9][A-Za-z0-9._\-]*" title="1–96 letters, digits, '.', '_' or '-', starting with a letter or digit">
+      </label>
+      <button class="btn btn-primary" type="submit">Rename or transfer</button>
+    </div>
+  </form>
+  <p class="muted small">API clients can use <code class="mono">POST /api/repos/move</code>, <code class="mono">DELETE /api/repos/delete</code>, and <code class="mono">PUT /api/models/&lt;id&gt;/settings</code> or <code class="mono">PUT /api/datasets/&lt;id&gt;/settings</code>.</p>
+</section>
+
+<section class="panel settings-section settings-danger" aria-labelledby="settings-delete">
+  <div class="settings-section-head">
+    <div>
+      <h2 id="settings-delete">Danger zone</h2>
+      <p class="muted">Deleting a repository is permanent and audited. This section is separate from routine settings.</p>
+    </div>
+  </div>
+  {% if let Some(error) = delete_error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+  <p>Remove <strong class="mono">{{ repo.id }}</strong> from the hub and remove its Git directory. This does not purge Xet storage or immediately remove shared LFS payloads.</p>
+  <form class="stack" method="post" action="{{ repo.base }}/settings">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <input type="hidden" name="action" value="delete">
+    <input type="hidden" name="expected_id" value="{{ expected_id }}">
+    <label class="field">
+      <span>Type <code class="mono">{{ repo.id }}</code> exactly to confirm</span>
+      <input type="text" name="confirm" value="" required autocomplete="off" spellcheck="false">
+    </label>
+    <p class="muted small">The full repository ID must match exactly, including capitalization.</p>
+    <button class="btn btn-danger" type="submit">Delete repository</button>
+  </form>
+</section>
+{% endif %}
+</div>
 {% endblock %}

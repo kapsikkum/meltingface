@@ -1,0 +1,87 @@
+<section class="panel viewer" id="dataset-preview" aria-label="Dataset preview">
+  <div class="viewer-head">
+    <h2>Dataset preview</h2>
+    {% if let Some(pinned) = viewer.pinned %}
+    <span class="muted small">Pinned to <span class="mono viewer-pin">{{ pinned }}</span></span>
+    {% endif %}
+  </div>
+
+  {% if !viewer.groups.is_empty() %}
+  <nav class="viewer-files" aria-label="Preview files by config and split">
+    {% for group in viewer.groups %}
+    <div class="viewer-group">
+      <div class="viewer-group-name">Config <span class="mono">{{ group.name }}</span></div>
+      {% for split in group.splits %}
+      <div class="viewer-split">
+        <span class="viewer-split-name">Split <span class="mono">{{ split.name }}</span></span>
+        <ul class="viewer-file-list">
+          {% for file in split.files %}
+          <li>{% if file.selected %}<span class="mono viewer-selected" aria-current="true">{{ file.path }}</span>{% else %}<a class="mono" href="{{ file.url }}">{{ file.path }}</a>{% endif %}</li>
+          {% endfor %}
+        </ul>
+      </div>
+      {% endfor %}
+    </div>
+    {% endfor %}
+    {% if !viewer.other_files.is_empty() %}
+    <div class="viewer-group">
+      <div class="viewer-group-name">Other Parquet files</div>
+      <ul class="viewer-file-list">
+        {% for file in viewer.other_files %}
+        <li>{% if file.selected %}<span class="mono viewer-selected" aria-current="true">{{ file.path }}</span>{% else %}<a class="mono" href="{{ file.url }}">{{ file.path }}</a>{% endif %}</li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+  </nav>
+  {% else if !viewer.flat_files.is_empty() %}
+  <nav class="viewer-files" aria-label="Preview files">
+    <ul class="viewer-file-list viewer-file-flat">
+      {% for file in viewer.flat_files %}
+      <li>{% if file.selected %}<span class="mono viewer-selected" aria-current="true">{{ file.path }}</span>{% else %}<a class="mono" href="{{ file.url }}">{{ file.path }}</a>{% endif %}</li>
+      {% endfor %}
+    </ul>
+  </nav>
+  {% endif %}
+
+  {% if let Some(selected) = viewer.selected_file %}
+  <p class="viewer-selected-file muted small">Selected file: <span class="mono">{{ selected }}</span></p>
+  {% endif %}
+
+  {% if viewer.status == "ready" %}
+  {% if let Some(note) = viewer.count_note %}<p class="viewer-count muted small">{{ note }}</p>{% endif %}
+  <div class="tbl-wrap viewer-table-wrap" tabindex="0">
+    <table class="tbl viewer-table">
+      <thead>
+        <tr>
+          {% for col in viewer.columns %}
+          <th scope="col"><span class="viewer-col-name">{{ col.name }}</span> <span class="viewer-col-type mono">{{ col.type_name }}</span></th>
+          {% endfor %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in viewer.rows %}
+        <tr>
+          {% for cell in row.cells %}
+          <td class="viewer-cell">{% if cell.null %}<span class="muted viewer-null">null</span>{% else %}<div class="viewer-value">{{ cell.text }}{% if cell.truncated %}<span class="viewer-ellipsis" title="Cell truncated">…</span>{% endif %}</div>{% endif %}</td>
+          {% endfor %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if viewer.rows.is_empty() %}<p class="empty">No rows on this page.</p>{% endif %}
+  {% if viewer.prev_url.is_some() || viewer.next_url.is_some() %}
+  <nav class="pager" aria-label="Preview pagination">
+    {% if let Some(prev) = viewer.prev_url %}<a class="btn btn-small" href="{{ prev }}" rel="prev">Previous</a>{% endif %}
+    <span class="muted">Page {{ viewer.page }}</span>
+    {% if let Some(next) = viewer.next_url %}<a class="btn btn-small" href="{{ next }}" rel="next">Next</a>{% endif %}
+  </nav>
+  {% endif %}
+  {% else %}
+  <div class="viewer-state" role="status">
+    <span class="pill {% if viewer.status == "read-error" || viewer.status == "missing" || viewer.status == "unsupported" %}pill-warn{% else %}pill-muted{% endif %}">{{ viewer.status_label }}</span>
+    {% if let Some(message) = viewer.message %}<p>{{ message }}</p>{% endif %}
+  </div>
+  {% endif %}
+</section>

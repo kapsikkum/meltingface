@@ -321,7 +321,7 @@ pub fn parse_settings(bytes: &[u8]) -> Result<RepoSettings, HfError> {
         }
     }
 
-    // `xetEnabled` is accepted and ignored: this server has no Xet CAS.
+    // `xetEnabled` is accepted and ignored: Xet capability is instance-wide.
     Ok(settings)
 }
 

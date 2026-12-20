@@ -7,6 +7,7 @@
 <a class="btn btn-small mobile-usage-link" href="#repo-usage">Download commands</a>
 <div class="cols">
   <div class="repo-main">
+    {% if let Some(viewer_html) = viewer_html %}{{ viewer_html|safe }}{% endif %}
     <article class="panel readme">
       <div class="readme-bar">
         {% if html.is_some() %}<span class="ficon ficon-file" aria-hidden="true"></span>{% endif %}

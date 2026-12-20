@@ -857,6 +857,44 @@ a.file:hover { color: var(--accent); }
 
 .pager { display: flex; align-items: center; gap: .75rem; margin: 1rem 0 2rem; }
 
+/* Dataset preview */
+
+.viewer { padding: 18px 20px; margin-bottom: 1.25rem; }
+.viewer-head { display: flex; align-items: baseline; gap: .75rem; flex-wrap: wrap; margin-bottom: .6rem; }
+.viewer-head h2 { margin: 0; }
+.viewer-pin { overflow-wrap: anywhere; }
+.viewer-files { margin: 0 0 .75rem; padding: .6rem .75rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-alt); }
+.viewer-file-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .15rem; }
+.viewer-file-list li { overflow-wrap: anywhere; }
+.viewer-file-flat { grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+.viewer-group + .viewer-group { margin-top: .55rem; }
+.viewer-group-name { font-size: .8125rem; color: var(--muted); font-weight: 600; margin-bottom: .15rem; }
+.viewer-split { margin: .1rem 0 .3rem .75rem; }
+.viewer-split-name { font-size: .78rem; color: var(--muted); }
+.viewer-selected { font-weight: 600; }
+.viewer-selected-file, .viewer-count { margin: 0 0 .5rem; }
+.viewer-table-wrap { max-height: 32rem; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); }
+.viewer-table { font-size: .8125rem; }
+.viewer-table th { position: sticky; top: 0; background: var(--panel); z-index: 1; white-space: nowrap; }
+.viewer-table td.viewer-cell { vertical-align: top; font-family: var(--mono); }
+.viewer-value {
+  width: max-content;
+  max-width: 24rem;
+  line-height: 1.5;
+  max-block-size: 4.5em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+.viewer-col-name { color: var(--text); }
+.viewer-col-type { color: var(--muted); font-weight: 400; }
+.viewer-ellipsis { color: var(--muted); }
+.viewer-state { display: flex; align-items: baseline; gap: .6rem; flex-wrap: wrap; }
+.viewer-state p { margin: 0; }
+
 /* Models and datasets catalogs */
 
 .catalog-head { margin-bottom: 1rem; }
@@ -1135,3 +1173,56 @@ a.file:hover { color: var(--accent); }
 .profile-user-bio { margin: .2rem 0 0; overflow-wrap: anywhere; }
 .profile-edit { max-width: 42rem; }
 .profile-readme-input { min-height: 16rem; font-family: var(--mono); font-size: .875rem; }
+
+/* Repository settings */
+
+.settings-page {
+  display: grid;
+  /* Keep intrinsically wide tables and commands inside their own scroll areas. */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.25rem;
+  max-width: 64rem;
+}
+.settings-page .panel { margin-bottom: 0; }
+.settings-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: .75rem 1rem;
+  flex-wrap: wrap;
+  margin-bottom: .85rem;
+}
+.settings-section-head h2 { margin: 0 0 .2rem; }
+.settings-section-head p { margin: 0; max-width: 68ch; }
+.settings-status { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: .85rem;
+  margin-bottom: .75rem;
+}
+.settings-stat {
+  display: flex;
+  flex-direction: column;
+  gap: .25rem;
+  padding: .8rem .9rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel-alt);
+}
+.settings-stat-label { color: var(--muted); font-size: .8125rem; font-weight: 600; }
+.settings-stat-value { font-size: 1.25rem; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.settings-stat p { margin: .25rem 0 0; }
+.settings-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: .75rem 1rem;
+  align-items: end;
+}
+.settings-form-grid .btn { justify-self: start; }
+.settings-danger { border-color: var(--danger); }
+.settings-danger .settings-section-head h2 { color: var(--danger); }
+.btn-danger { background: var(--danger); border-color: var(--danger); color: var(--bg); }
+.btn-danger:hover { border-color: var(--danger); color: var(--bg); filter: brightness(1.06); }
+.settings-oid { overflow-wrap: anywhere; word-break: break-all; }
+.settings-files-table { min-width: 42rem; }

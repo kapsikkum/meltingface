@@ -369,7 +369,15 @@ async fn repo_settings_validates_inline_and_preserves_statuses() {
     let (session, csrf) = fx.login("alice").await;
     let path = "/alice/demo/settings";
 
-    let bad_visibility = form(&[("csrf", &csrf), ("visibility", MARKUP)]);
+    let visibility = |token: &str, value: &str| {
+        form(&[
+            ("csrf", token),
+            ("action", "visibility"),
+            ("expected_id", &repo.id),
+            ("visibility", value),
+        ])
+    };
+    let bad_visibility = visibility(&csrf, MARKUP);
     let response = fx
         .request(Method::POST, path, &session, &bad_visibility)
         .await;
@@ -380,6 +388,7 @@ async fn repo_settings_validates_inline_and_preserves_statuses() {
     assert!(!page.contains("value=\"private\" checked"));
     assert!(!page.contains(MARKUP));
     assert!(!page.contains(ESCAPED));
+    assert!(!page.contains("Measured Git storage"));
     assert!(
         !fx.hub
             .db
@@ -390,7 +399,7 @@ async fn repo_settings_validates_inline_and_preserves_statuses() {
             .private
     );
 
-    let bad_csrf = form(&[("csrf", "bogus"), ("visibility", "private")]);
+    let bad_csrf = visibility("bogus", "private");
     assert_eq!(
         fx.request(Method::POST, path, &session, &bad_csrf)
             .await
@@ -399,7 +408,7 @@ async fn repo_settings_validates_inline_and_preserves_statuses() {
     );
 
     let (bob_session, bob_csrf) = fx.login("bob").await;
-    let denied = form(&[("csrf", &bob_csrf), ("visibility", "private")]);
+    let denied = visibility(&bob_csrf, "private");
     assert_eq!(
         fx.request(Method::POST, path, &bob_session, &denied)
             .await
@@ -416,7 +425,7 @@ async fn repo_settings_validates_inline_and_preserves_statuses() {
             .private
     );
 
-    let valid = form(&[("csrf", &csrf), ("visibility", "private")]);
+    let valid = visibility(&csrf, "private");
     let response = fx.request(Method::POST, path, &session, &valid).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(response.headers()[header::LOCATION].to_str().unwrap(), path);

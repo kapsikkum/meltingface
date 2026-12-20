@@ -166,21 +166,6 @@ impl Hub {
         authorize_or_hf(&self.db, actor, repo, action).await
     }
 
-    /// Change who can discover and access a repository. Write permission alone
-    /// does not grant control over visibility.
-    pub async fn set_visibility(
-        &self,
-        actor: &Actor,
-        repo: &Repo,
-        private: bool,
-    ) -> Result<Repo, HfError> {
-        self.authorize(actor, repo, Action::Admin).await?;
-        self.db
-            .update_repo_settings(&repo.id, Some(private), None, None)
-            .await
-            .map_err(db_error)
-    }
-
     /// Create `name` as an organization namespace when it is not claimed yet.
     ///
     /// Reserved route names stay refused here, including for imports.
