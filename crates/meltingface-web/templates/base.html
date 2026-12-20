@@ -6,6 +6,7 @@
 <title>{% block title %}{{ ctx.title }} · meltingface{% endblock %}</title>
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/app.css">
+{% block head %}{% endblock %}
 <script src="/static/htmx.min.js" defer></script>
 </head>
 <body>
@@ -21,7 +22,7 @@
       <a href="/search">Search</a>
       {% if !ctx.actor.is_anonymous() %}
       <a href="/settings/tokens">Tokens</a>
-      {% if ctx.actor.is_admin() %}<a href="/admin/users">Admin</a>{% endif %}
+      {% if ctx.actor.is_admin() %}<a href="/admin">Admin</a>{% endif %}
       {% endif %}
     </nav>
     <div class="site-user">

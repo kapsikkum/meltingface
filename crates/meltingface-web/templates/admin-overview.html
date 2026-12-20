@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% import "partials/ui.html" as ui %}
+{% block title %}Admin: overview · meltingface{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/admin.css">{% endblock %}
+{% block content %}
+{% call ui::admin_nav("overview") %}
+<div class="admin-view admin-overview">
+<div class="page-head">
+  <div>
+    <h1>Overview</h1>
+    <p class="lede">Live totals from the hub database. Storage figures use logical quota accounting and indexed LFS object rows only.</p>
+  </div>
+  <div class="row">
+    <a class="btn" href="/admin/jobs">All jobs</a>
+    <a class="btn btn-primary" href="/admin/mirrors/new">Plan a mirror</a>
+  </div>
+</div>
+
+<section aria-label="Hub contents">
+  <div class="admin-cards">
+    <a class="panel admin-card" href="/admin/users"><span class="admin-card-label">Users</span><span class="admin-card-value">{{ counts.users }}</span><span class="admin-card-note">{{ counts.admins }} admin · {{ counts.disabled_users }} disabled</span></a>
+    <div class="panel admin-card"><span class="admin-card-label">Organizations</span><span class="admin-card-value">{{ counts.orgs }}</span><span class="admin-card-note">Namespace owners</span></div>
+    <a class="panel admin-card" href="/search?kind=model"><span class="admin-card-label">Models</span><span class="admin-card-value">{{ counts.models }}</span><span class="admin-card-note">Repositories</span></a>
+    <a class="panel admin-card" href="/search?kind=dataset"><span class="admin-card-label">Datasets</span><span class="admin-card-value">{{ counts.datasets }}</span><span class="admin-card-note">Repositories</span></a>
+    <a class="panel admin-card" href="/admin/mirrors"><span class="admin-card-label">Mirrors</span><span class="admin-card-value">{{ counts.mirrors }}</span><span class="admin-card-note">{{ counts.mirrors_ready }} ready · {{ counts.mirrors_error }} error</span></a>
+    <a class="panel admin-card" href="/admin/jobs"><span class="admin-card-label">Jobs</span><span class="admin-card-value">{{ counts.jobs_total }}</span><span class="admin-card-note">{{ counts.jobs_queued }} queued · {{ counts.jobs_running }} running</span></a>
+  </div>
+</section>
+
+<div class="cols">
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Queue states</h2>
+      <a href="/admin/jobs">Open jobs</a>
+    </div>
+    <div class="admin-state-grid">
+      <a class="admin-state" href="/admin/jobs?state=queued"><span class="muted">Queued</span><strong>{{ counts.jobs_queued }}</strong></a>
+      <a class="admin-state" href="/admin/jobs?state=running"><span class="muted">Running</span><strong>{{ counts.jobs_running }}</strong></a>
+      <a class="admin-state" href="/admin/jobs?state=done"><span class="muted">Done</span><strong>{{ counts.jobs_done }}</strong></a>
+      <a class="admin-state" href="/admin/jobs?state=failed"><span class="muted">Failed</span><strong>{{ counts.jobs_failed }}</strong></a>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Mirror states</h2>
+      <a href="/admin/mirrors">Manage mirrors</a>
+    </div>
+    <div class="admin-state-grid">
+      <a class="admin-state" href="/admin/mirrors"><span class="muted">Pending</span><strong>{{ counts.mirrors_pending }}</strong></a>
+      <a class="admin-state" href="/admin/mirrors"><span class="muted">Syncing</span><strong>{{ counts.mirrors_syncing }}</strong></a>
+      <a class="admin-state" href="/admin/mirrors"><span class="muted">Ready</span><strong>{{ counts.mirrors_ready }}</strong></a>
+      <a class="admin-state" href="/admin/mirrors"><span class="muted">Error</span><strong>{{ counts.mirrors_error }}</strong></a>
+      <a class="admin-state" href="/admin/mirrors"><span class="muted">Paused</span><strong>{{ counts.mirrors_paused }}</strong></a>
+    </div>
+  </section>
+</div>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Storage accounting</h2>
+    <span class="pill">{{ storage.backend }}</span>
+  </div>
+  <div class="admin-storage-grid">
+    <div class="admin-storage-item">
+      <span class="muted">Logical LFS usage</span>
+      <strong>{{ storage.logical_bytes }}</strong>
+      <p class="muted">Per-namespace deduplicated LFS payload sizes ({{ storage.logical_objects }} namespace-object pairs). The same object counts once in each namespace. Excludes Git data, Xet CAS and physical orphans.</p>
+    </div>
+    <div class="admin-storage-item">
+      <span class="muted">Physical LFS payload (indexed)</span>
+      <strong>{{ storage.physical_bytes }}</strong>
+      <p class="muted">Unique LFS objects recorded in the database ({{ storage.physical_objects }} unique objects). Not total disk usage: excludes Git files, Xet CAS, staging and unreferenced files in the store.</p>
+    </div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Useful links</h2></div>
+  <ul class="admin-links">
+    <li><a href="/admin/users">Users</a></li>
+    <li><a href="/admin/jobs">Jobs</a></li>
+    <li><a href="/admin/jobs?state=failed">Failed jobs</a></li>
+    <li><a href="/admin/mirrors">Mirrors</a></li>
+    <li><a href="/admin/mirrors/new">Plan a mirror</a></li>
+    <li><a href="/admin/watches">Mirror watches</a></li>
+    <li><a href="/search">Search repositories</a></li>
+    <li><a href="/new">New repository</a></li>
+  </ul>
+</section>
+</div>
+{% endblock %}

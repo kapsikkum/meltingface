@@ -1,0 +1,109 @@
+/* Scoped styles for the admin overview and jobs views only. */
+
+.admin-view .admin-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: .75rem;
+  margin-bottom: 1.25rem;
+}
+.admin-view .admin-card {
+  display: flex;
+  flex-direction: column;
+  gap: .15rem;
+  margin: 0;
+  color: var(--text);
+}
+.admin-view a.admin-card:hover {
+  border-color: var(--line-strong);
+  text-decoration: none;
+}
+.admin-view .admin-card-label { color: var(--muted); font-size: .8125rem; }
+.admin-view .admin-card-value {
+  font-size: 1.6rem;
+  font-weight: 600;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+.admin-view .admin-card-note { color: var(--muted); font-size: .8125rem; }
+
+.admin-view .admin-state-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+  gap: .5rem;
+}
+.admin-view .admin-state {
+  display: flex;
+  flex-direction: column;
+  gap: .15rem;
+  padding: .55rem .7rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel-alt);
+  color: var(--text);
+}
+.admin-view a.admin-state:hover {
+  border-color: var(--accent);
+  text-decoration: none;
+}
+.admin-view .admin-state strong { font-size: 1.25rem; font-variant-numeric: tabular-nums; }
+
+.admin-view .admin-storage-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: 1rem;
+}
+.admin-view .admin-storage-item {
+  padding: .75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel-alt);
+}
+.admin-view .admin-storage-item strong {
+  display: block;
+  margin: .15rem 0 .35rem;
+  font-size: 1.35rem;
+  font-variant-numeric: tabular-nums;
+}
+.admin-view .admin-storage-item p { margin: 0; font-size: .8125rem; }
+
+.admin-view .admin-links {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem .75rem;
+}
+.admin-view .admin-links a {
+  display: inline-block;
+  padding: .3rem .55rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel-alt);
+  color: var(--text);
+  font-size: .875rem;
+}
+.admin-view .admin-links a:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.admin-view .admin-job-filters {
+  display: flex;
+  align-items: flex-end;
+  gap: .75rem;
+  flex-wrap: wrap;
+}
+.admin-view .admin-job-filters .field { flex: 1 1 10rem; }
+.admin-view .admin-job-filters .field select { width: 100%; }
+.admin-view .admin-job-table { min-width: 60rem; }
+.admin-view .admin-job-table progress { accent-color: var(--accent); max-width: 100%; }
+.admin-view .admin-job-times { font-size: .8125rem; white-space: nowrap; }
+.admin-view .admin-job-error {
+  display: block;
+  max-width: 22rem;
+  overflow-wrap: anywhere;
+  font-size: .8125rem;
+}
+.admin-view .admin-job-links { white-space: nowrap; }

@@ -4,7 +4,9 @@ mod account;
 mod browse;
 mod cards;
 mod discovery;
+mod jobs;
 mod mirrors;
+mod overview;
 mod repos;
 mod routes;
 mod views;
@@ -204,7 +206,9 @@ async fn dispatch(
         Page::Tokens if !post => account::tokens(&state, ctx).await,
         Page::Tokens => account::create_token(&state, ctx, request).await,
         Page::RevokeToken => account::revoke_token(&state, ctx, request).await,
+        Page::AdminOverview => overview::page(&state, ctx).await,
         Page::AdminUsers => account::admin_users(&state, ctx).await,
+        Page::AdminJobs => jobs::page(&state, ctx, request).await,
         Page::AdminMirrors => mirrors::dashboard(&state, ctx, false).await,
         Page::AdminMirrorStatus => mirrors::dashboard(&state, ctx, true).await,
         Page::AdminMirrorNew => mirrors::new_form(&state, ctx, &request),
@@ -244,7 +248,7 @@ struct Assets;
 fn static_asset(path: &str) -> Response {
     let name = path.strip_prefix("/static/").unwrap_or_default();
     let mime = match name {
-        "app.css" => "text/css; charset=utf-8",
+        "app.css" | "admin.css" => "text/css; charset=utf-8",
         "htmx.min.js" => "text/javascript; charset=utf-8",
         "favicon.svg" => "image/svg+xml",
         _ => return StatusCode::NOT_FOUND.into_response(),
