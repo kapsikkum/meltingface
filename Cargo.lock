@@ -3020,6 +3020,7 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "sqlx",
  "subtle",
  "tempfile",

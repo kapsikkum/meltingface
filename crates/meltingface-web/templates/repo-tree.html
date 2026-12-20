@@ -37,6 +37,7 @@
   <p class="empty">This directory is empty.</p>
   {% else %}
   {% if let Some(parent) = parent %}<p class="up"><a href="{{ parent }}">← Parent directory</a></p>{% endif %}
+  {% if has_lfs %}<p class="up muted small">LFS labels reflect this repository’s index. Open a file to check availability.</p>{% endif %}
   <div class="tbl-wrap">
     <table class="tbl files">
       <thead><tr><th>Name</th><th class="num">Size</th></tr></thead>
@@ -50,6 +51,7 @@
           <span class="file"><span class="ficon ficon-{{ file.kind }}"></span>{{ file.label }}</span>
           {% endif %}
           {% if file.lfs %}<span class="pill pill-lfs">LFS</span>{% endif %}
+          {% if file.lfs_unindexed %}<span class="pill pill-warn">Not indexed</span>{% endif %}
         </td>
         <td class="num muted">{{ file.size }}</td>
       </tr>

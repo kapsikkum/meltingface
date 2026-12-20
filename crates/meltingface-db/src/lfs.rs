@@ -4,6 +4,8 @@
 //! mirrors); `repo_lfs_refs` records which repo references which blob, which
 //! drives download authorization and garbage collection.
 
+use sqlx::{QueryBuilder, Sqlite};
+
 use crate::error::DbError;
 use crate::time::now;
 use crate::Db;
@@ -234,6 +236,38 @@ impl Db {
                 .fetch_optional(self.read_pool())
                 .await?;
         Ok(row.is_some())
+    }
+
+    /// Filter a bounded list of distinct OIDs to those with a durable reference
+    /// or an unexpired upload grant in this repo. Like the single-object read
+    /// claim check, this says nothing about the bytes in the blob store.
+    pub async fn repo_lfs_claims(&self, repo_id: &str, oids: &[&str]) -> Result<Vec<String>> {
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut query = QueryBuilder::<Sqlite>::new("WITH requested(oid) AS (");
+        query.push_values(oids, |mut row, oid| {
+            row.push_bind(*oid);
+        });
+        query
+            .push(
+                ") SELECT oid FROM requested r WHERE EXISTS (
+                    SELECT 1 FROM repo_lfs_refs f WHERE f.repo_id = ",
+            )
+            .push_bind(repo_id)
+            .push(
+                " AND f.oid = r.oid) OR EXISTS (
+                    SELECT 1 FROM lfs_upload_grants g WHERE g.repo_id = ",
+            )
+            .push_bind(repo_id)
+            .push(" AND g.oid = r.oid AND g.expires_at >= ")
+            .push_bind(now())
+            .push(")");
+        Ok(query
+            .build_query_scalar()
+            .fetch_all(self.read_pool())
+            .await?)
     }
 
     /// Repos that reference an oid (download authorization).

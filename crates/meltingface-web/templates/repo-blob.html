@@ -11,8 +11,8 @@
     {% endfor %}
     <span aria-current="page">{{ name }}</span>
   </nav>
-  <span class="muted small">revision <span class="mono">{{ rev }}</span> · {{ size }}{% if lfs %} · <span class="pill pill-lfs">LFS</span>{% endif %}</span>
-  <a class="btn btn-small" href="{{ raw }}">Raw</a>
+  <span class="muted small">revision <span class="mono">{{ rev }}</span> · {{ size }}{% if lfs %} · <span class="pill pill-lfs">LFS</span>{% endif %}{% if let Some(status) = status %} · <span class="pill pill-warn">{{ status }}</span>{% endif %}</span>
+  {% if let Some(raw) = raw %}<a class="btn btn-small" href="{{ raw }}">Raw</a>{% endif %}
 </div>
 
 <section class="panel blob">
@@ -20,7 +20,7 @@
   <pre class="code blob-code">{{ text }}</pre>
   {% else %}
   <p class="empty">{{ empty }}</p>
-  <p><a class="btn btn-small" href="{{ raw }}">Download the file</a></p>
+  {% if let Some(raw) = raw %}<p><a class="btn btn-small" href="{{ raw }}">Download the file</a></p>{% endif %}
   {% endif %}
 </section>
 {% endblock %}
