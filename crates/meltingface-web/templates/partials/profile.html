@@ -1,0 +1,51 @@
+{% macro tabs(p, active) %}
+<nav class="tabs profile-tabs" aria-label="Profile sections" tabindex="0">
+  <a href="{{ p.overview_url }}"{% if active == "overview" %} aria-current="page"{% endif %}>Overview</a>
+  <a href="{{ p.repos_url }}"{% if active == "repositories" %} aria-current="page"{% endif %}>Repositories</a>
+  {% if p.is_user %}
+  <a href="{{ p.followers_url }}"{% if active == "followers" %} aria-current="page"{% endif %}>Followers <span class="profile-tab-count">{{ p.followers_count }}</span></a>
+  <a href="{{ p.following_url }}"{% if active == "following" %} aria-current="page"{% endif %}>Following <span class="profile-tab-count">{{ p.following_count }}</span></a>
+  {% endif %}
+</nav>
+{% endmacro %}
+
+{% macro side(p, ctx) %}
+<aside class="profile-side" aria-label="Profile details">
+  <section class="panel profile-card">
+    <div class="profile-identity">
+      <span class="avatar" aria-hidden="true">{{ p.badge }}</span>
+      <div class="profile-identity-text">
+        <h1>{{ p.display_name }}</h1>
+        {% if p.has_display_name %}<p class="profile-handle">@{{ p.name }}</p>{% endif %}
+        <p class="profile-meta">{{ p.label }} · joined {{ p.joined }}</p>
+      </div>
+    </div>
+    {% if let Some(bio) = p.bio %}<p class="profile-bio">{{ bio }}</p>{% endif %}
+    {% if p.website.is_some() || p.location.is_some() %}
+    <dl class="kv profile-details">
+      {% if let Some(website) = p.website %}
+      <dt>Website</dt><dd><a href="{{ website }}" rel="nofollow noopener noreferrer">{{ website }}</a></dd>
+      {% endif %}
+      {% if let Some(location) = p.location %}<dt>Location</dt><dd>{{ location }}</dd>{% endif %}
+    </dl>
+    {% endif %}
+    {% if p.is_user %}
+    <ul class="profile-follow-counts">
+      <li><a href="{{ p.followers_url }}"><strong>{{ p.followers_count }}</strong> followers</a></li>
+      <li><a href="{{ p.following_url }}"><strong>{{ p.following_count }}</strong> following</a></li>
+    </ul>
+    <div class="profile-controls">
+      {% if p.can_edit %}<a class="btn btn-small" href="{{ p.edit_url }}">Edit profile</a>{% endif %}
+      {% if p.can_follow %}
+      <form class="inline" method="post" action="{% if p.following %}{{ p.unfollow_url }}{% else %}{{ p.follow_url }}{% endif %}">
+        <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+        {% if p.following %}<button class="btn btn-small" type="submit">Unfollow</button>{% else %}<button class="btn btn-primary btn-small" type="submit">Follow</button>{% endif %}
+      </form>
+      {% else if p.is_user && !p.can_edit && ctx.actor.is_anonymous() %}
+      <a class="btn btn-small" href="/login">Sign in to follow</a>
+      {% endif %}
+    </div>
+    {% endif %}
+  </section>
+</aside>
+{% endmacro %}

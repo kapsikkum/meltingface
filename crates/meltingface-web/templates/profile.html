@@ -1,28 +1,47 @@
 {% extends "base.html" %}
 {% import "partials/ui.html" as ui %}
-{% block title %}{{ name }} · meltingface{% endblock %}
+{% import "partials/profile.html" as profile %}
+{% block title %}{{ p.display_name }} · meltingface{% endblock %}
 {% block content %}
-<div class="profile-head">
-  <span class="avatar" aria-hidden="true">{{ badge }}</span>
-  <div>
-    <h1>{{ name }}</h1>
-    <p class="muted">{{ label }} · joined {{ since }}</p>
+{% call profile::tabs(p, "overview") %}
+<div class="cols profile-layout">
+  <div class="profile-main">
+    <section class="panel readme profile-overview">
+      {% if p.overview_html.is_empty() %}
+      <p class="empty">{% if p.can_edit %}No overview yet. <a href="{{ p.edit_url }}">Edit profile</a> to add one.{% else %}No overview yet.{% endif %}</p>
+      {% else %}
+      {{ p.overview_html|safe }}
+      {% endif %}
+    </section>
+
+    <section class="panel profile-section" aria-labelledby="profile-models">
+      <div class="panel-head">
+        <h2 id="profile-models">Models <span class="profile-count">{{ models_count }}</span></h2>
+        {% if models_count > 0 %}<a href="/search?q={{ p.name|urlencode }}&amp;kind=model">Browse all models</a>{% endif %}
+      </div>
+      {% if models.is_empty() %}
+      <p class="empty">No visible models.</p>
+      {% else %}
+      <div class="profile-card-grid">
+        {% for row in models %}{% call ui::repo_card(row) %}{% endfor %}
+      </div>
+      {% endif %}
+    </section>
+
+    <section class="panel profile-section" aria-labelledby="profile-datasets">
+      <div class="panel-head">
+        <h2 id="profile-datasets">Datasets <span class="profile-count">{{ datasets_count }}</span></h2>
+        {% if datasets_count > 0 %}<a href="/search?q={{ p.name|urlencode }}&amp;kind=dataset">Browse all datasets</a>{% endif %}
+      </div>
+      {% if datasets.is_empty() %}
+      <p class="empty">No visible datasets.</p>
+      {% else %}
+      <div class="profile-card-grid">
+        {% for row in datasets %}{% call ui::repo_card(row) %}{% endfor %}
+      </div>
+      {% endif %}
+    </section>
   </div>
+  {% call profile::side(p, ctx) %}
 </div>
-
-<section class="panel">
-  <div class="panel-head">
-    <h2>Repositories</h2>
-    <a href="/search?q={{ name|urlencode }}">Search</a>
-  </div>
-  {% if repos.is_empty() %}
-  <p class="empty">This {{ label|lowercase }} has no repositories visible to you.</p>
-  {% else %}
-  <div class="repo-list">
-    {% for row in repos %}{% call ui::repo_card(row) %}{% endfor %}
-  </div>
-  {% endif %}
-</section>
-
-{% call ui::pager_nav(pager) %}
 {% endblock %}

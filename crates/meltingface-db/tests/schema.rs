@@ -51,6 +51,7 @@ async fn migrations_apply_and_tables_exist() {
         "org_members",
         "namespaces",
         "tokens",
+        "follows",
         "repos",
         "repo_collaborators",
         "lfs_objects",

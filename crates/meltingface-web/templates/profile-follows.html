@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% import "partials/ui.html" as ui %}
+{% import "partials/profile.html" as profile %}
+{% block title %}{{ heading }} · {{ p.name }} · meltingface{% endblock %}
+{% block content %}
+{% if followers %}{% call profile::tabs(p, "followers") %}{% else %}{% call profile::tabs(p, "following") %}{% endif %}
+<div class="cols profile-layout">
+  <div class="profile-main">
+    <section class="panel">
+      <div class="panel-head">
+        <h2>{{ heading }}</h2>
+        <span class="muted">{{ total }} total</span>
+      </div>
+      {% if rows.is_empty() %}
+      <p class="empty">{{ empty }}</p>
+      {% else %}
+      <ul class="profile-user-list">
+        {% for row in rows %}
+        <li class="profile-user-row">
+          <span class="avatar avatar-small" aria-hidden="true">{{ row.badge }}</span>
+          <div class="profile-user-text">
+            <a class="profile-user-link" href="{{ row.url }}">{% if row.has_display_name %}{{ row.display_name }} <span class="muted">@{{ row.name }}</span>{% else %}{{ row.name }}{% endif %}</a>
+            {% if let Some(bio) = row.bio %}<p class="muted small profile-user-bio">{{ bio }}</p>{% endif %}
+          </div>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+    {% call ui::pager_nav(pager) %}
+  </div>
+  {% call profile::side(p, ctx) %}
+</div>
+{% endblock %}

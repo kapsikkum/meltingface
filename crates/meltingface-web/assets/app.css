@@ -656,3 +656,70 @@ a.file:hover { color: var(--accent); }
 .error-page h1 { font-size: 1.3rem; font-weight: 500; }
 
 .pager { display: flex; align-items: center; gap: .75rem; margin: 1rem 0 2rem; }
+
+/* Profile pages */
+
+.profile-main, .profile-side { min-width: 0; }
+.profile-side { order: 0; }
+@media (max-width: 899px) {
+  .profile-side { order: -1; }
+}
+.profile-tab-count, .profile-count {
+  display: inline-block;
+  padding: 0 .4rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-alt);
+  color: var(--muted);
+  font-size: .75rem;
+  font-weight: 500;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  vertical-align: middle;
+}
+.panel-head h2 .profile-count { margin-left: .2rem; }
+.profile-identity { display: flex; align-items: center; gap: .9rem; }
+.profile-identity-text { min-width: 0; }
+.profile-identity h1 { margin: 0 0 .15rem; font-size: 1.3rem; overflow-wrap: anywhere; }
+.profile-handle { margin: 0; color: var(--muted); font-size: .875rem; overflow-wrap: anywhere; }
+.profile-meta { margin: .15rem 0 0; color: var(--muted); font-size: .8125rem; }
+.profile-bio { margin: .9rem 0 0; white-space: pre-line; overflow-wrap: anywhere; }
+.profile-details { margin: .9rem 0 0; }
+.profile-follow-counts {
+  list-style: none;
+  margin: .9rem 0 0;
+  padding: .75rem 0 0;
+  border-top: 1px solid var(--line);
+  display: flex;
+  gap: .5rem 1rem;
+  flex-wrap: wrap;
+  font-size: .875rem;
+}
+.profile-follow-counts a { color: var(--muted); }
+.profile-follow-counts a:hover { color: var(--accent); }
+.profile-follow-counts strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.profile-controls { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; margin-top: .9rem; }
+.profile-card-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .75rem;
+}
+@media (min-width: 720px) {
+  .profile-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.profile-card-grid .repo-card { min-width: 0; }
+.profile-user-list { list-style: none; margin: 0; padding: 0; }
+.profile-user-row {
+  display: flex;
+  align-items: flex-start;
+  gap: .75rem;
+  padding: .75rem 0;
+  border-bottom: 1px solid var(--line);
+}
+.profile-user-row:last-child { border-bottom: 0; }
+.avatar-small { width: 2.25rem; height: 2.25rem; font-size: .8125rem; }
+.profile-user-text { min-width: 0; }
+.profile-user-link { font-weight: 600; overflow-wrap: anywhere; }
+.profile-user-bio { margin: .2rem 0 0; overflow-wrap: anywhere; }
+.profile-edit { max-width: 42rem; }
+.profile-readme-input { min-height: 16rem; font-family: var(--mono); font-size: .875rem; }

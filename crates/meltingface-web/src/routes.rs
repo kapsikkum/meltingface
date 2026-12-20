@@ -24,9 +24,21 @@ pub(crate) enum Page {
     AdminMirrorEnqueue,
     AdminMirrorRetry,
     AdminWatches,
-    Profile(String),
+    Profile(String, ProfileTab),
+    ProfileSettings,
+    Follow(String),
+    Unfollow(String),
     Static,
     Repo(RepoType, RepoId, RepoPage),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileTab {
+    Overview,
+    Repositories,
+    Followers,
+    Following,
+    Edit,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -49,11 +61,18 @@ pub(crate) fn page(method: &Method, path: &str) -> Option<Page> {
             | Page::AdminMirrorPreview
             | Page::AdminMirrorSelect
             | Page::AdminMirrorEnqueue
-            | Page::AdminMirrorRetry,
+            | Page::AdminMirrorRetry
+            | Page::Follow(_)
+            | Page::Unfollow(_),
             &Method::POST,
         )
         | (
-            Page::Login | Page::New | Page::Tokens | Page::Repo(_, _, RepoPage::Settings),
+            Page::Login
+            | Page::New
+            | Page::Tokens
+            | Page::Repo(_, _, RepoPage::Settings)
+            | Page::Profile(_, ProfileTab::Edit)
+            | Page::ProfileSettings,
             &Method::POST,
         ) => Some(page),
         (Page::AdminWatches, &Method::POST) => Some(page),
@@ -63,7 +82,9 @@ pub(crate) fn page(method: &Method, path: &str) -> Option<Page> {
             | Page::AdminMirrorPreview
             | Page::AdminMirrorSelect
             | Page::AdminMirrorEnqueue
-            | Page::AdminMirrorRetry,
+            | Page::AdminMirrorRetry
+            | Page::Follow(_)
+            | Page::Unfollow(_),
             _,
         ) => None,
         (_, &Method::GET | &Method::HEAD) => Some(page),
@@ -80,6 +101,7 @@ fn parse(path: &str) -> Option<Page> {
         ["login"] => Page::Login,
         ["logout"] => Page::Logout,
         ["settings", "tokens"] | ["settings"] => Page::Tokens,
+        ["settings", "profile"] => Page::ProfileSettings,
         ["settings", "tokens", "revoke"] => Page::RevokeToken,
         ["new"] => Page::New,
         ["admin"] | ["admin", "users"] => Page::AdminUsers,
@@ -92,7 +114,25 @@ fn parse(path: &str) -> Option<Page> {
         ["admin", "mirrors", "retry"] => Page::AdminMirrorRetry,
         ["admin", "watches"] => Page::AdminWatches,
         ["users" | "organizations", name] if !name.is_empty() => {
-            Page::Profile(percent_decode(name))
+            Page::Profile(percent_decode(name), ProfileTab::Overview)
+        }
+        ["users" | "organizations", name, "repositories"] if !name.is_empty() => {
+            Page::Profile(percent_decode(name), ProfileTab::Repositories)
+        }
+        ["users" | "organizations", name, "followers"] if !name.is_empty() => {
+            Page::Profile(percent_decode(name), ProfileTab::Followers)
+        }
+        ["users" | "organizations", name, "following"] if !name.is_empty() => {
+            Page::Profile(percent_decode(name), ProfileTab::Following)
+        }
+        ["users", name, "edit"] if !name.is_empty() => {
+            Page::Profile(percent_decode(name), ProfileTab::Edit)
+        }
+        ["users", name, "follow"] if !name.is_empty() => {
+            Page::Follow(percent_decode(name))
+        }
+        ["users", name, "unfollow"] if !name.is_empty() => {
+            Page::Unfollow(percent_decode(name))
         }
         ["static", _] => Page::Static,
         ["repos", kind, rest @ ..] => repo(RepoType::parse(kind)?, rest, true)?,

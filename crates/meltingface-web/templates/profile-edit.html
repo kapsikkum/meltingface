@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Edit profile · meltingface{% endblock %}
+{% block content %}
+<div class="narrow profile-edit">
+  <h1>Edit profile</h1>
+  <p class="lede">Shown on your profile at <a href="{{ p.overview_url }}">{{ p.overview_url }}</a>.</p>
+  {% if let Some(error) = error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+  <form class="stack" method="post" action="{{ p.edit_url }}">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <label class="field">
+      <span>Display name</span>
+      <input type="text" name="display_name" value="{{ form.display_name }}" maxlength="80" autocomplete="name" placeholder="{{ p.name }}">
+    </label>
+    <label class="field">
+      <span>Bio</span>
+      <textarea name="bio" rows="4" maxlength="500">{{ form.bio }}</textarea>
+    </label>
+    <label class="field">
+      <span>Website (optional)</span>
+      <input type="text" name="website" value="{{ form.website }}" maxlength="300" inputmode="url" placeholder="https://example.com">
+    </label>
+    <label class="field">
+      <span>Location (optional)</span>
+      <input type="text" name="location" value="{{ form.location }}" maxlength="100" autocomplete="address-level2">
+    </label>
+    <label class="field">
+      <span>Profile README (Markdown)</span>
+      <textarea class="profile-readme-input" name="readme" rows="14" maxlength="8000" spellcheck="false">{{ form.readme }}</textarea>
+    </label>
+    <p class="muted small">Markdown is rendered and sanitized. Raw HTML is not displayed.</p>
+    <div class="row">
+      <button class="btn btn-primary" type="submit">Save profile</button>
+      <a class="btn" href="{{ p.overview_url }}">Cancel</a>
+    </div>
+  </form>
+</div>
+{% endblock %}

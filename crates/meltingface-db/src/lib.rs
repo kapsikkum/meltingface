@@ -19,6 +19,7 @@ use sqlx::{Connection, SqlitePool};
 mod audit;
 mod collaborators;
 mod error;
+mod follows;
 mod jobs;
 mod lfs;
 mod mirrors;

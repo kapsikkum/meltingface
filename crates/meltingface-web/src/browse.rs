@@ -15,16 +15,16 @@ use crate::WebState;
 pub(crate) const PER_PAGE: usize = 30;
 
 pub(crate) struct RepoRow {
-    url: String,
-    name: String,
-    owner: Option<String>,
-    kind: String,
-    description: Option<String>,
-    badges: Vec<String>,
-    updated: String,
-    private: bool,
-    gated: bool,
-    disabled: bool,
+    pub(crate) url: String,
+    pub(crate) name: String,
+    pub(crate) owner: Option<String>,
+    pub(crate) kind: String,
+    pub(crate) description: Option<String>,
+    pub(crate) badges: Vec<String>,
+    pub(crate) updated: String,
+    pub(crate) private: bool,
+    pub(crate) gated: bool,
+    pub(crate) disabled: bool,
 }
 
 impl From<Repo> for RepoRow {
@@ -72,7 +72,7 @@ fn viewer(ctx: &Context) -> RepoViewer {
     })
 }
 
-async fn listings(
+pub(crate) async fn listings(
     state: &WebState,
     ctx: &Context,
     filter: RepoFilter,
@@ -253,71 +253,6 @@ pub(crate) async fn search(
 pub(crate) struct PageQuery {
     #[serde(default)]
     pub page: u32,
-}
-
-#[derive(Template)]
-#[template(path = "profile.html")]
-struct Profile {
-    ctx: Context,
-    name: String,
-    badge: String,
-    label: &'static str,
-    since: String,
-    repos: Vec<RepoRow>,
-    pager: Pager,
-}
-
-pub(crate) async fn profile(
-    state: &WebState,
-    ctx: Context,
-    name: &str,
-    request: Request,
-) -> Result<Response, WebError> {
-    let namespace = state
-        .app
-        .hub
-        .db
-        .resolve_namespace(name)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(WebError::not_found)?;
-    let page = query::<PageQuery>(&request)?.page.clamp(1, 10_000);
-    let mut repos = listings(
-        state,
-        &ctx,
-        RepoFilter {
-            author: Some(namespace.name.clone()),
-            sort: RepoSort::LastModified,
-            limit: PER_PAGE as i64 + 1,
-            offset: (i64::from(page) - 1) * PER_PAGE as i64,
-            ..RepoFilter::default()
-        },
-    )
-    .await?;
-    let pager = Pager::new(
-        &format!("/users/{}", segment(&namespace.name)),
-        page,
-        repos.len() > PER_PAGE,
-    );
-    repos.truncate(PER_PAGE);
-    render(Profile {
-        ctx: ctx.titled(&namespace.name),
-        badge: namespace
-            .name
-            .chars()
-            .take(2)
-            .flat_map(char::to_uppercase)
-            .collect(),
-        label: if namespace.is_org() {
-            "Organization"
-        } else {
-            "User"
-        },
-        since: date(namespace.created_at),
-        name: namespace.name,
-        repos,
-        pager,
-    })
 }
 
 pub(crate) struct Pager {
