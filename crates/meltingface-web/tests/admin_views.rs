@@ -83,9 +83,7 @@ impl Fixture {
         let session = cookie(&page);
         let csrf = hidden(&text(page).await, "csrf");
         let form = format!("csrf={csrf}&username={username}&password=test-password");
-        let response = self
-            .request(Method::POST, "/login", &session, &form)
-            .await;
+        let response = self.request(Method::POST, "/login", &session, &form).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         cookie(&response)
     }
@@ -304,14 +302,34 @@ async fn admin_overview_and_jobs_require_admin_and_share_navigation() {
     let admin = fx.login("admin-user").await;
     let member = fx.login("normal-user").await;
 
+    for (method, path) in [
+        (Method::GET, "/admin"),
+        (Method::GET, "/admin/jobs?state=bogus"),
+        (Method::GET, "/admin/users"),
+        (Method::GET, "/admin/mirrors"),
+        (Method::GET, "/admin/mirrors/status"),
+        (Method::GET, "/admin/mirrors/new"),
+        (Method::GET, "/admin/watches"),
+        (Method::HEAD, "/admin"),
+        (Method::HEAD, "/admin/jobs/"),
+        (Method::POST, "/admin/watches"),
+        (Method::POST, "/admin/mirrors/preview"),
+        (Method::POST, "/admin/mirrors/select"),
+        (Method::POST, "/admin/mirrors/enqueue"),
+        (Method::POST, "/admin/mirrors/retry"),
+    ] {
+        for cookie in ["", member.as_str()] {
+            let response = fx.request(method.clone(), path, cookie, "").await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        }
+    }
     for path in ["/admin", "/admin/jobs"] {
-        assert_eq!(fx.get(path, "").await.status(), StatusCode::FORBIDDEN);
-        assert_eq!(
-            fx.get(path, &member).await.status(),
-            StatusCode::FORBIDDEN
-        );
         let response = fx.get(path, &admin).await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
         let body = text(response).await;
         for href in [
             "/admin",
@@ -334,6 +352,23 @@ async fn admin_overview_and_jobs_require_admin_and_share_navigation() {
     let css = text(css).await;
     assert!(css.contains(".admin-view"));
     assert!(css.contains(".admin-job-table"));
+    let script = fx.get("/static/header.js", "").await;
+    assert_eq!(script.status(), StatusCode::OK);
+    assert_eq!(
+        script.headers()[header::CONTENT_TYPE],
+        "text/javascript; charset=utf-8"
+    );
+    let home = text(fx.get("/", &admin).await).await;
+    assert!(home.contains("class=\"head-menu-item\" href=\"/admin\">Admin</a>"));
+    assert!(home.contains("href=\"/users/admin-user\">Profile</a>"));
+    assert!(home.contains("href=\"/settings/tokens\">Tokens</a>"));
+    assert_eq!(
+        fx.get("/users/admin-user", &admin).await.status(),
+        StatusCode::OK
+    );
+    assert!(!text(fx.get("/", &member).await)
+        .await
+        .contains(">Admin</a>"));
 
     let overview = text(fx.get("/admin", &admin).await).await;
     assert!(overview.contains("<a href=\"/admin\" aria-current=\"page\">Overview</a>"));
@@ -341,6 +376,13 @@ async fn admin_overview_and_jobs_require_admin_and_share_navigation() {
     assert!(jobs.contains("<a href=\"/admin/jobs\" aria-current=\"page\">Jobs</a>"));
     assert!(jobs.contains("No jobs have been queued yet."));
     assert!(!jobs.contains("No jobs match"));
+
+    let account = fx.hub.db.user_by_name("admin-user").await.unwrap().unwrap();
+    fx.hub.db.set_user_disabled(account.id, true).await.unwrap();
+    assert_eq!(
+        fx.get("/admin/jobs", &admin).await.status(),
+        StatusCode::FORBIDDEN
+    );
 }
 
 #[tokio::test]
@@ -389,11 +431,13 @@ async fn overview_reports_real_counters_and_explicit_storage_accounting() {
     assert!(body.contains("Logical LFS usage"));
     assert!(body.contains("<strong>11 B</strong>"));
     assert!(body.contains("(3 namespace-object pairs)"));
-    assert!(body.contains("Physical LFS payload (indexed)"));
+    assert!(body.contains("Reserved LFS quota"));
+    assert!(body.contains("Indexed LFS payload"));
     assert!(body.contains("<strong>8 B</strong>"));
     assert!(body.contains("(2 unique objects)"));
     assert!(body.contains("Local filesystem LFS store"));
-    assert!(body.contains("Not total disk usage"));
+    assert!(body.contains("not measured storage usage"));
+    assert!(!body.contains("Physical LFS"));
 
     for href in [
         "/admin/users",
@@ -443,11 +487,12 @@ async fn jobs_queue_filters_paginates_redacts_and_stays_read_only() {
     assert!(failed.contains("<option value=\"failed\" selected>Failed</option>"));
     assert!(failed.contains("<strong class=\"mono\">#1</strong>"));
     assert!(failed.contains("5/5"));
-    assert!(failed.contains("<progress aria-label=\"Job 1 byte progress\" value=\"3\" max=\"10\"></progress>"));
+    assert!(failed.contains(
+        "<progress aria-label=\"Job 1 byte progress\" value=\"3\" max=\"10\"></progress>"
+    ));
     assert!(failed.contains("1/2 objects · 3 B / 10 B"));
     assert!(failed.contains("2023-11-14 22:13:20 UTC"));
-    assert!(failed.contains("Upstream request failed."));
-    assert!(failed.contains("Git sync failed. See server logs for details."));
+    assert!(failed.contains("Error recorded; details hidden."));
     assert!(failed.contains("href=\"/admin-user/model-one\">admin-user/model-one</a>"));
     assert!(failed.contains("href=\"/admin/mirrors\">Mirror controls</a>"));
     for secret in [
@@ -480,6 +525,15 @@ async fn jobs_queue_filters_paginates_redacts_and_stays_read_only() {
     .await;
     assert_eq!(combined.matches("class=\"admin-job-row\"").count(), 3);
     assert!(combined.contains("3 matching"));
+
+    let empty_page = text(
+        fx.get("/admin/jobs?state=failed&kind=mirror_sync&page=2", &admin)
+            .await,
+    )
+    .await;
+    assert!(empty_page.contains("No jobs on this page."));
+    assert!(empty_page.contains("3 matching"));
+    assert!(empty_page.contains("state=failed&#38;kind=mirror_sync\">Go to the first page"));
 
     let queued = text(fx.get("/admin/jobs?state=queued", &admin).await).await;
     assert_eq!(queued.matches("class=\"admin-job-row\"").count(), 9);
@@ -523,4 +577,96 @@ async fn jobs_queue_filters_paginates_redacts_and_stays_read_only() {
             .as_deref(),
         Some(RAW_ERROR)
     );
+}
+
+#[tokio::test]
+async fn jobs_escape_stored_fields_and_filter_links_round_trip() {
+    let fx = Fixture::start().await;
+    let admin = fx.login("admin-user").await;
+    const KIND: &str = "<audit> \"quoted\" & more";
+    const FILTER: &str = "kind=%3Caudit%3E%20%22quoted%22%20%26%20more";
+    for _ in 0..26 {
+        let job = fx.hub.db.enqueue_job(KIND, "{}", None, None).await.unwrap();
+        sqlx::query("UPDATE jobs SET progress = ?, error = ? WHERE id = ?")
+            .bind(r#"{"bytes_done":0,"bytes_total":0,"current":"fixture-private-marker"}"#)
+            .bind("429 is merely part of fixture-private-error")
+            .bind(job.id)
+            .execute(fx.hub.db.write_pool())
+            .await
+            .unwrap();
+    }
+
+    let uri = format!("/admin/jobs?state=queued&{FILTER}");
+    let page = text(fx.get(&uri, &admin).await).await;
+    assert_eq!(page.matches("class=\"admin-job-row\"").count(), 25);
+    assert!(page.contains("&#60;audit&#62; &#34;quoted&#34; &#38; more"));
+    assert!(!page.contains(KIND));
+    assert!(!page.contains("fixture-private"));
+    assert!(!page.contains("rate limit"));
+    assert!(page.contains("Error recorded; details hidden."));
+    assert!(page.contains("0 B / 0 B"));
+    assert!(!page.contains("0/0 objects"));
+    assert!(!page.contains("<progress"));
+
+    let escaped_prefix = format!("/admin/jobs?state=queued&#38;{FILTER}&#38;page=");
+    assert!(page.contains(&format!("href=\"{escaped_prefix}2\" rel=\"next\"")));
+    let second = text(fx.get(&format!("{uri}&page=2"), &admin).await).await;
+    assert_eq!(second.matches("class=\"admin-job-row\"").count(), 1);
+    assert!(second.contains("26–26 of 26"));
+    assert!(second.contains(&format!("href=\"{escaped_prefix}1\" rel=\"prev\"")));
+}
+
+#[tokio::test]
+async fn jobs_link_to_canonical_repository_cards_and_handle_missing_mirrors() {
+    let fx = Fixture::start().await;
+    let admin = fx.login("admin-user").await;
+    for (kind, name, url) in [
+        (RepoType::Model, "admin-user/refs", "/admin-user/%72efs"),
+        (
+            RepoType::Dataset,
+            "admin-user/tree",
+            "/datasets/admin-user/%74ree",
+        ),
+        (RepoType::Model, "admin", "/repos/model/admin"),
+    ] {
+        let repo = fx
+            .hub
+            .create_repo(None, kind, &RepoId::parse(name).unwrap(), false, "main")
+            .await
+            .unwrap();
+        let mirror = fx
+            .hub
+            .db
+            .create_mirror(&NewMirror::new(
+                &repo.id,
+                "https://huggingface.co",
+                "remote/model",
+                kind,
+            ))
+            .await
+            .unwrap();
+        fx.hub
+            .db
+            .enqueue_job(mirror::JOB_KIND, "{}", Some(mirror.id), None)
+            .await
+            .unwrap();
+        assert_eq!(fx.get(url, &admin).await.status(), StatusCode::OK, "{url}");
+    }
+    fx.hub
+        .db
+        .enqueue_job("missing_mirror", "{}", Some(99_999), None)
+        .await
+        .unwrap();
+    let page = text(fx.get("/admin/jobs?kind=mirror_sync", &admin).await).await;
+    for url in [
+        "/admin-user/%72efs",
+        "/datasets/admin-user/%74ree",
+        "/repos/model/admin",
+    ] {
+        assert!(page.contains(&format!("href=\"{url}\"")), "{url}");
+    }
+    let orphan = text(fx.get("/admin/jobs?kind=missing_mirror", &admin).await).await;
+    assert_eq!(orphan.matches("class=\"admin-job-row\"").count(), 1);
+    assert!(!orphan.contains("Mirror controls"));
+    assert!(orphan.contains("Not reported"));
 }

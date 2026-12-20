@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="/static/app.css">
 {% block head %}{% endblock %}
 <script src="/static/htmx.min.js" defer></script>
+<script src="/static/header.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -19,24 +20,42 @@
     </a>
     <nav class="site-nav" aria-label="Main">
       <a href="/">Repositories</a>
+      <a href="/search?kind=model">Models</a>
+      <a href="/search?kind=dataset">Datasets</a>
       <a href="/search">Search</a>
-      {% if !ctx.actor.is_anonymous() %}
-      <a href="/settings/tokens">Tokens</a>
-      {% if ctx.actor.is_admin() %}<a href="/admin">Admin</a>{% endif %}
-      {% endif %}
     </nav>
     <div class="site-user">
       {% if let Some(name) = ctx.actor.name() %}
-      <a class="site-new" href="/new" aria-label="New repository" title="New repository">
-        <svg class="site-new-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/></svg>
-      </a>
-      <a class="who" href="/users/{{ name }}">{{ name }}</a>
-      <form class="inline" method="post" action="/logout">
-        <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-        <button class="link-btn" type="submit">Sign out</button>
-      </form>
+      <details class="head-menu" name="site-header-actions">
+        <summary class="head-plus" aria-label="Create" title="Create">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/></svg>
+        </summary>
+        <div class="head-menu-panel">
+          <a class="head-menu-item" href="/new">New repository</a>
+          {% if ctx.actor.is_admin() %}<a class="head-menu-item" href="/admin/mirrors/new">Plan mirror</a>{% endif %}
+        </div>
+      </details>
+      <details class="head-menu" name="site-header-actions">
+        <summary class="head-account" aria-label="Account menu for {{ name }}" title="{{ name }}">
+          <span class="avatar" aria-hidden="true">{{ name.chars().next().unwrap_or('?') }}</span>
+        </summary>
+        <div class="head-menu-panel">
+          <div class="head-menu-id">
+            <span class="avatar" aria-hidden="true">{{ name.chars().next().unwrap_or('?') }}</span>
+            <span class="head-menu-name">{{ name }}</span>
+          </div>
+          <a class="head-menu-item" href="/users/{{ name }}">Profile</a>
+          <a class="head-menu-item" href="/settings/tokens">Tokens</a>
+          {% if ctx.actor.is_admin() %}<a class="head-menu-item" href="/admin">Admin</a>{% endif %}
+          <div class="head-menu-rule" role="separator"></div>
+          <form class="head-menu-form" method="post" action="/logout">
+            <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+            <button class="head-menu-item head-menu-button" type="submit">Sign out</button>
+          </form>
+        </div>
+      </details>
       {% else %}
-      <a class="btn btn-small" href="/login">Sign in</a>
+      <a class="btn btn-small btn-primary" href="/login">Sign in</a>
       {% endif %}
     </div>
   </div>

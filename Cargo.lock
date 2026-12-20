@@ -3030,6 +3030,7 @@ dependencies = [
  "tower-sessions",
  "tower-sessions-sqlx-store",
  "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]

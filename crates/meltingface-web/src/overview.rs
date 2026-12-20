@@ -68,8 +68,9 @@ impl From<AdminCounts> for CountsView {
 struct StorageView {
     logical_bytes: String,
     logical_objects: i64,
-    physical_bytes: String,
-    physical_objects: i64,
+    reserved_bytes: String,
+    indexed_bytes: String,
+    indexed_objects: i64,
     backend: &'static str,
 }
 
@@ -78,8 +79,9 @@ impl StorageView {
         Self {
             logical_bytes: size(storage.logical_lfs_bytes.max(0) as u64),
             logical_objects: storage.logical_lfs_objects,
-            physical_bytes: size(storage.indexed_lfs_bytes.max(0) as u64),
-            physical_objects: storage.indexed_lfs_objects,
+            reserved_bytes: size(storage.reserved_lfs_bytes.max(0) as u64),
+            indexed_bytes: size(storage.indexed_lfs_bytes.max(0) as u64),
+            indexed_objects: storage.indexed_lfs_objects,
             backend: if s3 {
                 "S3-compatible LFS store"
             } else {
@@ -92,8 +94,8 @@ impl StorageView {
 pub(crate) async fn page(state: &WebState, ctx: Context) -> Result<Response, WebError> {
     ctx.require_admin()?;
     let hub = &state.app.hub;
-    let (counts, storage) = tokio::try_join!(hub.db.admin_counts(), hub.db.admin_storage())
-        .map_err(db_error)?;
+    let (counts, storage) =
+        tokio::try_join!(hub.db.admin_counts(), hub.db.admin_storage()).map_err(db_error)?;
     render(Overview {
         ctx: ctx.titled("Admin: Overview"),
         counts: counts.into(),

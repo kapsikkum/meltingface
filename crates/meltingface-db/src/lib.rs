@@ -32,7 +32,7 @@ mod time;
 mod tokens;
 mod users;
 
-pub use admin::{AdminCounts, AdminJobRow, AdminStorage};
+pub use admin::{AdminCounts, AdminJobRow, AdminStorage, ADMIN_JOB_KIND_MAX_BYTES};
 pub use audit::AuditEntry;
 pub use collaborators::Collaborator;
 pub use error::{DbError, Result};

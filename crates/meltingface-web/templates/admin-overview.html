@@ -65,12 +65,17 @@
     <div class="admin-storage-item">
       <span class="muted">Logical LFS usage</span>
       <strong>{{ storage.logical_bytes }}</strong>
-      <p class="muted">Per-namespace deduplicated LFS payload sizes ({{ storage.logical_objects }} namespace-object pairs). The same object counts once in each namespace. Excludes Git data, Xet CAS and physical orphans.</p>
+      <p class="muted">Referenced LFS payload sizes ({{ storage.logical_objects }} namespace-object pairs). The same object counts once in each namespace.</p>
     </div>
     <div class="admin-storage-item">
-      <span class="muted">Physical LFS payload (indexed)</span>
-      <strong>{{ storage.physical_bytes }}</strong>
-      <p class="muted">Unique LFS objects recorded in the database ({{ storage.physical_objects }} unique objects). Not total disk usage: excludes Git files, Xet CAS, staging and unreferenced files in the store.</p>
+      <span class="muted">Reserved LFS quota</span>
+      <strong>{{ storage.reserved_bytes }}</strong>
+      <p class="muted">Additional bytes held by live grants or reservations, after per-namespace deduplication. Not part of referenced usage.</p>
+    </div>
+    <div class="admin-storage-item">
+      <span class="muted">Indexed LFS payload</span>
+      <strong>{{ storage.indexed_bytes }}</strong>
+      <p class="muted">Sizes from the database index ({{ storage.indexed_objects }} unique objects), not measured storage usage. Does not include Git data, Xet CAS, staging or objects missing from the index.</p>
     </div>
   </div>
 </section>
