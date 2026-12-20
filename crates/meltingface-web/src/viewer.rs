@@ -1,12 +1,12 @@
 //! Bounded, read-only Parquet dataset previews.
 //!
 //! The viewer only reads paths that exist in a resolved Git tree at a pinned
-//! commit, and LFS content through the configured [`BlobStore`] using bounded
+//! commit, and LFS content through the configured [`meltingface_store::BlobStore`] using bounded
 //! range requests. It never consults upstream URLs or dataset scripts.
 
-use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::io::Cursor;
+use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::{
@@ -16,23 +16,26 @@ use arrow_array::{
     TimestampSecondArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_schema::DataType;
+use askama::Template;
 use axum::http::StatusCode;
 use bytes::Bytes;
-use futures::future::BoxFuture;
-use futures::{FutureExt, StreamExt};
 use meltingface_core::HfError;
 use meltingface_db::Repo;
 use meltingface_git::{EntryKind, GitRepo};
-use meltingface_store::{BlobStore, DynBlobStore, Oid, StoreError};
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
-use parquet::arrow::async_reader::AsyncFileReader;
-use parquet::arrow::ParquetRecordBatchStreamBuilder;
-use parquet::basic::Compression;
+use meltingface_store::{DynBlobStore, Oid, StoreError};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+};
+use parquet::basic::{Compression, Type as PhysicalType};
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader};
+use parquet::file::reader::{ChunkReader, Length};
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
-use tokio::time::timeout;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::task::JoinError;
+use tokio::time::error::Elapsed;
+use tokio::time::{timeout_at, Instant};
 
 use crate::views::WebError;
 use crate::WebState;
@@ -50,26 +53,34 @@ const MAX_ROW_GROUP_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PAGE_COMPRESSED_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PAGE_UNCOMPRESSED_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PAGE_HEADER_BYTES: usize = 64 * 1024;
+const MAX_DICTIONARY_BYTES: usize = 1024 * 1024;
+const MAX_DICTIONARY_VALUES: usize = 8192;
+const MAX_DICTIONARY_VALUE_BYTES: usize = 4096;
 const MAX_PAGES_PER_CHUNK: usize = 4096;
 const MAX_PAGES_PER_ROW_GROUP: usize = 8192;
 const MAX_SINGLE_READ_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOTAL_READ_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RANGE_REQUESTS: usize = 256;
+const MAX_PREVIEW_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_REGULAR_PARQUET_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TREE_ENTRIES: usize = 5000;
 const MAX_TREE_PATH_BYTES: usize = 256 * 1024;
 const MAX_PARQUET_FILES: usize = 100;
+const MAX_PATH_BYTES: usize = 512;
 const MAX_SPLIT_METADATA_BYTES: usize = 64 * 1024;
 const MAX_SPLIT_RULES: usize = 512;
 const MAX_SPLIT_NAME_BYTES: usize = 256;
 const MAX_PATTERN_BYTES: usize = 512;
+const MAX_MATCH_STEPS: usize = 1_000_000;
 const PAGE_ROWS: usize = 25;
 const MAX_PAGE_NUMBER: u32 = 100_000;
 const MAX_CELL_BYTES: usize = 256;
 const MAX_COLUMN_NAME_BYTES: usize = 256;
 const MAX_SCHEMA_TEXT_BYTES: usize = 64 * 1024;
-const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
+const MAX_CELL_TEXT_BYTES: usize = 256 * 1024;
+const MAX_PREVIEW_HTML_BYTES: usize = 512 * 1024;
 const VIEWER_TIMEOUT_SECS: u64 = 8;
-const MAX_THRIFT_ELEMENTS: u64 = 65_536;
+const MAX_THRIFT_ELEMENTS: u64 = 1024;
 
 const MISSING_FILE_MESSAGE: &str =
     "This Parquet file is not available locally. Its mirrored LFS content has not been downloaded to this hub.";
@@ -77,7 +88,7 @@ const STORAGE_READ_MESSAGE: &str =
     "The Parquet file could not be read from storage. Try again later.";
 
 /// Browser query parameters for the pinned dataset preview.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct ViewerQuery {
     #[serde(default)]
     pub commit: Option<String>,
@@ -91,7 +102,6 @@ pub(crate) struct ViewerQuery {
     pub split: Option<String>,
 }
 
-#[derive(Clone)]
 pub(crate) struct FileLink {
     pub path: String,
     pub url: String,
@@ -187,6 +197,45 @@ impl ViewerView {
     }
 }
 
+#[derive(Template)]
+#[template(path = "repo-viewer.html")]
+struct PreviewFragment<'a> {
+    viewer: &'a ViewerView,
+}
+
+/// Limit the actual escaped fragment, not just its cell text or input bytes.
+pub(crate) fn render_preview(viewer: &ViewerView) -> Result<String, WebError> {
+    #[derive(Default)]
+    struct LimitedHtml {
+        text: String,
+        exceeded: bool,
+    }
+    impl std::fmt::Write for LimitedHtml {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            if text.len() > MAX_PREVIEW_HTML_BYTES - self.text.len() {
+                self.exceeded = true;
+                return Err(std::fmt::Error);
+            }
+            self.text.push_str(text);
+            Ok(())
+        }
+    }
+    let mut html = LimitedHtml::default();
+    let result = (PreviewFragment { viewer }).render_into(&mut html);
+    if html.exceeded {
+        let fallback = ViewerView::empty(viewer.pinned.clone()).fail(ViewerError::Unsupported(
+            "The rendered preview exceeds the 512 KiB limit.".into(),
+        ));
+        html.text.clear();
+        (PreviewFragment { viewer: &fallback })
+            .render_into(&mut html)
+            .map_err(WebError::internal)?;
+    } else {
+        result.map_err(WebError::internal)?;
+    }
+    Ok(html.text)
+}
+
 enum ViewerError {
     Missing(String),
     Unsupported(String),
@@ -194,11 +243,45 @@ enum ViewerError {
 }
 
 impl ViewerError {
-    fn message(self) -> String {
-        match self {
-            Self::Missing(message) | Self::Unsupported(message) | Self::Read(message) => message,
-        }
+    fn timed_out() -> Self {
+        Self::Read("The dataset preview timed out.".into())
     }
+}
+
+fn check_deadline(deadline: Instant) -> Result<(), ViewerError> {
+    if Instant::now() >= deadline {
+        Err(ViewerError::timed_out())
+    } else {
+        Ok(())
+    }
+}
+
+async fn on_worker<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, ViewerError> + Send + 'static,
+) -> Result<T, ViewerError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| ViewerError::Read("The dataset preview worker failed.".into()))?
+}
+
+async fn permitted_job<F: Future + Send + 'static>(
+    permit: OwnedSemaphorePermit,
+    deadline: Instant,
+    job: F,
+) -> Result<Result<F::Output, JoinError>, Elapsed>
+where
+    F::Output: Send + 'static,
+{
+    // Dropping the waiter detaches the job. Keep capacity until the job has
+    // actually finished any Git or Parquet work on the blocking pool.
+    timeout_at(
+        deadline,
+        tokio::spawn(async move {
+            let _permit = permit;
+            job.await
+        }),
+    )
+    .await
 }
 
 enum BuildError {
@@ -222,42 +305,76 @@ pub(crate) async fn preview(
     readme: Option<&str>,
     query: &ViewerQuery,
 ) -> Result<ViewerView, WebError> {
+    if query
+        .file
+        .as_deref()
+        .is_some_and(|s| s.len() > MAX_PATH_BYTES)
+        || [&query.config, &query.split].iter().any(|s| {
+            s.as_deref()
+                .is_some_and(|s| s.is_empty() || s.len() > MAX_SPLIT_NAME_BYTES)
+        })
+    {
+        return Err(WebError(
+            StatusCode::BAD_REQUEST,
+            "Invalid preview selection.".into(),
+        ));
+    }
     let Some(commit) = commit else {
+        if query.file.is_some() || query.config.is_some() || query.split.is_some() {
+            return Err(selection_not_found());
+        }
         let mut view = ViewerView::empty(None);
-        view.status = "no-data";
-        view.status_label = "No data";
         view.message = Some("No commits yet. There is no dataset revision to preview.".into());
         return Ok(view);
     };
     let pinned = Some(commit.to_owned());
-    let deadline = Duration::from_secs(VIEWER_TIMEOUT_SECS);
-    let permit = match timeout(deadline, state.parquet_previews.clone().acquire_owned()).await {
-        Ok(Ok(permit)) => permit,
-        Ok(Err(_)) => {
-            return Ok(ViewerView::empty(pinned).fail(ViewerError::Read(
-                "The preview worker is unavailable.".into(),
-            )))
-        }
-        Err(_) => {
-            return Ok(ViewerView::empty(pinned).fail(ViewerError::Read(
-                "The dataset preview timed out while waiting for a worker.".into(),
-            )))
-        }
+    let Ok(permit) = state.parquet_previews.clone().try_acquire_owned() else {
+        return Ok(ViewerView::empty(pinned).fail(ViewerError::Read(
+            "The dataset preview is busy. Try again later.".into(),
+        )));
     };
-    let job = build_pinned(state, repo, git, base, commit, readme, query);
-    let outcome = timeout(deadline, job).await;
-    drop(permit);
-    match outcome {
-        Ok(Ok(view)) => Ok(view),
-        Ok(Err(BuildError::Viewer(err))) => {
-            Ok(ViewerView::empty(Some(commit.to_owned())).fail(err))
-        }
-        Ok(Err(BuildError::Http(err))) => Err(err),
-        Err(_) => Ok(ViewerView::empty(Some(commit.to_owned()))
-            .fail(ViewerError::Read("The dataset preview timed out.".into()))),
+
+    let deadline = Instant::now() + Duration::from_secs(VIEWER_TIMEOUT_SECS);
+    let (state, repo, git) = (state.clone(), repo.clone(), git.clone());
+    let (base, commit, readme, query) = (
+        base.to_owned(),
+        commit.to_owned(),
+        readme.map(str::to_owned),
+        query.clone(),
+    );
+    let job = async move {
+        build_pinned(
+            &state,
+            &repo,
+            &git,
+            &base,
+            &commit,
+            readme.as_deref(),
+            &query,
+            deadline,
+        )
+        .await
+    };
+    match permitted_job(permit, deadline, job).await {
+        Ok(Ok(Ok(view))) if Instant::now() < deadline => Ok(view),
+        Ok(Ok(Ok(_))) => Ok(ViewerView::empty(pinned).fail(ViewerError::timed_out())),
+        Ok(Ok(Err(BuildError::Viewer(err)))) => Ok(ViewerView::empty(pinned).fail(err)),
+        Ok(Ok(Err(BuildError::Http(err)))) => Err(err),
+        Ok(Err(_)) => Ok(ViewerView::empty(pinned).fail(ViewerError::Read(
+            "The dataset preview worker failed.".into(),
+        ))),
+        Err(_) => Ok(ViewerView::empty(pinned).fail(ViewerError::timed_out())),
     }
 }
 
+fn selection_not_found() -> WebError {
+    WebError(
+        StatusCode::NOT_FOUND,
+        "That preview selection is not in this revision.".into(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn build_pinned(
     state: &WebState,
     repo: &Repo,
@@ -266,7 +383,9 @@ async fn build_pinned(
     commit: &str,
     readme: Option<&str>,
     query: &ViewerQuery,
+    deadline: Instant,
 ) -> Result<ViewerView, BuildError> {
+    check_deadline(deadline)?;
     let inventory = git
         .file_oids_at_commit(commit, MAX_TREE_ENTRIES, MAX_TREE_PATH_BYTES)
         .await
@@ -276,6 +395,7 @@ async fn build_pinned(
             ),
             _ => ViewerError::Read("Could not list files in this revision.".into()),
         })?;
+    check_deadline(deadline)?;
     let paths: Vec<String> = inventory
         .keys()
         .filter(|path| {
@@ -285,6 +405,9 @@ async fn build_pinned(
         .collect();
     let pinned = Some(commit.to_owned());
     if paths.is_empty() {
+        if query.file.is_some() || query.config.is_some() || query.split.is_some() {
+            return Err(BuildError::Http(selection_not_found()));
+        }
         let mut view = ViewerView::empty(pinned);
         view.message = Some("No Parquet files in this revision.".into());
         return Ok(view);
@@ -294,57 +417,51 @@ async fn build_pinned(
             "This revision has more than {MAX_PARQUET_FILES} Parquet files; preview is limited to smaller repositories."
         ))));
     }
-
-    let rules = parse_split_rules(readme);
-    let assignments = assign_files(&paths, &rules);
-    let selected = if let Some(file) = query.file.as_deref() {
-        if paths.iter().any(|path| path == file) {
-            file.to_owned()
-        } else {
-            return Err(BuildError::Http(WebError(
-                StatusCode::NOT_FOUND,
-                "That preview file is not in this revision.".into(),
-            )));
-        }
-    } else if query.config.is_some() || query.split.is_some() {
-        paths
-            .iter()
-            .zip(assignments.iter())
-            .find_map(|(path, index)| {
-                let rule = rules.get(index.unwrap_or(usize::MAX))?;
-                (query
+    if paths.iter().any(|path| path.len() > MAX_PATH_BYTES) {
+        return Err(ViewerError::Unsupported(
+            "A Parquet path exceeds the preview length limit.".into(),
+        )
+        .into());
+    }
+    let readme = readme
+        .and_then(frontmatter)
+        .filter(|yaml| yaml.len() <= MAX_SPLIT_METADATA_BYTES)
+        .map(str::to_owned);
+    let (paths, rules, assignments) = on_worker(move || {
+        check_deadline(deadline)?;
+        let rules = readme.as_deref().map(parse_split_rules).unwrap_or_default();
+        let assignments = assign_files(&paths, &rules);
+        Ok((paths, rules, assignments))
+    })
+    .await?;
+    check_deadline(deadline)?;
+    let selected = paths
+        .iter()
+        .zip(&assignments)
+        .find(|(path, assignment)| {
+            if query.file.as_ref().is_some_and(|file| file != *path) {
+                return false;
+            }
+            if query.config.is_none() && query.split.is_none() {
+                return true;
+            }
+            assignment.is_some_and(|idx| {
+                let rule = &rules[idx];
+                query
                     .config
                     .as_deref()
                     .is_none_or(|config| config == rule.config)
                     && query
                         .split
                         .as_deref()
-                        .is_none_or(|split| split == rule.split))
-                .then(|| path.clone())
+                        .is_none_or(|split| split == rule.split)
             })
-            .ok_or_else(|| {
-                BuildError::Http(WebError(
-                    StatusCode::NOT_FOUND,
-                    "That preview file is not in this revision.".into(),
-                ))
-            })?
-    } else {
-        paths[0].clone()
-    };
+        })
+        .map(|(path, _)| path.clone())
+        .ok_or_else(|| BuildError::Http(selection_not_found()))?;
 
     let mut view = ViewerView::empty(pinned);
-    view.selected_file = Some(selected.clone());
-    let links = |paths: &[String], selected: &str| -> Vec<FileLink> {
-        paths
-            .iter()
-            .map(|path| FileLink {
-                path: path.clone(),
-                url: file_page_url(base, commit, path, 1),
-                selected: path == selected,
-            })
-            .collect()
-    };
-    let flat = links(&paths, &selected);
+    view.selected_file = Some(clean_text(&selected));
     build_groups(
         &paths,
         &rules,
@@ -353,13 +470,14 @@ async fn build_pinned(
         base,
         commit,
         &mut view,
-        &flat,
     );
 
+    check_deadline(deadline)?;
     let entry = git.get_entry(commit, &selected).await.map_err(|_| {
         ViewerError::Read("The selected Parquet file is no longer in this revision.".into())
     })?;
-    if entry.kind != EntryKind::File {
+    check_deadline(deadline)?;
+    if entry.kind != EntryKind::File || inventory.get(&selected) != Some(&entry.blob_oid) {
         return Ok(view.fail(ViewerError::Read(
             "The selected preview path is not a regular file.".into(),
         )));
@@ -375,6 +493,7 @@ async fn build_pinned(
                 .blob_claimable(&repo.id, pointer.oid())
                 .await
                 .map_err(|_| ViewerError::Read(STORAGE_READ_MESSAGE.into()))?;
+            check_deadline(deadline)?;
             if !claimed {
                 return Ok(view.fail(ViewerError::Missing(MISSING_FILE_MESSAGE.into())));
             }
@@ -423,7 +542,7 @@ async fn build_pinned(
 
     let page = query.page.unwrap_or(1).clamp(1, MAX_PAGE_NUMBER);
     view.page = page;
-    let preview = match read_parquet(source, page).await {
+    let preview = match read_parquet(source, page, deadline).await {
         Ok(preview) => preview,
         Err(err) => return Ok(view.fail(err)),
     };
@@ -440,55 +559,52 @@ fn build_groups(
     base: &str,
     commit: &str,
     view: &mut ViewerView,
-    flat: &[FileLink],
 ) {
-    let mut groups: Vec<ConfigGroup> = Vec::new();
-    let mut matched_any = false;
-    for (index, rule) in rules.iter().enumerate() {
-        let files: Vec<FileLink> = paths
-            .iter()
-            .zip(assignments.iter())
-            .filter(|(_, assigned)| **assigned == Some(index))
-            .map(|(path, _)| FileLink {
-                path: path.clone(),
-                url: file_page_url(base, commit, path, 1),
-                selected: path == selected,
-            })
-            .collect();
-        if files.is_empty() {
-            continue;
-        }
-        matched_any = true;
-        let group = if let Some(group) = groups.iter_mut().find(|g| g.name == rule.config) {
-            group
-        } else {
-            groups.push(ConfigGroup {
-                name: rule.config.clone(),
-                splits: Vec::new(),
-            });
-            groups.last_mut().expect("group was just pushed")
-        };
-        group.splits.push(SplitGroup {
-            name: rule.split.clone(),
-            files,
-        });
-    }
-    if !matched_any {
-        // Metadata did not explicitly map any real file: offer path selection.
-        view.flat_files = flat.to_vec();
-        return;
-    }
-    view.other_files = paths
-        .iter()
-        .zip(assignments.iter())
-        .filter(|(_, assigned)| assigned.is_none())
-        .map(|(path, _)| FileLink {
-            path: path.clone(),
+    let flat = assignments.iter().all(Option::is_none);
+    for (path, assignment) in paths.iter().zip(assignments) {
+        let file = FileLink {
+            path: clean_text(path),
             url: file_page_url(base, commit, path, 1),
             selected: path == selected,
-        })
-        .collect();
-    view.groups = groups;
+        };
+        if flat {
+            view.flat_files.push(file);
+            continue;
+        }
+        let Some(rule) = assignment.map(|index| &rules[index]) else {
+            view.other_files.push(file);
+            continue;
+        };
+        let config = view
+            .groups
+            .iter()
+            .position(|group| group.name == rule.config)
+            .unwrap_or_else(|| {
+                view.groups.push(ConfigGroup {
+                    name: rule.config.clone(),
+                    splits: Vec::new(),
+                });
+                view.groups.len() - 1
+            });
+        let splits = &mut view.groups[config].splits;
+        let split = splits
+            .iter()
+            .position(|split| split.name == rule.split)
+            .unwrap_or_else(|| {
+                splits.push(SplitGroup {
+                    name: rule.split.clone(),
+                    files: Vec::new(),
+                });
+                splits.len() - 1
+            });
+        splits[split].files.push(file);
+    }
+    for group in &mut view.groups {
+        group.name = clean_text(&group.name);
+        for split in &mut group.splits {
+            split.name = clean_text(&split.name);
+        }
+    }
 }
 
 struct ParsedPreview {
@@ -515,17 +631,21 @@ fn apply_preview(
     view.columns = preview.columns;
     view.rows = preview.rows;
     view.count_note = Some(if total == 0 {
-        "0 total rows in this file".into()
+        "File metadata reports 0 rows".into()
     } else if rows_on_page == 0 {
-        format!("{total} total rows in this file; no rows on this page")
+        format!("File metadata reports {total} rows; no rows on this page")
     } else {
         format!(
-            "{total} total rows in this file; showing rows {}-{}",
+            "File metadata reports {total} rows; showing rows {}-{}",
             start.saturating_add(1),
             end
         )
     });
-    view.prev_url = (page > 1).then(|| file_page_url(base, commit, selected, page - 1));
+    let last_page = u32::try_from(total.div_ceil(PAGE_ROWS as u64))
+        .unwrap_or(1)
+        .max(1);
+    view.prev_url =
+        (page > 1).then(|| file_page_url(base, commit, selected, (page - 1).min(last_page)));
     view.next_url = (total > 0 && end < total)
         .then(|| file_page_url(base, commit, selected, page.saturating_add(1)));
 }
@@ -572,11 +692,9 @@ fn frontmatter(readme: &str) -> Option<&str> {
     None
 }
 
-fn parse_split_rules(readme: Option<&str>) -> Vec<SplitRule> {
-    let Some(yaml) = readme.and_then(frontmatter) else {
-        return Vec::new();
-    };
-    if yaml.len() > MAX_SPLIT_METADATA_BYTES {
+fn parse_split_rules(yaml: &str) -> Vec<SplitRule> {
+    // No anchors: aliases can expand a small frontmatter into much more data.
+    if yaml.len() > MAX_SPLIT_METADATA_BYTES || yaml.contains('&') {
         return Vec::new();
     }
     let Ok(value) = serde_norway::from_str::<serde_json::Value>(yaml) else {
@@ -612,10 +730,17 @@ fn parse_split_rules(readme: Option<&str>) -> Vec<SplitRule> {
             };
             for pattern in patterns {
                 if rules.len() >= MAX_SPLIT_RULES {
-                    return rules;
+                    return Vec::new();
                 }
                 let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
-                if pattern.is_empty() || pattern.len() > MAX_PATTERN_BYTES {
+                if pattern.is_empty()
+                    || pattern.len() > MAX_PATTERN_BYTES
+                    || pattern.contains("**")
+                    || pattern.contains("://")
+                    || pattern
+                        .split('/')
+                        .any(|part| matches!(part, "" | "." | ".."))
+                {
                     continue;
                 }
                 rules.push(SplitRule {
@@ -630,22 +755,52 @@ fn parse_split_rules(readme: Option<&str>) -> Vec<SplitRule> {
 }
 
 fn assign_files(paths: &[String], rules: &[SplitRule]) -> Vec<Option<usize>> {
-    paths
-        .iter()
-        .map(|path| {
-            rules
-                .iter()
-                .position(|rule| glob_match(&rule.pattern, path))
-        })
-        .collect()
+    let mut budget = MAX_MATCH_STEPS;
+    let mut assignments = Vec::with_capacity(paths.len());
+    for path in paths {
+        let mut matched: Option<usize> = None;
+        for (idx, rule) in rules.iter().enumerate() {
+            match glob_match(&rule.pattern, path, &mut budget) {
+                None => return vec![None; paths.len()],
+                Some(false) => (),
+                Some(true) => {
+                    if let Some(prior) = matched {
+                        if rule.config != rules[prior].config || rule.split != rules[prior].split {
+                            matched = None;
+                            break;
+                        }
+                    } else {
+                        matched = Some(idx);
+                    }
+                }
+            }
+        }
+        assignments.push(matched);
+    }
+    assignments
 }
 
-fn glob_match(pattern: &str, text: &str) -> bool {
+fn glob_match(pattern: &str, text: &str, budget: &mut usize) -> Option<bool> {
+    *budget = budget.checked_sub(pattern.len() + text.len())?;
+    let mut parts = text.split('/');
+    for pattern in pattern.split('/') {
+        let Some(part) = parts.next() else {
+            return Some(false);
+        };
+        if !glob_component(pattern, part, budget)? {
+            return Some(false);
+        }
+    }
+    Some(parts.next().is_none())
+}
+
+fn glob_component(pattern: &str, text: &str, budget: &mut usize) -> Option<bool> {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     let (mut p, mut t) = (0usize, 0usize);
     let (mut star, mut mark) = (None, 0usize);
     while t < text.len() {
+        *budget = budget.checked_sub(1)?;
         if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
             p += 1;
             t += 1;
@@ -658,19 +813,18 @@ fn glob_match(pattern: &str, text: &str) -> bool {
             mark += 1;
             t = mark;
         } else {
-            return false;
+            return Some(false);
         }
     }
     while p < pattern.len() && pattern[p] == '*' {
         p += 1;
     }
-    p == pattern.len()
+    Some(p == pattern.len())
 }
 
 // ---------------------------------------------------------------------------
 // Bounded range source
 
-#[derive(Clone)]
 enum Source {
     Blob {
         store: DynBlobStore,
@@ -692,53 +846,25 @@ impl Source {
 struct RangeFetcher {
     source: Source,
     size: u64,
-    cache: Arc<Mutex<Vec<(u64, Bytes)>>>,
-    fetched: Arc<AtomicU64>,
+    fetched: u64,
+    ranges: usize,
+    deadline: Instant,
 }
 
 impl RangeFetcher {
-    fn new(source: Source, fetched: Arc<AtomicU64>, cache: Arc<Mutex<Vec<(u64, Bytes)>>>) -> Self {
+    fn new(source: Source, deadline: Instant) -> Self {
         let size = source.size();
         Self {
             source,
             size,
-            cache,
-            fetched,
+            fetched: 0,
+            ranges: 0,
+            deadline,
         }
-    }
-
-    fn cached(&self, start: u64, len: usize) -> Option<Bytes> {
-        if len == 0 {
-            return Some(Bytes::new());
-        }
-        let end = start.checked_add(len as u64)?;
-        let cache = self.cache.lock().ok()?;
-        for (base, bytes) in cache.iter() {
-            let base_end = base.checked_add(bytes.len() as u64)?;
-            if start >= *base && end <= base_end {
-                let offset = (start - *base) as usize;
-                return Some(bytes.slice(offset..offset + len));
-            }
-        }
-        None
     }
 
     async fn read(&mut self, start: u64, len: usize) -> Result<Bytes, ViewerError> {
-        if let Some(bytes) = self.cached(start, len) {
-            return Ok(bytes);
-        }
-        self.fetch_source(start, len).await
-    }
-
-    async fn cache_chunk(&mut self, start: u64, len: usize) -> Result<Bytes, ViewerError> {
-        let bytes = self.fetch_source(start, len).await?;
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.push((start, bytes.clone()));
-        }
-        Ok(bytes)
-    }
-
-    async fn fetch_source(&mut self, start: u64, len: usize) -> Result<Bytes, ViewerError> {
+        check_deadline(self.deadline)?;
         if len == 0 {
             return Ok(Bytes::new());
         }
@@ -756,26 +882,12 @@ impl RangeFetcher {
                 MAX_SINGLE_READ_BYTES / (1024 * 1024)
             )));
         }
-        let mut current = self.fetched.load(Ordering::Relaxed);
-        loop {
-            let next_total = current.checked_add(len as u64).ok_or_else(|| {
-                ViewerError::Unsupported("The Parquet preview read budget is exhausted.".into())
-            })?;
-            if next_total > MAX_TOTAL_READ_BYTES {
-                return Err(ViewerError::Unsupported(format!(
-                    "The Parquet preview exceeds the {} MiB read limit.",
-                    MAX_TOTAL_READ_BYTES / (1024 * 1024)
-                )));
-            }
-            match self.fetched.compare_exchange(
-                current,
-                next_total,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
+        self.fetched += len as u64;
+        self.ranges += 1;
+        if self.fetched > MAX_TOTAL_READ_BYTES || self.ranges > MAX_RANGE_REQUESTS {
+            return Err(ViewerError::Unsupported(
+                "The Parquet preview read budget is exhausted.".into(),
+            ));
         }
         let bytes = match &self.source {
             Source::Bytes(all) => {
@@ -792,20 +904,29 @@ impl RangeFetcher {
                     .open_range(oid, start, Some(len as u64))
                     .await
                     .map_err(map_store_error)?;
-                let mut buf = Vec::with_capacity(len);
-                reader
-                    .take(len as u64 + 1)
-                    .read_to_end(&mut buf)
-                    .await
-                    .map_err(|err| {
+                check_deadline(self.deadline)?;
+                let mut buf = vec![0; len + 1];
+                let mut filled = 0;
+                // Do not drop an in-flight filesystem read when the browser
+                // times out. Stop issuing reads at the next deadline check.
+                while filled < buf.len() {
+                    let end = buf.len().min(filled + 64 * 1024);
+                    let count = reader.read(&mut buf[filled..end]).await.map_err(|err| {
                         tracing::warn!(error = %err, "dataset preview storage read failed");
                         ViewerError::Read(STORAGE_READ_MESSAGE.into())
                     })?;
-                if buf.len() != len {
+                    check_deadline(self.deadline)?;
+                    if count == 0 {
+                        break;
+                    }
+                    filled += count;
+                }
+                if filled != len {
                     return Err(ViewerError::Read(
                         "The Parquet file is truncated or changed while reading.".into(),
                     ));
                 }
+                buf.truncate(filled);
                 Bytes::from(buf)
             }
         };
@@ -823,44 +944,61 @@ fn map_store_error(err: StoreError) -> ViewerError {
     }
 }
 
-struct PreviewReader {
-    fetcher: RangeFetcher,
-    metadata: Arc<ParquetMetaData>,
+// The decoder cannot ask the store for bytes. Its only input is one verified
+// row group's immutable chunks; no page indexes and no unvalidated fallback.
+struct PreviewChunks {
+    file_size: u64,
+    chunks: Vec<(u64, Bytes)>,
 }
 
-impl AsyncFileReader for PreviewReader {
-    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
-        async move {
-            if range.end < range.start {
-                return Err(ParquetError::General("invalid byte range".into()));
-            }
-            let len = usize::try_from(range.end - range.start)
-                .map_err(|_| ParquetError::General("byte range too large".into()))?;
-            self.fetcher
-                .read(range.start, len)
-                .await
-                .map_err(|err| ParquetError::General(err.message()))
-        }
-        .boxed()
+impl PreviewChunks {
+    fn suffix(&self, start: u64) -> ParquetResult<Bytes> {
+        self.chunks
+            .iter()
+            .find_map(|(base, bytes)| {
+                let offset = usize::try_from(start.checked_sub(*base)?).ok()?;
+                (offset < bytes.len()).then(|| bytes.slice(offset..))
+            })
+            .ok_or_else(|| ParquetError::General("decoder requested an unvalidated range".into()))
+    }
+}
+
+impl Length for PreviewChunks {
+    fn len(&self) -> u64 {
+        self.file_size
+    }
+}
+
+impl ChunkReader for PreviewChunks {
+    type T = Cursor<Bytes>;
+
+    fn get_read(&self, start: u64) -> ParquetResult<Self::T> {
+        self.suffix(start).map(Cursor::new)
     }
 
-    fn get_metadata<'a>(
-        &'a mut self,
-        _options: Option<&'a ArrowReaderOptions>,
-    ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
-        let metadata = Arc::clone(&self.metadata);
-        async move { Ok(metadata) }.boxed()
+    fn get_bytes(&self, start: u64, length: usize) -> ParquetResult<Bytes> {
+        if length == 0 {
+            return Ok(Bytes::new());
+        }
+        let bytes = self.suffix(start)?;
+        if length > bytes.len() {
+            return Err(ParquetError::General(
+                "decoder range crosses a column chunk".into(),
+            ));
+        }
+        Ok(bytes.slice(..length))
     }
 }
 
 // ---------------------------------------------------------------------------
 // Parquet metadata, limits, and decode
 
-async fn read_parquet(source: Source, page: u32) -> Result<ParsedPreview, ViewerError> {
-    let total_fetched = Arc::new(AtomicU64::new(0));
-    let chunk_cache = Arc::new(Mutex::new(Vec::new()));
-    let mut fetcher =
-        RangeFetcher::new(source, Arc::clone(&total_fetched), Arc::clone(&chunk_cache));
+async fn read_parquet(
+    source: Source,
+    page: u32,
+    deadline: Instant,
+) -> Result<ParsedPreview, ViewerError> {
+    let mut fetcher = RangeFetcher::new(source, deadline);
     if fetcher.size < 12 {
         return Err(ViewerError::Read(
             "The file is too small to be a Parquet file.".into(),
@@ -879,55 +1017,93 @@ async fn read_parquet(source: Source, page: u32) -> Result<ParsedPreview, Viewer
         ));
     }
     let meta_len = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as u64;
-    if meta_len as usize > MAX_FOOTER_BYTES {
+    if meta_len > MAX_FOOTER_BYTES as u64 {
         return Err(ViewerError::Unsupported(format!(
             "The Parquet footer exceeds the {} KiB preview limit.",
             MAX_FOOTER_BYTES / 1024
         )));
     }
-    if meta_len.saturating_add(8) > fetcher.size {
+    if meta_len == 0 || meta_len + 12 > fetcher.size {
         return Err(ViewerError::Read(
             "The Parquet footer length is invalid.".into(),
         ));
     }
     let footer_start = fetcher.size - 8 - meta_len;
     let footer = fetcher.read(footer_start, meta_len as usize).await?;
-    if !bounded_thrift_footer(footer.as_ref()) {
-        return Err(ViewerError::Read(
-            "The Parquet footer metadata is malformed.".into(),
-        ));
+    let (arrow_meta, columns) = on_worker(move || {
+        check_deadline(deadline)?;
+        parse_footer(&footer, footer_start)
+    })
+    .await?;
+    let metadata = arrow_meta.metadata();
+    let total_rows = metadata.file_metadata().num_rows() as u64;
+    let offset = (page.saturating_sub(1) as u64) * PAGE_ROWS as u64;
+    let page_end = (offset + PAGE_ROWS as u64).min(total_rows);
+    let mut rows = Vec::with_capacity(PAGE_ROWS);
+    let mut payload_bytes = 0;
+    let mut decoded_bytes = 0;
+    let mut row_group_start = 0;
+    for (row_group_index, row_group) in metadata.row_groups().iter().enumerate() {
+        check_deadline(deadline)?;
+        if row_group_start >= page_end || offset >= total_rows {
+            break;
+        }
+        let row_group_end = row_group_start + row_group.num_rows() as u64;
+        if row_group_end <= offset || row_group_end == row_group_start {
+            row_group_start = row_group_end;
+            continue;
+        }
+        let take = (page_end.min(row_group_end) - offset.max(row_group_start)) as usize;
+        let local_offset = (offset.max(row_group_start) - row_group_start) as usize;
+        let mut input = PreviewChunks {
+            file_size: fetcher.size,
+            chunks: Vec::with_capacity(columns.len()),
+        };
+        for column in row_group.columns() {
+            let (start, len) = chunk_range(column, footer_start)?;
+            let chunk = fetcher.read(start, len as usize).await?;
+            input.chunks.push((start, chunk));
+        }
+        let reader_meta = arrow_meta.clone();
+        let (mut group_rows, group_decoded, group_text) = on_worker(move || {
+            decode_group(
+                reader_meta,
+                input,
+                row_group_index,
+                local_offset,
+                take,
+                decoded_bytes,
+                payload_bytes,
+                deadline,
+            )
+        })
+        .await?;
+        rows.append(&mut group_rows);
+        decoded_bytes = group_decoded;
+        payload_bytes = group_text;
+        row_group_start = row_group_end;
     }
-    let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ParquetMetaDataReader::decode_metadata(footer.as_ref())
-    }))
-    .map_err(|_| ViewerError::Read("The Parquet footer is malformed.".into()))?;
-    let metadata = decoded.map_err(|err| {
-        tracing::debug!(error = %err, "dataset preview footer decode failed");
-        ViewerError::Read("The Parquet footer could not be decoded.".into())
-    })?;
-    let metadata = Arc::new(metadata);
+    check_deadline(deadline)?;
+    Ok(ParsedPreview {
+        columns,
+        rows,
+        total_rows,
+        offset,
+    })
+}
 
+fn parse_footer(
+    footer: &[u8],
+    footer_start: u64,
+) -> Result<(ArrowReaderMetadata, Vec<ColumnView>), ViewerError> {
+    bounded_thrift_footer(footer)?;
+    let metadata = ParquetMetaDataReader::decode_metadata(footer)
+        .map_err(|err| map_parquet_error(err, "The Parquet footer could not be decoded."))?;
     validate_metadata(&metadata, footer_start)?;
-
-    let options = ArrowReaderOptions::default()
-        .with_skip_arrow_metadata(true)
-        .with_page_index(false);
-    let arrow_meta = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ArrowReaderMetadata::try_new(Arc::clone(&metadata), options)
-    })) {
-        Ok(Ok(metadata)) => metadata,
-        Ok(Err(err)) => {
-            tracing::debug!(error = %err, "dataset preview schema conversion failed");
-            return Err(ViewerError::Unsupported(
-                "This Parquet schema is not supported for preview.".into(),
-            ));
-        }
-        Err(_) => {
-            return Err(ViewerError::Read(
-                "The Parquet schema metadata is malformed.".into(),
-            ));
-        }
-    };
+    let options = ArrowReaderOptions::default().with_skip_arrow_metadata(true);
+    let arrow_meta = ArrowReaderMetadata::try_new(Arc::new(metadata), options).map_err(|_| {
+        ViewerError::Unsupported("This Parquet schema is not supported for preview.".into())
+    })?;
     let schema = arrow_meta.schema();
     if schema.fields().is_empty() || schema.fields().len() > MAX_COLUMNS {
         return Err(ViewerError::Unsupported(format!(
@@ -944,10 +1120,9 @@ async fn read_parquet(source: Source, page: u32) -> Result<ParsedPreview, Viewer
             ));
         }
         if !supported_type(field.data_type()) {
-            return Err(ViewerError::Unsupported(format!(
-                "Column type {} is not supported for preview.",
-                bounded_type_label(field.data_type())
-            )));
+            return Err(ViewerError::Unsupported(
+                "Column type is not supported for preview.".into(),
+            ));
         }
         let type_name = bounded_type_label(field.data_type());
         schema_text_bytes = schema_text_bytes
@@ -959,102 +1134,76 @@ async fn read_parquet(source: Source, page: u32) -> Result<ParsedPreview, Viewer
             ));
         }
         columns.push(ColumnView {
-            name: name.clone(),
+            name: clean_text(name),
             type_name,
         });
     }
-
-    let total_rows = metadata.file_metadata().num_rows() as u64;
-    let offset = (page.saturating_sub(1) as u64).saturating_mul(PAGE_ROWS as u64);
-    if total_rows == 0 || offset >= total_rows {
-        return Ok(ParsedPreview {
-            columns,
-            rows: Vec::new(),
-            total_rows,
-            offset,
-        });
-    }
-
-    let page_end = offset.saturating_add(PAGE_ROWS as u64).min(total_rows);
-    let mut rows = Vec::new();
-    let mut payload_bytes = 0usize;
-    let mut row_group_start = 0u64;
-    for (row_group_index, row_group) in metadata.row_groups().iter().enumerate() {
-        let row_group_rows = row_group.num_rows() as u64;
-        let row_group_end = row_group_start.saturating_add(row_group_rows);
-        if row_group_end <= offset || row_group_start >= page_end {
-            row_group_start = row_group_end;
-            continue;
-        }
-        let take = (page_end.min(row_group_end) - offset.max(row_group_start)) as usize;
-        let local_offset = (offset.max(row_group_start) - row_group_start) as usize;
-        let mut budget = PageBudget::default();
-        for column in row_group.columns() {
-            let (start, len) = chunk_range(column, footer_start)?;
-            let chunk = fetcher.cache_chunk(start, len).await?;
-            scan_chunk_pages(&chunk, &mut budget)?;
-        }
-
-        let source = fetcher.source.clone();
-        let reader = PreviewReader {
-            fetcher: RangeFetcher::new(
-                source,
-                Arc::clone(&total_fetched),
-                Arc::clone(&chunk_cache),
-            ),
-            metadata: Arc::clone(&metadata),
-        };
-        let builder =
-            ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta.clone())
-                .with_row_groups(vec![row_group_index])
-                .with_batch_size(PAGE_ROWS)
-                .with_offset(local_offset)
-                .with_limit(take);
-        let mut stream = builder
-            .build()
-            .map_err(|err| map_parquet_error(err, "The Parquet row group could not be opened."))?;
-        while let Some(batch) = stream.next().await {
-            let batch = batch.map_err(|err| {
-                map_parquet_error(err, "The Parquet row group could not be decoded.")
-            })?;
-            if batch.num_columns() != columns.len()
-                || rows.len().saturating_add(batch.num_rows()) > PAGE_ROWS
-            {
-                return Err(ViewerError::Read(
-                    "The Parquet decoder returned an unexpected batch shape.".into(),
-                ));
-            }
-            for row_index in 0..batch.num_rows() {
-                let mut cells = Vec::with_capacity(columns.len());
-                for column_index in 0..columns.len() {
-                    let cell = format_cell(batch.column(column_index).as_ref(), row_index)?;
-                    payload_bytes = payload_bytes.saturating_add(cell.text.len());
-                    if payload_bytes > MAX_PAYLOAD_BYTES {
-                        return Err(ViewerError::Unsupported(format!(
-                            "The preview response exceeds the {} KiB payload limit.",
-                            MAX_PAYLOAD_BYTES / 1024
-                        )));
-                    }
-                    cells.push(cell);
-                }
-                rows.push(RowView { cells });
-            }
-        }
-        if rows.len() >= PAGE_ROWS {
-            break;
-        }
-        row_group_start = row_group_end;
-    }
-    Ok(ParsedPreview {
-        columns,
-        rows,
-        total_rows,
-        offset,
-    })
+    Ok((arrow_meta, columns))
 }
 
-fn map_parquet_error(err: ParquetError, message: &'static str) -> ViewerError {
-    tracing::debug!(error = %err, "dataset preview Parquet read failed");
+#[allow(clippy::too_many_arguments)]
+fn decode_group(
+    metadata: ArrowReaderMetadata,
+    input: PreviewChunks,
+    row_group_index: usize,
+    local_offset: usize,
+    take: usize,
+    decoded_bytes: u64,
+    mut payload_bytes: usize,
+    deadline: Instant,
+) -> Result<(Vec<RowView>, u64, usize), ViewerError> {
+    check_deadline(deadline)?;
+    let row_group = metadata.metadata().row_group(row_group_index);
+    let column_count = row_group.num_columns();
+    let mut budget = PageBudget {
+        request_decoded: decoded_bytes,
+        ..PageBudget::default()
+    };
+    for ((start, chunk), column) in input.chunks.iter().zip(row_group.columns()) {
+        scan_chunk_pages(chunk, *start, column, &mut budget, deadline)?;
+    }
+    check_deadline(deadline)?;
+    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(input, metadata)
+        .with_row_groups(vec![row_group_index])
+        .with_batch_size(PAGE_ROWS)
+        .with_offset(local_offset)
+        .with_limit(take)
+        .build()
+        .map_err(|err| map_parquet_error(err, "The Parquet row group could not be opened."))?;
+    let mut rows = Vec::with_capacity(take);
+    for batch in reader {
+        check_deadline(deadline)?;
+        let batch = batch
+            .map_err(|_| ViewerError::Read("The Parquet row group could not be decoded.".into()))?;
+        if batch.num_columns() != column_count || rows.len() + batch.num_rows() > take {
+            return Err(ViewerError::Read(
+                "The Parquet decoder returned an unexpected batch shape.".into(),
+            ));
+        }
+        for row_index in 0..batch.num_rows() {
+            let mut cells = Vec::with_capacity(column_count);
+            for array in batch.columns() {
+                let cell = format_cell(array.as_ref(), row_index)?;
+                payload_bytes += cell.text.len();
+                if payload_bytes > MAX_CELL_TEXT_BYTES {
+                    return Err(ViewerError::Unsupported(
+                        "Preview cell text exceeds the 256 KiB limit.".into(),
+                    ));
+                }
+                cells.push(cell);
+            }
+            rows.push(RowView { cells });
+        }
+    }
+    if rows.len() != take {
+        return Err(ViewerError::Read(
+            "The selected Parquet rows do not match the footer.".into(),
+        ));
+    }
+    Ok((rows, budget.request_decoded, payload_bytes))
+}
+
+fn map_parquet_error(_err: ParquetError, message: &'static str) -> ViewerError {
     ViewerError::Read(message.into())
 }
 
@@ -1084,9 +1233,10 @@ fn validate_metadata(metadata: &ParquetMetaData, footer_start: u64) -> Result<()
         )));
     }
     let mut total_rows = 0u64;
+    let mut ranges = Vec::new();
     for row_group in metadata.row_groups() {
         let rows = row_group.num_rows();
-        if rows < 0 {
+        if rows <= 0 {
             return Err(ViewerError::Read(
                 "A Parquet row group has an invalid row count.".into(),
             ));
@@ -1113,7 +1263,30 @@ fn validate_metadata(metadata: &ParquetMetaData, footer_start: u64) -> Result<()
         let mut compressed_total = 0u64;
         let mut uncompressed_total = 0u64;
         for column in row_group.columns() {
-            let (_, len) = chunk_range(column, footer_start)?;
+            let descriptor = column.column_descr();
+            if descriptor.max_rep_level() != 0
+                || descriptor.max_def_level() > 1
+                || !matches!(
+                    descriptor.physical_type(),
+                    PhysicalType::BOOLEAN
+                        | PhysicalType::INT32
+                        | PhysicalType::INT64
+                        | PhysicalType::FLOAT
+                        | PhysicalType::DOUBLE
+                        | PhysicalType::BYTE_ARRAY
+                )
+            {
+                return Err(ViewerError::Unsupported(
+                    "Column type is not supported for preview.".into(),
+                ));
+            }
+            if column.num_values() != rows as i64 {
+                return Err(ViewerError::Read(
+                    "A flat Parquet column's value count disagrees with its row group.".into(),
+                ));
+            }
+            let (start, len) = chunk_range(column, footer_start)?;
+            ranges.push((start, start + len));
             let uncompressed = column.uncompressed_size();
             if uncompressed < 0 {
                 return Err(ViewerError::Read(
@@ -1152,6 +1325,10 @@ fn validate_metadata(metadata: &ParquetMetaData, footer_start: u64) -> Result<()
             "The Parquet footer row count does not match its row groups.".into(),
         ));
     }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(ViewerError::Read("Parquet column chunks overlap.".into()));
+    }
     Ok(())
 }
 
@@ -1161,7 +1338,10 @@ fn chunk_range(column: &ColumnChunkMetaData, footer_start: u64) -> Result<(u64, 
             "Parquet column chunks stored in external files are not supported.".into(),
         ));
     }
-    if !codec_supported(column.compression()) {
+    if !matches!(
+        column.compression(),
+        Compression::UNCOMPRESSED | Compression::SNAPPY
+    ) {
         return Err(ViewerError::Unsupported(format!(
             "Parquet codec {:?} is not supported for preview.",
             column.compression()
@@ -1169,17 +1349,17 @@ fn chunk_range(column: &ColumnChunkMetaData, footer_start: u64) -> Result<(u64, 
     }
     let data_offset = column.data_page_offset();
     let dictionary_offset = column.dictionary_page_offset();
-    if data_offset < 0 || dictionary_offset.is_some_and(|offset| offset < 0) {
+    if data_offset < 0
+        || dictionary_offset.is_some_and(|offset| offset < 4 || offset >= data_offset)
+    {
         return Err(ViewerError::Read(
             "A Parquet column has an invalid page offset.".into(),
         ));
     }
-    let start = match dictionary_offset {
-        Some(dictionary) if dictionary < data_offset => dictionary,
-        _ => data_offset,
-    } as u64;
+    // Match ColumnChunkMetaData::byte_range exactly.
+    let start = dictionary_offset.unwrap_or(data_offset) as u64;
     let compressed = column.compressed_size();
-    if compressed < 0 {
+    if compressed <= 0 {
         return Err(ViewerError::Read(
             "A Parquet column has an invalid compressed size.".into(),
         ));
@@ -1194,7 +1374,7 @@ fn chunk_range(column: &ColumnChunkMetaData, footer_start: u64) -> Result<(u64, 
     let end = start
         .checked_add(len)
         .ok_or_else(|| ViewerError::Read("A Parquet column range overflows.".into()))?;
-    if start < 4 || end > footer_start {
+    if start < 4 || end > footer_start || data_offset as u64 >= end {
         return Err(ViewerError::Read(
             "A Parquet column chunk lies outside the data region.".into(),
         ));
@@ -1202,100 +1382,252 @@ fn chunk_range(column: &ColumnChunkMetaData, footer_start: u64) -> Result<(u64, 
     Ok((start, len))
 }
 
-fn codec_supported(compression: Compression) -> bool {
-    matches!(
-        compression,
-        Compression::UNCOMPRESSED
-            | Compression::SNAPPY
-            | Compression::GZIP(_)
-            | Compression::BROTLI(_)
-            | Compression::LZ4
-            | Compression::ZSTD(_)
-            | Compression::LZ4_RAW
-    )
-}
-
 #[derive(Default)]
 struct PageBudget {
     pages: usize,
-    compressed: u64,
-    decoded: u64,
+    group_decoded: u64,
+    request_decoded: u64,
 }
 
-fn scan_chunk_pages(chunk: &[u8], budget: &mut PageBudget) -> Result<(), ViewerError> {
-    let mut position = 0usize;
-    let mut pages_in_chunk = 0usize;
+fn bad_page() -> ViewerError {
+    ViewerError::Read("The Parquet page metadata or values are inconsistent.".into())
+}
+
+fn scan_chunk_pages(
+    chunk: &[u8],
+    chunk_start: u64,
+    column: &ColumnChunkMetaData,
+    budget: &mut PageBudget,
+    deadline: Instant,
+) -> Result<(), ViewerError> {
+    let physical_type = column.column_descr().physical_type();
+    let optional = column.column_descr().max_def_level() == 1;
+    let expected_rows = column.num_values() as usize;
+    let mut position = 0;
+    let mut pages_in_chunk = 0;
+    let mut chunk_decoded = 0;
+    let mut dictionary_values = None;
+    let mut rows = 0;
+    let mut snappy = snap::raw::Decoder::new();
+    let mut scratch = Vec::new();
     while position < chunk.len() {
-        if pages_in_chunk >= MAX_PAGES_PER_CHUNK {
-            return Err(ViewerError::Unsupported(format!(
-                "A Parquet column chunk has more than {MAX_PAGES_PER_CHUNK} pages."
-            )));
-        }
+        check_deadline(deadline)?;
+        let page_start = chunk_start + position as u64;
         pages_in_chunk += 1;
-        let remaining = &chunk[position..];
-        let (header, consumed) = parse_page_header(remaining)?;
-        if consumed == 0 || consumed > MAX_PAGE_HEADER_BYTES {
-            return Err(ViewerError::Read(
-                "The Parquet page header is malformed or too large.".into(),
+        budget.pages += 1;
+        if pages_in_chunk > MAX_PAGES_PER_CHUNK || budget.pages > MAX_PAGES_PER_ROW_GROUP {
+            return Err(ViewerError::Unsupported(
+                "A Parquet column chunk or row group exceeds the page count limit.".into(),
             ));
         }
-        if header.uncompressed_size < 0 || header.compressed_size < 0 {
-            return Err(ViewerError::Read(
-                "A Parquet page has an invalid size.".into(),
-            ));
-        }
-        let uncompressed = header.uncompressed_size as u64;
+        let (header, consumed) = parse_page_header(&chunk[position..])?;
         let compressed = header.compressed_size as u64;
-        if uncompressed > MAX_PAGE_UNCOMPRESSED_BYTES {
-            return Err(ViewerError::Unsupported(format!(
-                "A Parquet page exceeds the {} MiB decompressed preview limit.",
-                MAX_PAGE_UNCOMPRESSED_BYTES / (1024 * 1024)
-            )));
-        }
-        if compressed > MAX_PAGE_COMPRESSED_BYTES {
-            return Err(ViewerError::Unsupported(format!(
-                "A Parquet page exceeds the {} MiB compressed preview limit.",
-                MAX_PAGE_COMPRESSED_BYTES / (1024 * 1024)
-            )));
-        }
-        position = position
-            .checked_add(consumed)
-            .ok_or_else(|| ViewerError::Read("The Parquet page offset overflows.".into()))?;
-        let data_len = usize::try_from(compressed)
-            .map_err(|_| ViewerError::Read("A Parquet page is too large.".into()))?;
-        let data_end = position
-            .checked_add(data_len)
-            .ok_or_else(|| ViewerError::Read("The Parquet page offset overflows.".into()))?;
-        if data_end > chunk.len() {
-            return Err(ViewerError::Read(
-                "A Parquet page extends past its column chunk.".into(),
+        let uncompressed = header.uncompressed_size as u64;
+        if uncompressed > MAX_PAGE_UNCOMPRESSED_BYTES || compressed > MAX_PAGE_COMPRESSED_BYTES {
+            return Err(ViewerError::Unsupported(
+                "A Parquet page exceeds the encoded or decoded size limit.".into(),
             ));
         }
-        if header.page_type != 1 {
-            budget.pages = budget.pages.saturating_add(1);
-            if budget.pages > MAX_PAGES_PER_ROW_GROUP {
-                return Err(ViewerError::Unsupported(format!(
-                    "A Parquet row group has more than {MAX_PAGES_PER_ROW_GROUP} pages."
-                )));
+        let decoded_size = uncompressed + consumed as u64;
+        chunk_decoded += decoded_size;
+        budget.group_decoded += decoded_size;
+        budget.request_decoded += decoded_size;
+        if chunk_decoded > MAX_COLUMN_CHUNK_UNCOMPRESSED_BYTES
+            || budget.group_decoded > MAX_ROW_GROUP_DECODE_BYTES
+            || budget.request_decoded > MAX_PREVIEW_DECODE_BYTES
+        {
+            return Err(ViewerError::Unsupported(
+                "The Parquet preview exceeds the decompressed size limit.".into(),
+            ));
+        }
+        position += consumed;
+        let data_end = position + compressed as usize;
+        let encoded = chunk.get(position..data_end).ok_or_else(bad_page)?;
+        position = data_end;
+
+        match header.kind {
+            PageKind::Dictionary
+                if pages_in_chunk != 1
+                    || column.dictionary_page_offset() != Some(page_start as i64) =>
+            {
+                return Err(bad_page())
             }
-            budget.compressed = budget.compressed.saturating_add(compressed);
-            budget.decoded = budget.decoded.saturating_add(uncompressed);
-            if budget.compressed > MAX_ROW_GROUP_COMPRESSED_BYTES {
-                return Err(ViewerError::Unsupported(format!(
-                    "A Parquet row group exceeds the {} MiB compressed preview limit.",
-                    MAX_ROW_GROUP_COMPRESSED_BYTES / (1024 * 1024)
-                )));
+            PageKind::Dictionary
+                if uncompressed as usize > MAX_DICTIONARY_BYTES
+                    || header.values > MAX_DICTIONARY_VALUES =>
+            {
+                return Err(ViewerError::Unsupported(
+                    "A Parquet dictionary page exceeds the preview limit.".into(),
+                ));
             }
-            if budget.decoded > MAX_ROW_GROUP_DECODE_BYTES {
-                return Err(ViewerError::Unsupported(format!(
-                    "A Parquet row group exceeds the {} MiB decompressed preview limit.",
-                    MAX_ROW_GROUP_DECODE_BYTES / (1024 * 1024)
-                )));
+            PageKind::Data { .. }
+                if rows == 0 && page_start as i64 != column.data_page_offset() =>
+            {
+                return Err(bad_page())
+            }
+            PageKind::Data { .. } if header.values == 0 || header.values > expected_rows - rows => {
+                return Err(bad_page())
+            }
+            _ => (),
+        }
+
+        let data = if column.compression() == Compression::SNAPPY {
+            let len = snap::raw::decompress_len(encoded).map_err(|_| bad_page())?;
+            if len as u64 != uncompressed {
+                return Err(bad_page());
+            }
+            scratch.resize(len, 0);
+            if snappy
+                .decompress(encoded, &mut scratch)
+                .map_err(|_| bad_page())?
+                != len
+            {
+                return Err(bad_page());
+            }
+            &scratch[..]
+        } else {
+            if compressed != uncompressed {
+                return Err(bad_page());
+            }
+            encoded
+        };
+        match header.kind {
+            PageKind::Dictionary => {
+                if physical_type == PhysicalType::BOOLEAN {
+                    return Err(bad_page());
+                }
+                validate_plain(data, physical_type, header.values, true)?;
+                dictionary_values = Some(header.values);
+            }
+            PageKind::Data { dictionary } => {
+                let (values, data) = if optional {
+                    let mut prefixed = data;
+                    let levels_len = read_u32(&mut prefixed).ok_or_else(bad_page)? as usize;
+                    let (levels, values) =
+                        prefixed.split_at_checked(levels_len).ok_or_else(bad_page)?;
+                    (
+                        count_rle(levels, 1, header.values, 2).ok_or_else(bad_page)?,
+                        values,
+                    )
+                } else {
+                    (header.values, data)
+                };
+                if dictionary {
+                    let limit = dictionary_values.ok_or_else(bad_page)?;
+                    let (&width, indices) = data.split_first().ok_or_else(bad_page)?;
+                    if width > 16 || count_rle(indices, width, values, limit).is_none() {
+                        return Err(bad_page());
+                    }
+                } else {
+                    validate_plain(data, physical_type, values, false)?;
+                }
+                rows += header.values;
             }
         }
-        position = data_end;
+    }
+    if rows != expected_rows || chunk_decoded != column.uncompressed_size() as u64 {
+        return Err(bad_page());
     }
     Ok(())
+}
+
+fn read_u32(bytes: &mut &[u8]) -> Option<u32> {
+    let (prefix, rest) = bytes.split_at_checked(4)?;
+    *bytes = rest;
+    Some(u32::from_le_bytes(prefix.try_into().ok()?))
+}
+
+fn validate_plain(
+    mut data: &[u8],
+    physical_type: PhysicalType,
+    count: usize,
+    dictionary: bool,
+) -> Result<(), ViewerError> {
+    let expected = match physical_type {
+        PhysicalType::BOOLEAN => count.div_ceil(8),
+        PhysicalType::INT32 | PhysicalType::FLOAT => count * 4,
+        PhysicalType::INT64 | PhysicalType::DOUBLE => count * 8,
+        PhysicalType::BYTE_ARRAY => {
+            for _ in 0..count {
+                let length = read_u32(&mut data).ok_or_else(bad_page)? as usize;
+                // Arrow materializes dictionary values in the output array.
+                // Bound one 25-row batch to 25 × 64 × 4 KiB of copied values.
+                if dictionary && length > MAX_DICTIONARY_VALUE_BYTES {
+                    return Err(ViewerError::Unsupported(
+                        "A Parquet dictionary value exceeds the preview size limit.".into(),
+                    ));
+                }
+                data = data.get(length..).ok_or_else(bad_page)?;
+            }
+            0
+        }
+        _ => return Err(bad_page()),
+    };
+    if data.len() != expected {
+        return Err(bad_page());
+    }
+    Ok(())
+}
+
+// Validate the hybrid RLE runs consumed by Arrow, including dictionary bounds.
+// Only the last packed run may have fewer than 8 padding values.
+fn count_rle(data: &[u8], width: u8, mut values: usize, limit: usize) -> Option<usize> {
+    let width = usize::from(width);
+    let mut cursor = CompactCursor {
+        buf: data,
+        position: 0,
+    };
+    let mut ones = 0usize;
+    while values != 0 {
+        let header = u32::try_from(cursor.read_varint()?).ok()?;
+        let count = (header >> 1) as usize;
+        if count == 0 {
+            return None;
+        }
+        if header & 1 == 0 {
+            if count > values {
+                return None;
+            }
+            let mut value = 0;
+            for i in 0..width.div_ceil(8) {
+                value |= usize::from(cursor.read_byte()?) << (i * 8);
+            }
+            if value >= limit || value >= 1 << width {
+                return None;
+            }
+            if value == 1 {
+                ones += count;
+            }
+            values -= count;
+        } else {
+            if count > values.div_ceil(8) {
+                return None;
+            }
+            let packed = data.get(cursor.position..cursor.position + count * width)?;
+            let actual = (count * 8).min(values);
+            let mut bits = 0u32;
+            let mut stored = 0;
+            let mut bytes = packed.iter();
+            for _ in 0..actual {
+                while stored < width {
+                    bits |= u32::from(*bytes.next()?) << stored;
+                    stored += 8;
+                }
+                let value = (bits & ((1 << width) - 1)) as usize;
+                bits >>= width;
+                stored -= width;
+                if value >= limit {
+                    return None;
+                }
+                if value == 1 {
+                    ones += 1;
+                }
+            }
+            cursor.position += packed.len();
+            values -= actual;
+        }
+    }
+    (cursor.remaining() == 0).then_some(ones)
 }
 
 // ---- Minimal bounded compact-Thrift PageHeader parser ---------------------
@@ -1318,20 +1650,15 @@ impl<'a> CompactCursor<'a> {
 
     fn read_varint(&mut self) -> Option<u64> {
         let mut value = 0u64;
-        let mut shift = 0u32;
-        for _ in 0..10 {
+        for shift in (0..=63).step_by(7) {
             let byte = self.read_byte()?;
-            if shift >= 64 {
-                if byte & 0x7f != 0 {
-                    return None;
-                }
-            } else {
-                value |= u64::from(byte & 0x7f).checked_shl(shift)?;
+            if shift == 63 && byte > 1 {
+                return None;
             }
+            value |= u64::from(byte & 0x7f) << shift;
             if byte & 0x80 == 0 {
                 return Some(value);
             }
-            shift += 7;
         }
         None
     }
@@ -1357,12 +1684,47 @@ impl<'a> CompactCursor<'a> {
             _ => false,
         }
     }
+
+    fn field(&mut self, last: &mut i16) -> Result<Option<(i16, u8)>, ViewerError> {
+        let header = self.read_byte().ok_or_else(bad_thrift)?;
+        if header == 0 {
+            return Ok(None);
+        }
+        let id = match header >> 4 {
+            0 => self.read_zigzag_i16(),
+            delta => last.checked_add(i16::from(delta)),
+        }
+        .ok_or_else(bad_thrift)?;
+        // One canonical interpretation for both our scan and the decoder:
+        // no duplicate, out-of-order, or invalid field IDs.
+        if id <= *last {
+            return Err(bad_thrift());
+        }
+        *last = id;
+        Ok(Some((id, header & 0xf)))
+    }
+
+    fn list_header(&mut self) -> Option<(u8, u64)> {
+        let header = self.read_byte()?;
+        let len = match header >> 4 {
+            15 => self.read_varint()?,
+            len => u64::from(len),
+        };
+        ((len <= MAX_THRIFT_ELEMENTS) && (len <= self.remaining() as u64))
+            .then_some((header & 0xf, len))
+    }
+}
+
+enum PageKind {
+    Data { dictionary: bool },
+    Dictionary,
 }
 
 struct PageHeaderInfo {
-    page_type: i32,
+    kind: PageKind,
     uncompressed_size: i32,
     compressed_size: i32,
+    values: usize,
 }
 
 fn skip_thrift_value(
@@ -1384,7 +1746,9 @@ fn skip_thrift_value(
             }
         }
         3 => cursor.read_byte().is_some(),
-        4 | 5 | 6 => cursor.read_varint().is_some(),
+        4 => cursor.read_zigzag_i16().is_some(),
+        5 => cursor.read_zigzag_i32().is_some(),
+        6 => cursor.read_varint().is_some(),
         7 => cursor.skip_bytes(8),
         8 => {
             let Some(len) = cursor.read_varint() else {
@@ -1396,20 +1760,9 @@ fn skip_thrift_value(
             cursor.skip_bytes(len)
         }
         9 | 10 => {
-            let Some(header) = cursor.read_byte() else {
+            let Some((element_type, size)) = cursor.list_header() else {
                 return false;
             };
-            let element_type = header & 0x0f;
-            let mut size = u64::from(header >> 4);
-            if size == 15 {
-                let Some(value) = cursor.read_varint() else {
-                    return false;
-                };
-                size = value;
-            }
-            if size > MAX_THRIFT_ELEMENTS || size > cursor.remaining() as u64 {
-                return false;
-            }
             for _ in 0..size {
                 if !skip_thrift_value(cursor, element_type, depth - 1, true) {
                     return false;
@@ -1444,25 +1797,11 @@ fn skip_thrift_value(
         12 => {
             let mut last_field_id = 0i16;
             loop {
-                let Some(header) = cursor.read_byte() else {
-                    return false;
+                let field_type = match cursor.field(&mut last_field_id) {
+                    Ok(Some((_, field_type))) => field_type,
+                    Ok(None) => return true,
+                    Err(_) => return false,
                 };
-                if header == 0 {
-                    return true;
-                }
-                let field_type = header & 0x0f;
-                let delta = i16::from(header >> 4);
-                if delta == 0 {
-                    let Some(field_id) = cursor.read_zigzag_i16() else {
-                        return false;
-                    };
-                    last_field_id = field_id;
-                } else {
-                    let Some(field_id) = last_field_id.checked_add(delta) else {
-                        return false;
-                    };
-                    last_field_id = field_id;
-                }
                 if !skip_thrift_value(cursor, field_type, depth - 1, false) {
                     return false;
                 }
@@ -1472,120 +1811,309 @@ fn skip_thrift_value(
     }
 }
 
-fn bounded_thrift_footer(footer: &[u8]) -> bool {
-    if footer.is_empty() {
-        return true;
+fn bad_thrift() -> ViewerError {
+    ViewerError::Read("The Parquet Thrift metadata is malformed.".into())
+}
+
+fn expect_thrift(found: u8, expected: u8) -> Result<(), ViewerError> {
+    if found != expected {
+        return Err(bad_thrift());
     }
+    Ok(())
+}
+
+fn skip_field(cursor: &mut CompactCursor<'_>, field_type: u8) -> Result<(), ViewerError> {
+    if !skip_thrift_value(cursor, field_type, 16, false) {
+        return Err(bad_thrift());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum FooterStruct {
+    Group,
+    Chunk,
+    Column,
+    SizeStatistics,
+}
+
+fn check_list(
+    cursor: &mut CompactCursor<'_>,
+    field_type: u8,
+    item: u8,
+    limit: usize,
+) -> Result<usize, ViewerError> {
+    expect_thrift(field_type, 9)?;
+    let (item_type, count) = cursor.list_header().ok_or_else(bad_thrift)?;
+    if count != 0 {
+        expect_thrift(item_type, item)?;
+    }
+    if count as usize > limit {
+        return Err(ViewerError::Unsupported(
+            "The Parquet footer exceeds its columns, row groups or metadata limit.".into(),
+        ));
+    }
+    Ok(count as usize)
+}
+
+// Parquet's footer decoder reads some known fields by ID without checking the
+// wire type. Check those layouts as well as generic Thrift bounds so a skip
+// here cannot be interpreted as a large allocation or recursion there.
+fn bounded_thrift_footer(footer: &[u8]) -> Result<(), ViewerError> {
     let mut cursor = CompactCursor {
         buf: footer,
         position: 0,
     };
-    skip_thrift_value(&mut cursor, 12, 32, false) && cursor.position == footer.len()
+    let mut last = 0;
+    while let Some((id, kind)) = cursor.field(&mut last)? {
+        match id {
+            1 | 3 | 6 => {
+                expect_thrift(
+                    kind,
+                    match id {
+                        1 => 5,
+                        3 => 6,
+                        _ => 8,
+                    },
+                )?;
+                skip_field(&mut cursor, kind)?;
+            }
+            2 => {
+                let count = check_list(&mut cursor, kind, 12, MAX_COLUMNS + 1)?;
+                if count <= 1 {
+                    return Err(bad_thrift());
+                }
+                for index in 0..count {
+                    scan_schema_element(&mut cursor, (index == 0).then_some(count - 1))?;
+                }
+            }
+            4 => {
+                let count = check_list(&mut cursor, kind, 12, MAX_ROW_GROUPS)?;
+                for _ in 0..count {
+                    scan_footer_struct(&mut cursor, FooterStruct::Group)?;
+                }
+            }
+            5 | 7 => {
+                let count = check_list(
+                    &mut cursor,
+                    kind,
+                    12,
+                    if id == 5 { 128 } else { MAX_COLUMNS },
+                )?;
+                for _ in 0..count {
+                    skip_field(&mut cursor, 12)?;
+                }
+            }
+            8 | 9 => {
+                return Err(ViewerError::Unsupported(
+                    "Encrypted Parquet is not supported for preview.".into(),
+                ))
+            }
+            _ => skip_field(&mut cursor, kind)?,
+        }
+    }
+    if cursor.remaining() != 0 {
+        return Err(bad_thrift());
+    }
+    Ok(())
+}
+
+fn scan_schema_element(
+    cursor: &mut CompactCursor<'_>,
+    root_children: Option<usize>,
+) -> Result<(), ViewerError> {
+    let mut last = 0;
+    let mut has_type = false;
+    let mut children = 0;
+    while let Some((id, kind)) = cursor.field(&mut last)? {
+        match id {
+            1..=3 | 6..=9 => {
+                expect_thrift(kind, 5)?;
+                has_type |= id == 1;
+                skip_field(cursor, kind)?;
+            }
+            4 => {
+                expect_thrift(kind, 8)?;
+                let len = usize::try_from(cursor.read_varint().ok_or_else(bad_thrift)?)
+                    .map_err(|_| bad_thrift())?;
+                if len > MAX_COLUMN_NAME_BYTES {
+                    return Err(ViewerError::Unsupported(
+                        "A Parquet column name exceeds the preview schema limit.".into(),
+                    ));
+                }
+                if !cursor.skip_bytes(len) {
+                    return Err(bad_thrift());
+                }
+            }
+            5 => {
+                expect_thrift(kind, 5)?;
+                children = cursor.read_zigzag_i32().ok_or_else(bad_thrift)?;
+            }
+            10 => {
+                expect_thrift(kind, 12)?;
+                skip_field(cursor, kind)?;
+            }
+            _ => skip_field(cursor, kind)?,
+        }
+    }
+    if has_type != root_children.is_none() || children != root_children.unwrap_or(0) as i32 {
+        return Err(ViewerError::Unsupported(
+            "Only flat Parquet schemas are supported for preview.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn scan_footer_struct(
+    cursor: &mut CompactCursor<'_>,
+    structure: FooterStruct,
+) -> Result<(), ViewerError> {
+    use FooterStruct::*;
+    let mut last = 0;
+    while let Some((id, kind)) = cursor.field(&mut last)? {
+        match (structure, id) {
+            (Group, 1) => {
+                let count = check_list(cursor, kind, 12, MAX_COLUMNS)?;
+                for _ in 0..count {
+                    scan_footer_struct(cursor, Chunk)?;
+                }
+            }
+            (Chunk, 3) | (Column, 16) => {
+                expect_thrift(kind, 12)?;
+                scan_footer_struct(
+                    cursor,
+                    if matches!(structure, Chunk) {
+                        Column
+                    } else {
+                        SizeStatistics
+                    },
+                )?;
+            }
+            (Group, 4) | (Column, 13) => {
+                let count = check_list(cursor, kind, 12, MAX_COLUMNS)?;
+                for _ in 0..count {
+                    skip_field(cursor, 12)?;
+                }
+            }
+            (Column, 2) | (SizeStatistics, 2 | 3) => {
+                let elem = if matches!(structure, Column) { 5 } else { 6 };
+                let count = check_list(cursor, kind, elem, MAX_COLUMNS)?;
+                for _ in 0..count {
+                    skip_field(cursor, elem)?;
+                }
+            }
+            (Chunk, 1 | 8 | 9) | (Column, 17) => {
+                return Err(ViewerError::Unsupported(
+                    "External, encrypted, or geospatial Parquet metadata is not supported.".into(),
+                ))
+            }
+            _ => {
+                let expected = match (structure, id) {
+                    (Group, 2 | 3 | 5 | 6)
+                    | (Chunk, 2 | 4 | 6)
+                    | (Column, 5..=7 | 9..=11 | 14)
+                    | (SizeStatistics, 1) => 6,
+                    (Group, 7) => 4,
+                    (Chunk, 5 | 7) | (Column, 1 | 4 | 15) => 5,
+                    (Column, 12) => 12,
+                    _ => kind,
+                };
+                expect_thrift(kind, expected)?;
+                skip_field(cursor, kind)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_page_header(slice: &[u8]) -> Result<(PageHeaderInfo, usize), ViewerError> {
-    let limit = slice.len().min(MAX_PAGE_HEADER_BYTES);
     let mut cursor = CompactCursor {
-        buf: &slice[..limit],
+        buf: &slice[..slice.len().min(MAX_PAGE_HEADER_BYTES)],
         position: 0,
     };
-    let mut last_field_id = 0i16;
-    let mut page_type = None;
-    let mut uncompressed_size = None;
-    let mut compressed_size = None;
-    loop {
-        let Some(header) = cursor.read_byte() else {
-            return Err(ViewerError::Read(
-                "The Parquet page header is truncated or too large.".into(),
-            ));
-        };
-        if header == 0 {
-            break;
-        }
-        let field_type = header & 0x0f;
-        let delta = i16::from(header >> 4);
-        let field_id = if delta == 0 {
-            cursor.read_zigzag_i16().ok_or_else(|| {
-                ViewerError::Read("The Parquet page header field id is malformed.".into())
-            })?
-        } else {
-            last_field_id.checked_add(delta).ok_or_else(|| {
-                ViewerError::Read("The Parquet page header field id overflows.".into())
-            })?
-        };
-        if field_id <= 0 {
-            return Err(ViewerError::Read(
-                "The Parquet page header has an invalid field id.".into(),
-            ));
-        }
-        last_field_id = field_id;
-        match field_id {
-            1 => {
-                if field_type != 5 {
-                    return Err(ViewerError::Read(
-                        "The Parquet page type field is malformed.".into(),
-                    ));
-                }
-                page_type = Some(cursor.read_zigzag_i32().ok_or_else(|| {
-                    ViewerError::Read("The Parquet page type is malformed.".into())
-                })?);
-            }
-            2 => {
-                if field_type != 5 {
-                    return Err(ViewerError::Read(
-                        "The Parquet page size field is malformed.".into(),
-                    ));
-                }
-                uncompressed_size = Some(cursor.read_zigzag_i32().ok_or_else(|| {
-                    ViewerError::Read("The Parquet page size is malformed.".into())
-                })?);
-            }
-            3 => {
-                if field_type != 5 {
-                    return Err(ViewerError::Read(
-                        "The Parquet page size field is malformed.".into(),
-                    ));
-                }
-                compressed_size = Some(cursor.read_zigzag_i32().ok_or_else(|| {
-                    ViewerError::Read("The Parquet page size is malformed.".into())
-                })?);
-            }
-            _ => {
-                if !skip_thrift_value(&mut cursor, field_type, 16, false) {
-                    return Err(ViewerError::Read(
-                        "The Parquet page header metadata is malformed.".into(),
-                    ));
+    let mut last = 0;
+    let mut sizes = [-1; 3];
+    let mut body = None;
+    while let Some((id, kind)) = cursor.field(&mut last)? {
+        match id {
+            1..=4 => {
+                expect_thrift(kind, 5)?;
+                let value = cursor.read_zigzag_i32().ok_or_else(bad_thrift)?;
+                if id < 4 {
+                    sizes[id as usize - 1] = value;
                 }
             }
+            5 | 7 => {
+                if body.is_some() {
+                    return Err(bad_page());
+                }
+                expect_thrift(kind, 12)?;
+                body = Some(page_fields(&mut cursor, id == 7)?);
+            }
+            6 | 8 => {
+                return Err(ViewerError::Unsupported(
+                    "Only Parquet V1 data and dictionary pages are supported.".into(),
+                ))
+            }
+            _ => skip_field(&mut cursor, kind)?,
         }
     }
-    let consumed = cursor.position;
-    if consumed > MAX_PAGE_HEADER_BYTES {
-        return Err(ViewerError::Unsupported(format!(
-            "A Parquet page header exceeds the {} KiB preview limit.",
-            MAX_PAGE_HEADER_BYTES / 1024
-        )));
+    let [page_type, uncompressed_size, compressed_size] = sizes;
+    let (kind, values) = body.ok_or_else(bad_page)?;
+    if uncompressed_size < 0
+        || compressed_size < 0
+        || !matches!(
+            (&kind, page_type),
+            (PageKind::Data { .. }, 0) | (PageKind::Dictionary, 2)
+        )
+    {
+        return Err(bad_page());
     }
-    let page_type = page_type
-        .ok_or_else(|| ViewerError::Read("The Parquet page header is missing its type.".into()))?;
-    if !(0..=3).contains(&page_type) {
-        return Err(ViewerError::Read(
-            "The Parquet page has an unknown type.".into(),
-        ));
-    }
-    let uncompressed_size = uncompressed_size
-        .ok_or_else(|| ViewerError::Read("The Parquet page header is missing its size.".into()))?;
-    let compressed_size = compressed_size.ok_or_else(|| {
-        ViewerError::Read("The Parquet page header is missing its compressed size.".into())
-    })?;
     Ok((
         PageHeaderInfo {
-            page_type,
+            kind,
             uncompressed_size,
             compressed_size,
+            values,
         },
-        consumed,
+        cursor.position,
     ))
+}
+
+fn page_fields(
+    cursor: &mut CompactCursor<'_>,
+    dictionary: bool,
+) -> Result<(PageKind, usize), ViewerError> {
+    let mut last = 0;
+    let mut fields = [-1; 4];
+    while let Some((id, kind)) = cursor.field(&mut last)? {
+        if id <= if dictionary { 2 } else { 4 } {
+            expect_thrift(kind, 5)?;
+            fields[id as usize - 1] = cursor.read_zigzag_i32().ok_or_else(bad_thrift)?;
+        } else {
+            if dictionary && id == 3 && !matches!(kind, 1 | 2) {
+                return Err(bad_thrift());
+            }
+            if !dictionary && id == 5 {
+                expect_thrift(kind, 12)?;
+            }
+            skip_field(cursor, kind)?;
+        }
+    }
+    let [values, encoding, definition, repetition] = fields;
+    let values = usize::try_from(values).map_err(|_| bad_page())?;
+    let kind = if dictionary && matches!(encoding, 0 | 2) {
+        PageKind::Dictionary
+    } else if !dictionary && matches!(encoding, 0 | 2 | 8) && definition == 3 && repetition == 3 {
+        PageKind::Data {
+            dictionary: encoding != 0,
+        }
+    } else {
+        return Err(ViewerError::Unsupported(
+            "This Parquet page encoding is not supported for preview.".into(),
+        ));
+    };
+    Ok((kind, values))
 }
 
 // ---------------------------------------------------------------------------
@@ -1741,7 +2269,9 @@ fn clean_text(value: &str) -> String {
     value
         .chars()
         .map(|ch| {
-            if ch.is_control() && ch != '\n' && ch != '\t' {
+            if (ch.is_control() && ch != '\n' && ch != '\t')
+                || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
                 ' '
             } else {
                 ch
@@ -1780,7 +2310,7 @@ mod tests {
     #[test]
     fn parses_config_split_metadata_and_falls_back_on_invalid_yaml() {
         let readme = "---\nconfigs:\n- config_name: tiny\n  data_files:\n  - split: train\n    path: data/train-*.parquet\n  - split: test\n    path:\n    - data/test.parquet\n---\n# Hi\n";
-        let rules = parse_split_rules(Some(readme));
+        let rules = parse_split_rules(frontmatter(readme).unwrap());
         assert_eq!(
             rules,
             vec![
@@ -1802,35 +2332,85 @@ mod tests {
             "other.parquet".to_owned(),
         ];
         assert_eq!(assign_files(&paths, &rules), vec![Some(0), Some(1), None]);
-        assert!(parse_split_rules(Some("---\nconfigs: [unterminated\n---")).is_empty());
-        assert!(parse_split_rules(Some("# no frontmatter")).is_empty());
+        assert!(parse_split_rules("configs: [unterminated").is_empty());
+        assert!(parse_split_rules("configs: &anchor []").is_empty());
+        assert!(frontmatter("# no frontmatter").is_none());
+        let mut conflicting = rules;
+        conflicting.push(SplitRule {
+            config: "tiny".into(),
+            split: "other".into(),
+            pattern: "data/*.parquet".into(),
+        });
+        assert_eq!(assign_files(&paths, &conflicting), vec![None, None, None]);
     }
 
     #[test]
     fn glob_matching_is_bounded_and_literal() {
-        assert!(glob_match("data/*.parquet", "data/a.parquet"));
-        assert!(glob_match("data/??-*.parquet", "data/01-a.parquet"));
-        assert!(!glob_match("data/*.parquet", "other/a.parquet"));
-        assert!(glob_match("**", "a/b/c.parquet"));
-        assert!(glob_match("*", ""));
+        let mut budget = MAX_MATCH_STEPS;
+        assert_eq!(
+            glob_match("data/*.parquet", "data/a.parquet", &mut budget),
+            Some(true)
+        );
+        assert_eq!(
+            glob_match("data/??-*.parquet", "data/01-a.parquet", &mut budget),
+            Some(true)
+        );
+        assert_eq!(
+            glob_match("data/*.parquet", "other/a.parquet", &mut budget),
+            Some(false)
+        );
+        assert_eq!(
+            glob_match("data/*.parquet", "data/nested/a.parquet", &mut budget),
+            Some(false)
+        );
+        assert_eq!(glob_match("*", "a", &mut 1), None);
     }
 
     #[test]
     fn page_header_parser_rejects_truncated_or_oversized_headers() {
-        // PageHeader { type: DATA_PAGE (0), uncompressed_size: 7, compressed_size: 5 }
-        // field 1 (delta 1, i32): 0x15 0x00
-        // field 2 (delta 1, i32): 0x15 0x0e
-        // field 3 (delta 1, i32): 0x15 0x0a
-        // stop: 0x00
-        let mut bytes = vec![0x15, 0x00, 0x15, 14, 0x15, 10, 0x00];
-        let (header, consumed) = parse_page_header(&bytes).unwrap();
+        // V1 data page with two plain values and RLE levels.
+        let bytes = [
+            0x15, 0, 0x15, 14, 0x15, 10, 0x2c, 0x15, 4, 0x15, 0, 0x15, 6, 0x15, 6, 0, 0,
+        ];
+        let (header, consumed) = parse_page_header(&bytes).ok().unwrap();
         assert_eq!(consumed, bytes.len());
-        assert_eq!(header.page_type, 0);
+        assert!(matches!(header.kind, PageKind::Data { dictionary: false }));
+        assert_eq!(header.values, 2);
         assert_eq!(header.uncompressed_size, 7);
         assert_eq!(header.compressed_size, 5);
         assert!(parse_page_header(&bytes[..bytes.len() - 1]).is_err());
-        bytes.extend(std::iter::repeat_n(0x08, MAX_PAGE_HEADER_BYTES + 8));
-        assert!(parse_page_header(&bytes).is_err());
+        assert!(parse_page_header(&vec![0x15; MAX_PAGE_HEADER_BYTES + 8]).is_err());
+    }
+
+    #[test]
+    fn verifies_packed_and_repeated_definition_levels() {
+        let levels = [0b0000_0011, 0b0001_0011];
+        assert_eq!(count_rle(&levels, 1, 6, 2), Some(3));
+        assert_eq!(count_rle(&[12, 1], 1, 6, 2), Some(6));
+        assert_eq!(count_rle(&levels[..1], 1, 6, 2), None);
+        assert_eq!(count_rle(&[], 1, 0, 2), Some(0));
+    }
+
+    #[tokio::test]
+    async fn timed_out_waiter_keeps_worker_capacity() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let (finish, held) = tokio::sync::oneshot::channel::<()>();
+        let result = permitted_job(
+            permit,
+            Instant::now() + Duration::from_millis(10),
+            async move {
+                let _ = held.await;
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(semaphore.clone().try_acquire_owned().is_err());
+        finish.send(()).unwrap();
+        let _permit = tokio::time::timeout(Duration::from_secs(1), semaphore.acquire())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
@@ -1840,6 +2420,6 @@ mod tests {
         assert_eq!(text.len(), MAX_CELL_BYTES);
         let (text, truncated) = bounded_cell("a\0b\u{202e}c");
         assert!(!truncated);
-        assert_eq!(text, "a b\u{202e}c");
+        assert_eq!(text, "a b c");
     }
 }

@@ -17,7 +17,7 @@ use crate::account::VisibilityForm;
 use crate::browse::{PageQuery, Pager, PER_PAGE};
 use crate::cards::render_card;
 use crate::routes::{file_url, repo_url, segment, transport_url, RepoPage};
-use crate::viewer::{self, ViewerQuery, ViewerView};
+use crate::viewer::{self, ViewerQuery};
 use crate::views::{date, form, query, render, render_with_status, size, Context, WebError};
 use crate::WebState;
 
@@ -156,7 +156,7 @@ struct Card {
     legacy: String,
     python: String,
     clone: String,
-    viewer: Option<ViewerView>,
+    viewer_html: Option<String>,
 }
 
 struct Tag {
@@ -172,7 +172,12 @@ async fn card(
     git: &GitRepo,
     request: Request,
 ) -> Result<Response, WebError> {
-    let query = query::<ViewerQuery>(&request)?;
+    let is_dataset = row.kind() == RepoType::Dataset;
+    let query = if is_dataset {
+        query::<ViewerQuery>(&request)?
+    } else {
+        ViewerQuery::default()
+    };
     let requested_commit = match query.commit.as_deref() {
         Some(commit)
             if commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
@@ -188,7 +193,10 @@ async fn card(
         None => None,
     };
     let resolved_commit = match requested_commit {
-        Some(commit) => Some(git.resolve_rev(&commit).await?.commit),
+        Some(commit) => {
+            git.verify_commit_pin(&commit).await?;
+            Some(commit)
+        }
         None => match git.resolve_rev(&row.default_branch).await {
             Ok(resolved) => Some(resolved.commit),
             Err(HfError::RevisionNotFound) => None,
@@ -206,7 +214,12 @@ async fn card(
                 let bytes = git.read_blob(&entry.blob_oid, Some(CARD_CAP)).await?;
                 match String::from_utf8(bytes) {
                     Ok(text) => {
-                        let html = render_card(&text, &repo.base, &repo.transport, commit);
+                        let rev = if is_dataset {
+                            commit
+                        } else {
+                            &row.default_branch
+                        };
+                        let html = render_card(&text, &repo.base, &repo.transport, rev);
                         readme_text = Some(text);
                         (
                             (!html.trim().is_empty()).then_some(html),
@@ -228,19 +241,18 @@ async fn card(
             "No commits yet. Push a README.md to get this repository started.",
         ),
     };
-    let viewer = if row.kind() == RepoType::Dataset {
-        Some(
-            viewer::preview(
-                state,
-                row,
-                git,
-                &repo.base,
-                resolved_commit.as_deref(),
-                readme_text.as_deref(),
-                &query,
-            )
-            .await?,
+    let viewer_html = if is_dataset {
+        let view = viewer::preview(
+            state,
+            row,
+            git,
+            &repo.base,
+            resolved_commit.as_deref(),
+            readme_text.as_deref(),
+            &query,
         )
+        .await?;
+        Some(viewer::render_preview(&view)?)
     } else {
         None
     };
@@ -313,7 +325,7 @@ async fn card(
         updated: date(row.updated_at),
         pipeline: row.pipeline_tag.clone(),
         library: row.library_name.clone(),
-        viewer,
+        viewer_html,
     })?;
     response.headers_mut().insert(
         header::CACHE_CONTROL,

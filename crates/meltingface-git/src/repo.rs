@@ -166,6 +166,27 @@ impl GitRepo {
             .await
     }
 
+    /// Check an exact, repo-local commit pin without falling back to ref names,
+    /// peeling tags, or loading arbitrary object bodies.
+    pub async fn verify_commit_pin(&self, sha: &str) -> Result<(), HfError> {
+        if !is_sha1_hex(sha) {
+            return Err(HfError::RevisionNotFound);
+        }
+        let oid = ObjectId::from_hex(sha.as_bytes()).map_err(|_| HfError::RevisionNotFound)?;
+        self.with_repo(move |repo| {
+            if repo
+                .try_find_header(oid)
+                .map_err(gix_error)?
+                .is_some_and(|header| header.kind() == gix::objs::Kind::Commit)
+            {
+                Ok(())
+            } else {
+                Err(HfError::RevisionNotFound)
+            }
+        })
+        .await
+    }
+
     /// Resolve only the named branch, without revision syntax or tag fallback.
     /// Does blocking I/O, including opening the repo.
     pub fn read_branch_commit(path: &Path, name: &str) -> Result<Option<String>, HfError> {

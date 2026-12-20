@@ -1,9 +1,10 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow_array::{
-    ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
-    Time32MillisecondArray,
+    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    StructArray, Time32MillisecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use axum::body::{to_bytes, Body};
@@ -13,14 +14,16 @@ use bytes::Bytes;
 use meltingface_api::AppState;
 use meltingface_auth::AuthConfig;
 use meltingface_core::{Config, RepoId, RepoType, S3Config};
-use meltingface_db::Repo;
+use meltingface_db::{NewMirror, Repo};
 use meltingface_git::{CommitBuilder, RefExpect, Signature};
 use meltingface_service::{users, Hub};
-use meltingface_store::{read_stream, LfsPointer};
+use meltingface_store::{
+    read_stream, BlobReader, BlobStore, ByteStream, DynBlobStore, LfsPointer, Oid, StoreError,
+};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::metadata::ParquetMetaDataReader;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use tower::ServiceExt;
 
 const PASSWORD: &str = "test-password";
@@ -29,6 +32,78 @@ struct Fixture {
     _temp: tempfile::TempDir,
     hub: Arc<Hub>,
     router: axum::Router,
+    reads: Arc<Mutex<Vec<ReadCall>>>,
+    upstream: String,
+    upstream_hits: Arc<AtomicUsize>,
+    upstream_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.upstream_task.abort();
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadCall {
+    Head(Oid),
+    Whole(Oid),
+    Range(Oid, u64, Option<u64>),
+}
+
+struct RecordingStore {
+    inner: DynBlobStore,
+    calls: Arc<Mutex<Vec<ReadCall>>>,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for RecordingStore {
+    async fn exists(&self, oid: &Oid) -> Result<bool, StoreError> {
+        self.calls.lock().unwrap().push(ReadCall::Head(oid.clone()));
+        self.inner.exists(oid).await
+    }
+
+    async fn size(&self, oid: &Oid) -> Result<u64, StoreError> {
+        self.calls.lock().unwrap().push(ReadCall::Head(oid.clone()));
+        self.inner.size(oid).await
+    }
+
+    async fn open_read(&self, oid: &Oid) -> Result<BlobReader, StoreError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(ReadCall::Whole(oid.clone()));
+        self.inner.open_read(oid).await
+    }
+
+    async fn open_range(
+        &self,
+        oid: &Oid,
+        start: u64,
+        len: Option<u64>,
+    ) -> Result<BlobReader, StoreError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(ReadCall::Range(oid.clone(), start, len));
+        self.inner.open_range(oid, start, len).await
+    }
+
+    async fn put_stream(
+        &self,
+        expected: Option<(Oid, u64)>,
+        stream: ByteStream,
+    ) -> Result<(Oid, u64), StoreError> {
+        self.inner.put_stream(expected, stream).await
+    }
+
+    async fn delete(&self, oid: &Oid) -> Result<bool, StoreError> {
+        self.inner.delete(oid).await
+    }
+
+    async fn list(&self) -> Result<Vec<Oid>, StoreError> {
+        self.inner.list().await
+    }
 }
 
 impl Fixture {
@@ -38,6 +113,18 @@ impl Fixture {
 
     async fn with_s3(addr: Option<SocketAddr>) -> Self {
         let temp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}", listener.local_addr().unwrap());
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits = upstream_hits.clone();
+        let trap = axum::Router::new().fallback(move || {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                StatusCode::IM_A_TEAPOT
+            }
+        });
+        let upstream_task = tokio::spawn(async move { axum::serve(listener, trap).await.unwrap() });
         let lfs_s3 = addr.map(|addr| S3Config {
             bucket: "melt-test".into(),
             region: "us-east-1".into(),
@@ -49,15 +136,20 @@ impl Fixture {
             allow_http: true,
             virtual_hosted_style: false,
         });
-        let hub = Arc::new(
-            Hub::open(&Config {
-                data_dir: temp.path().join("hub"),
-                lfs_s3,
-                ..Config::default()
-            })
-            .await
-            .unwrap(),
-        );
+        let mut hub = Hub::open(&Config {
+            data_dir: temp.path().join("hub"),
+            lfs_s3,
+            upstream_allowlist: vec![upstream.clone()],
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        hub.store = Arc::new(RecordingStore {
+            inner: hub.store.clone(),
+            calls: reads.clone(),
+        });
+        let hub = Arc::new(hub);
         users::create_user(&hub, "admin-user", None, PASSWORD, true)
             .await
             .unwrap();
@@ -74,6 +166,10 @@ impl Fixture {
             _temp: temp,
             hub,
             router,
+            reads,
+            upstream,
+            upstream_hits,
+            upstream_task,
         }
     }
 
@@ -117,6 +213,27 @@ impl Fixture {
             )
             .await
             .unwrap()
+    }
+
+    fn assert_ranges(&self, pointer: &LfsPointer) {
+        let reads = self.reads.lock().unwrap();
+        assert_eq!(reads.first(), Some(&ReadCall::Head(pointer.oid().clone())));
+        assert!(reads.len() > 4);
+        for call in &reads[1..] {
+            let ReadCall::Range(oid, start, Some(len)) = call else {
+                panic!("unexpected store call: {call:?}")
+            };
+            assert_eq!(oid, pointer.oid());
+            assert!(*len > 0 && *len <= 16 * 1024 * 1024);
+            assert!(*start + *len <= pointer.size());
+            assert!(*len < pointer.size());
+        }
+        assert!(reads.contains(&ReadCall::Range(
+            pointer.oid().clone(),
+            pointer.size() - 8,
+            Some(8)
+        )));
+        assert_eq!(self.upstream_hits.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -277,22 +394,25 @@ async fn parquet_paging_is_file_scoped_nonzero_and_above_the_card_without_readme
     assert!(preview < readme, "preview must be above the README/card");
     assert!(body.contains("Pinned to"));
     assert!(body.contains(&sha));
-    assert!(body.contains("60 total rows in this file"));
+    assert!(body.contains("File metadata reports 60 rows; showing rows 1-25"));
     assert!(body.contains("Int64"));
     assert!(body.contains("Utf8"));
     assert!(body.contains("Boolean"));
     assert!(body.contains("Float64"));
     assert!(body.contains("row-01"));
+    assert!(body.contains("viewer-null"));
     assert!(!body.contains("row-25"));
     assert!(body.contains(&format!(
-        "/datasets/acme/paged?commit={sha}&file=data%2Fpaged.parquet&page=2"
+        "/datasets/acme/paged?commit={sha}&#38;file=data%2Fpaged%2Eparquet&#38;page=2"
     )));
+    fx.assert_ranges(&pointer);
 
     let page2_path = format!("/datasets/acme/paged?commit={sha}&file=data%2Fpaged.parquet&page=2");
     let page2 = text(fx.get(&page2_path, "").await).await;
     assert!(page2.contains("row-25"));
     assert!(page2.contains("row-49"));
     assert!(!page2.contains("row-01"));
+    assert!(page2.contains("showing rows 26-50"));
     assert!(page2.contains("Page 2"));
 
     let page3_path = format!("/datasets/acme/paged?commit={sha}&file=data%2Fpaged.parquet&page=3");
@@ -342,8 +462,8 @@ async fn hostile_cells_are_escaped_and_long_cells_are_truncated() {
     assert!(body.contains("dataset-preview"));
     assert!(!body.contains("<script>alert(\"x\")"));
     assert!(!body.contains("<img src=x"));
-    assert!(body.contains("&lt;script&gt;alert"));
-    assert!(body.contains("&lt;b&gt;payload&lt;/b&gt;"));
+    assert!(body.contains("&#60;script&#62;alert"));
+    assert!(body.contains("&#60;b&#62;payload&#60;/b&#62;"));
     assert!(body.contains("viewer-ellipsis"));
     assert!(!body.contains(&"z".repeat(300)));
 }
@@ -371,6 +491,7 @@ async fn private_previews_require_read_access_and_are_not_shared_cached() {
     let denied = fx.get(&pinned, &normal).await;
     assert_eq!(denied.status(), StatusCode::NOT_FOUND);
     assert!(!text(denied).await.contains("row-01"));
+    assert!(fx.reads.lock().unwrap().is_empty());
 
     let admin = fx.login("admin-user").await;
     let allowed = fx.get(&pinned, &admin).await;
@@ -386,7 +507,7 @@ async fn private_previews_require_read_access_and_are_not_shared_cached() {
         .any(|value| value.to_str() == Ok("Cookie")));
     let body = text(allowed).await;
     assert!(body.contains("row-01"));
-    assert!(body.contains("3 total rows in this file"));
+    assert!(body.contains("File metadata reports 3 rows"));
 }
 
 #[tokio::test]
@@ -415,18 +536,29 @@ async fn revision_pins_keep_preview_navigation_on_the_chosen_commit() {
     assert_ne!(old_sha, new_sha);
 
     let current = text(fx.get("/datasets/acme/pinned", "").await).await;
-    assert!(current.contains("30 total rows in this file"));
-    assert!(current.contains("row-25"));
-    assert!(!current.contains("2 total rows in this file"));
+    assert!(current.contains("File metadata reports 30 rows"));
+    assert!(current.contains("row-24"));
+    assert!(!current.contains("row-25"));
 
     let old_url = format!("/datasets/acme/pinned?commit={old_sha}&file=rev.parquet");
     let old = text(fx.get(&old_url, "").await).await;
     assert!(old.contains(&old_sha));
-    assert!(old.contains("2 total rows in this file"));
+    assert!(old.contains("File metadata reports 2 rows"));
     assert!(old.contains("row-01"));
     assert!(!old.contains("row-25"));
     assert!(!old.contains(&new_sha));
     assert!(!old.contains("page=2"));
+
+    let other = fx.dataset("other-pin", false).await;
+    commit_files(&fx.hub, &other, None, &[("rev.parquet", paged_parquet(2))]).await;
+    let wrong_repo = fx
+        .get(
+            &format!("/datasets/acme/other-pin?commit={old_sha}&file=rev.parquet"),
+            "",
+        )
+        .await;
+    assert_eq!(wrong_repo.status(), StatusCode::NOT_FOUND);
+    assert!(!text(wrong_repo).await.contains("row-01"));
 }
 
 #[tokio::test]
@@ -434,7 +566,7 @@ async fn split_grouping_uses_declared_metadata_and_falls_back_to_paths() {
     let fx = Fixture::start().await;
     let repo = fx.dataset("grouped", false).await;
     let train = paged_parquet(2);
-    let test = paged_parquet(2);
+    let test = paged_parquet(4);
     let train_pointer = store_lfs(&fx.hub, &repo, &train).await;
     let test_pointer = store_lfs(&fx.hub, &repo, &test).await;
     let readme = b"---\nconfigs:\n- config_name: tiny\n  data_files:\n  - split: train\n    path: data/train-*.parquet\n  - split: test\n    path: data/test.parquet\n---\n# Grouped\n";
@@ -463,6 +595,25 @@ async fn split_grouping_uses_declared_metadata_and_falls_back_to_paths() {
     assert!(body.contains("test"));
     assert!(body.contains("data/test.parquet"));
     assert!(!body.contains("viewer-file-flat"));
+    assert!(body.contains("File metadata reports 2 rows"));
+    let selected = text(
+        fx.get(
+            &format!("/datasets/acme/grouped?commit={sha}&config=tiny&split=test"),
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert!(selected.contains("row-03"));
+    let mismatched = fx
+        .get(
+            &format!(
+                "/datasets/acme/grouped?commit={sha}&file=data%2Ftrain-000.parquet&split=test"
+            ),
+            "",
+        )
+        .await;
+    assert_eq!(mismatched.status(), StatusCode::NOT_FOUND);
 
     // Malformed metadata must not be guessed; fall back to path selection.
     let repo2 = fx.dataset("fallback", false).await;
@@ -497,13 +648,27 @@ async fn split_grouping_uses_declared_metadata_and_falls_back_to_paths() {
 async fn partial_mirror_is_missing_not_empty_and_unclaimed_objects_are_not_probed() {
     let fx = Fixture::start().await;
     let repo = fx.dataset("partial", false).await;
+    fx.hub
+        .db
+        .create_planned_mirror(
+            &NewMirror::new(&repo.id, &fx.upstream, "remote/dataset", RepoType::Dataset),
+            false,
+            "mirror_sync",
+            "{}",
+        )
+        .await
+        .unwrap();
     let present_bytes = paged_parquet(2);
     let present_pointer = store_lfs(&fx.hub, &repo, &present_bytes).await;
 
-    // An object exists in the shared store, but this repository has no claim to it.
-    let unclaimed_pointer = store_object(&fx.hub, &paged_parquet(2)).await;
+    // A different, private repo owns these exact bytes. A public pointer
+    // cannot use the viewer as an oracle for even the object's size.
+    let owner = fx.dataset("private-owner", true).await;
+    let unclaimed_pointer = store_lfs(&fx.hub, &owner, &paged_parquet(9)).await;
     // An object is claimed but its bytes were deleted from the store.
-    let deleted_pointer = store_lfs(&fx.hub, &repo, &paged_parquet(2)).await;
+    let deleted_pointer = store_lfs(&fx.hub, &repo, &paged_parquet(6)).await;
+    assert_ne!(present_pointer.oid(), unclaimed_pointer.oid());
+    assert_ne!(present_pointer.oid(), deleted_pointer.oid());
     assert!(fx.hub.store.delete(deleted_pointer.oid()).await.unwrap());
 
     let sha = commit_files(
@@ -530,6 +695,9 @@ async fn partial_mirror_is_missing_not_empty_and_unclaimed_objects_are_not_probe
     assert!(missing.contains("not available locally"));
     assert!(missing.contains("dataset-preview"));
     assert!(!missing.contains("No Parquet files"));
+    assert!(!missing.contains("File metadata reports"));
+    assert!(!missing.contains("row-08"));
+    assert!(fx.reads.lock().unwrap().is_empty());
 
     let deleted = text(
         fx.get(
@@ -541,6 +709,11 @@ async fn partial_mirror_is_missing_not_empty_and_unclaimed_objects_are_not_probe
     .await;
     assert!(deleted.contains("Missing file"));
     assert!(!deleted.contains("No Parquet files"));
+    assert_eq!(
+        *fx.reads.lock().unwrap(),
+        [ReadCall::Head(deleted_pointer.oid().clone())]
+    );
+    fx.reads.lock().unwrap().clear();
 
     let present = text(
         fx.get(
@@ -551,7 +724,9 @@ async fn partial_mirror_is_missing_not_empty_and_unclaimed_objects_are_not_probe
     )
     .await;
     assert!(present.contains("viewer-table"));
-    assert!(present.contains("2 total rows in this file"));
+    assert!(present.contains("row-01"));
+    assert!(present.contains("File metadata reports 2 rows"));
+    fx.assert_ranges(&present_pointer);
 }
 
 #[tokio::test]
@@ -600,6 +775,24 @@ async fn malformed_oversized_and_unsupported_files_report_explicit_states() {
     let time_bytes = parquet_bytes(time_schema, time_batch, WriterProperties::builder().build());
     let time_pointer = store_lfs(&fx.hub, &repo, &time_bytes).await;
 
+    let nested: StructArray = vec![(
+        Arc::new(Field::new("value", DataType::Int32, false)),
+        Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+    )]
+    .into();
+    let nested_schema = Arc::new(Schema::new(vec![Field::new(
+        "nested",
+        nested.data_type().clone(),
+        false,
+    )]));
+    let nested_batch = RecordBatch::try_new(nested_schema.clone(), vec![Arc::new(nested)]).unwrap();
+    let nested_bytes = parquet_bytes(
+        nested_schema,
+        nested_batch,
+        WriterProperties::builder().build(),
+    );
+    let nested_pointer = store_lfs(&fx.hub, &repo, &nested_bytes).await;
+
     let sha = commit_files(
         &fx.hub,
         &repo,
@@ -609,6 +802,7 @@ async fn malformed_oversized_and_unsupported_files_report_explicit_states() {
             ("b-footer.parquet", bad_footer_pointer.to_bytes()),
             ("c-wide.parquet", wide_pointer.to_bytes()),
             ("d-time.parquet", time_pointer.to_bytes()),
+            ("e-nested.parquet", nested_pointer.to_bytes()),
         ],
     )
     .await;
@@ -655,6 +849,18 @@ async fn malformed_oversized_and_unsupported_files_report_explicit_states() {
     .await;
     assert!(time.contains("Unsupported file"));
     assert!(time.contains("Column type"));
+
+    let nested = text(
+        fx.get(
+            &format!("/datasets/acme/bad?commit={sha}&file=e-nested.parquet"),
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert!(nested.contains("Unsupported file"));
+    assert!(nested.contains("Only flat Parquet schemas"));
+    assert!(!nested.contains("viewer-table"));
 }
 
 #[tokio::test]
@@ -682,6 +888,8 @@ async fn oversized_row_group_and_page_are_reported_as_unsupported() {
         page_batch,
         WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
+            .set_dictionary_enabled(false)
+            .set_statistics_enabled(EnabledStatistics::None)
             .build(),
     );
     let page_pointer = store_lfs(&fx.hub, &repo, &page_bytes).await;
@@ -718,6 +926,102 @@ async fn oversized_row_group_and_page_are_reported_as_unsupported() {
     .await;
     assert!(page.contains("Unsupported file"));
     assert!(page.contains("page"));
+}
+
+#[tokio::test]
+async fn unsupported_dictionary_and_v2_pages_do_not_decode() {
+    let fx = Fixture::start().await;
+    let repo = fx.dataset("encodings", false).await;
+    let schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(StringArray::from(vec!["x".repeat(4097)]))],
+    )
+    .unwrap();
+    let dictionary = parquet_bytes(
+        schema.clone(),
+        batch.clone(),
+        WriterProperties::builder()
+            .set_dictionary_enabled(true)
+            .build(),
+    );
+    let v2 = parquet_bytes(
+        schema,
+        batch,
+        WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(false)
+            .build(),
+    );
+    let sha = commit_files(
+        &fx.hub,
+        &repo,
+        None,
+        &[("dict.parquet", dictionary), ("v2.parquet", v2)],
+    )
+    .await;
+    for (file, message) in [
+        ("dict.parquet", "dictionary value"),
+        ("v2.parquet", "Only Parquet V1"),
+    ] {
+        let body = text(
+            fx.get(
+                &format!("/datasets/acme/encodings?commit={sha}&file={file}"),
+                "",
+            )
+            .await,
+        )
+        .await;
+        assert!(body.contains("Unsupported file"), "{file}");
+        assert!(body.contains(message), "{file}");
+        assert!(!body.contains("viewer-table"), "{file}");
+    }
+    assert!(
+        fx.reads.lock().unwrap().is_empty(),
+        "regular Git files should not probe LFS"
+    );
+}
+
+#[tokio::test]
+async fn regular_git_rows_decode_and_escaped_fragment_limit_is_enforced() {
+    let fx = Fixture::start().await;
+    let repo = fx.dataset("cap", false).await;
+    let schema = Arc::new(Schema::new(
+        (0..40)
+            .map(|i| Field::new(format!("c{i}"), DataType::Utf8, false))
+            .collect::<Vec<_>>(),
+    ));
+    let column = Arc::new(StringArray::from(vec!["&".repeat(256); 25])) as ArrayRef;
+    let batch = RecordBatch::try_new(schema.clone(), vec![column; 40]).unwrap();
+    let escaped = parquet_bytes(
+        schema,
+        batch,
+        WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .build(),
+    );
+    commit_files(
+        &fx.hub,
+        &repo,
+        None,
+        &[
+            ("a-plain.parquet", paged_parquet(2)),
+            ("b-escaped.parquet", escaped),
+        ],
+    )
+    .await;
+
+    let plain = text(fx.get("/datasets/acme/cap", "").await).await;
+    assert!(plain.contains("row-01"));
+    let capped = text(
+        fx.get("/datasets/acme/cap?file=b-escaped.parquet", "")
+            .await,
+    )
+    .await;
+    assert!(capped.contains("The rendered preview exceeds the 512 KiB limit."));
+    assert!(!capped.contains("viewer-table"));
+    assert!(capped.len() <= 512 * 1024);
+    assert!(fx.reads.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -773,5 +1077,8 @@ async fn s3_parquet_preview_uses_bounded_ranges() {
     )
     .await;
     assert!(body.contains("row-25"));
-    assert!(body.contains("60 total rows in this file"));
+    assert!(body.contains("row-49"));
+    assert!(!body.contains("row-01"));
+    assert!(body.contains("File metadata reports 60 rows; showing rows 26-50"));
+    fx.assert_ranges(&pointer);
 }
