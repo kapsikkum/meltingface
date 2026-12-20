@@ -7,7 +7,15 @@
 <div class="cols">
   <div class="repo-main">
     <article class="panel readme">
-      {% if let Some(html) = html %}{{ html|safe }}{% else %}<p class="empty">{{ empty }}</p>{% endif %}
+      <div class="readme-bar">
+        <span class="ficon ficon-file" aria-hidden="true"></span>
+        <span class="readme-file">README.md</span>
+      </div>
+      {% if let Some(html) = html %}
+      <div class="markdown readme-body">{{ html|safe }}</div>
+      {% else %}
+      <p class="empty readme-empty">{{ empty }}</p>
+      {% endif %}
     </article>
   </div>
   <aside class="repo-side">
