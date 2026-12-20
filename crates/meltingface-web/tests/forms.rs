@@ -4,6 +4,7 @@ use axum::body::{to_bytes, Body};
 use axum::extract::Request;
 use axum::http::{header, Method, StatusCode};
 use axum::response::Response;
+use meltingface_api::route::{parse, Route};
 use meltingface_api::AppState;
 use meltingface_auth::AuthConfig;
 use meltingface_core::{Config, RepoId, RepoType};
@@ -11,6 +12,9 @@ use meltingface_service::{users, Hub};
 use tower::ServiceExt;
 
 const ENDPOINT: &str = "http://upstream.test/hub";
+const OTHER_ENDPOINT: &str = "http://other-upstream.test/hub";
+const MARKUP: &str = "demo\"><tag>&";
+const ESCAPED: &str = "demo&#34;&#62;&#60;tag&#62;&#38;";
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -23,7 +27,7 @@ impl Fixture {
         let temp = tempfile::tempdir().unwrap();
         let cfg = Config {
             data_dir: temp.path().join("hub"),
-            upstream_allowlist: vec![ENDPOINT.to_owned()],
+            upstream_allowlist: vec![ENDPOINT.to_owned(), OTHER_ENDPOINT.to_owned()],
             ..Config::default()
         };
         let hub = Arc::new(Hub::open(&cfg).await.unwrap());
@@ -127,14 +131,18 @@ async fn text(response: Response) -> String {
 #[tokio::test]
 async fn create_repo_form_validates_inline_and_preserves_safe_fields() {
     let fx = Fixture::start().await;
-    let (session, csrf) = fx.login("alice").await;
+    users::create_org(&fx.hub, "team").await.unwrap();
+    users::add_org_member(&fx.hub, "team", "bob", "write")
+        .await
+        .unwrap();
+    let (session, csrf) = fx.login("bob").await;
 
     let bad_csrf = form(&[
         ("csrf", "bogus"),
-        ("owner", "alice"),
+        ("owner", "team"),
         ("name", "good-name"),
-        ("kind", "model"),
-        ("visibility", "public"),
+        ("kind", "dataset"),
+        ("visibility", "private"),
     ]);
     assert_eq!(
         fx.request(Method::POST, "/new", &session, &bad_csrf)
@@ -145,22 +153,24 @@ async fn create_repo_form_validates_inline_and_preserves_safe_fields() {
 
     let bad_name = form(&[
         ("csrf", &csrf),
-        ("owner", "alice"),
-        ("name", "-bad"),
+        ("owner", "team"),
+        ("name", MARKUP),
         ("kind", "dataset"),
         ("visibility", "private"),
     ]);
     let response = fx.request(Method::POST, "/new", &session, &bad_name).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let page = text(response).await;
-    assert!(page.contains("invalid repo id segment"), "{page}");
-    assert!(page.contains("value=\"-bad\""));
+    assert!(page.contains("role=\"alert\">Use 1–96 letters"));
+    assert!(page.contains(&format!("name=\"name\" value=\"{ESCAPED}\"")));
+    assert!(!page.contains(MARKUP));
+    assert!(page.contains("value=\"team\" selected"));
     assert!(page.contains("value=\"dataset\" selected"));
     assert!(page.contains("value=\"private\" checked"));
 
     let bad_visibility = form(&[
         ("csrf", &csrf),
-        ("owner", "alice"),
+        ("owner", "team"),
         ("name", "good-name"),
         ("kind", "dataset"),
         ("visibility", "secret"),
@@ -173,7 +183,9 @@ async fn create_repo_form_validates_inline_and_preserves_safe_fields() {
     assert!(page.contains("Choose public or private."));
     assert!(page.contains("value=\"good-name\""));
     assert!(page.contains("value=\"dataset\" selected"));
-    let id = RepoId::parse("alice/good-name").unwrap();
+    assert!(!page.contains("value=\"public\" checked"));
+    assert!(!page.contains("value=\"private\" checked"));
+    let id = RepoId::parse("team/good-name").unwrap();
     assert!(fx
         .hub
         .find_repo(RepoType::Dataset, &id)
@@ -181,9 +193,29 @@ async fn create_repo_form_validates_inline_and_preserves_safe_fields() {
         .unwrap()
         .is_none());
 
+    for owner in ["alice", "missing-owner"] {
+        let request = form(&[
+            ("csrf", &csrf),
+            ("owner", owner),
+            ("name", "good-name"),
+            ("kind", "dataset"),
+            ("visibility", "private"),
+        ]);
+        let response = fx.request(Method::POST, "/new", &session, &request).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!text(response).await.contains(owner));
+        let denied_id = RepoId::new(Some(owner.to_owned()), "good-name").unwrap();
+        assert!(fx
+            .hub
+            .find_repo(RepoType::Dataset, &denied_id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     let valid = form(&[
         ("csrf", &csrf),
-        ("owner", "alice"),
+        ("owner", "team"),
         ("name", "good-name"),
         ("kind", "dataset"),
         ("visibility", "private"),
@@ -192,7 +224,7 @@ async fn create_repo_form_validates_inline_and_preserves_safe_fields() {
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         response.headers()[header::LOCATION].to_str().unwrap(),
-        "/datasets/alice/good-name"
+        "/datasets/team/good-name"
     );
     let repo = fx
         .hub
@@ -202,11 +234,29 @@ async fn create_repo_form_validates_inline_and_preserves_safe_fields() {
         .unwrap();
     assert!(repo.private);
 
-    let duplicate = fx.request(Method::POST, "/new", &session, &valid).await;
+    let duplicate = fx
+        .request(
+            Method::POST,
+            "/new",
+            &session,
+            &valid.replace("visibility=private", "visibility=public"),
+        )
+        .await;
     assert_eq!(duplicate.status(), StatusCode::CONFLICT);
     let page = text(duplicate).await;
+    assert!(page.contains("role=\"alert\">A repository of this type already exists"));
+    assert!(page.contains("value=\"team\" selected"));
     assert!(page.contains("value=\"good-name\""));
     assert!(page.contains("value=\"dataset\" selected"));
+    assert!(page.contains("value=\"public\" checked"));
+    let unchanged = fx
+        .hub
+        .find_repo(RepoType::Dataset, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.id, repo.id);
+    assert!(unchanged.private);
 }
 
 #[tokio::test]
@@ -214,18 +264,15 @@ async fn token_form_validates_inline_and_never_replays_secrets() {
     let fx = Fixture::start().await;
     let (session, csrf) = fx.login("alice").await;
 
-    let bad_scope = form(&[
-        ("csrf", &csrf),
-        ("name", "laptop"),
-        ("scope", "admin"),
-    ]);
+    let bad_scope = form(&[("csrf", &csrf), ("name", MARKUP), ("scope", "admin")]);
     let response = fx
         .request(Method::POST, "/settings/tokens", &session, &bad_scope)
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let page = text(response).await;
-    assert!(page.contains("Choose read or write for the token scope."));
-    assert!(page.contains("value=\"laptop\""));
+    assert!(page.contains("role=\"alert\">Choose read or write for the token scope."));
+    assert!(page.contains(&format!("name=\"name\" value=\"{ESCAPED}\"")));
+    assert!(!page.contains(MARKUP));
     assert!(!page.contains("New token created."));
 
     let blank_name = form(&[("csrf", &csrf), ("name", "   "), ("scope", "write")]);
@@ -236,12 +283,21 @@ async fn token_form_validates_inline_and_never_replays_secrets() {
     let page = text(response).await;
     assert!(page.contains("Enter a token name."));
     assert!(page.contains("value=\"write\" selected"));
+    assert!(users::list_tokens(&fx.hub, "alice")
+        .await
+        .unwrap()
+        .is_empty());
 
     let valid = form(&[("csrf", &csrf), ("name", "ci"), ("scope", "write")]);
     let response = fx
         .request(Method::POST, "/settings/tokens", &session, &valid)
         .await;
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    assert!(!response.headers().contains_key(header::LOCATION));
     let page = text(response).await;
     assert!(page.contains("New token created."));
     let secret = page
@@ -253,24 +309,38 @@ async fn token_form_validates_inline_and_never_replays_secrets() {
         .unwrap()
         .to_owned();
     assert!(secret.starts_with("melt_"));
+    assert!(page.contains("name=\"name\" value=\"\""));
+    let tokens = users::list_tokens(&fx.hub, "alice").await.unwrap();
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].name, "ci");
+    assert_eq!(tokens[0].scope, "write");
+    assert!(!page.contains(&tokens[0].token_hash));
+
+    let response = fx
+        .request(Method::GET, "/settings/tokens", &session, "")
+        .await;
     assert_eq!(
-        users::list_tokens(&fx.hub, "alice").await.unwrap().len(),
-        1
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
     );
+    let page = text(response).await;
+    assert!(page.contains("<td>ci</td>"));
+    assert!(!page.contains(&secret));
+    assert!(!page.contains(&tokens[0].token_hash));
 
     let invalid_again = form(&[("csrf", &csrf), ("name", ""), ("scope", "admin")]);
     let response = fx
-        .request(
-            Method::POST,
-            "/settings/tokens",
-            &session,
-            &invalid_again,
-        )
+        .request(Method::POST, "/settings/tokens", &session, &invalid_again)
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
     let page = text(response).await;
     assert!(!page.contains("New token created."));
     assert!(!page.contains(&secret));
+    assert!(!page.contains(&tokens[0].token_hash));
 
     let bad_csrf = form(&[("csrf", "bogus"), ("name", "x"), ("scope", "read")]);
     assert_eq!(
@@ -279,6 +349,7 @@ async fn token_form_validates_inline_and_never_replays_secrets() {
             .status(),
         StatusCode::FORBIDDEN
     );
+    assert_eq!(users::list_tokens(&fx.hub, "alice").await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -298,22 +369,26 @@ async fn repo_settings_validates_inline_and_preserves_statuses() {
     let (session, csrf) = fx.login("alice").await;
     let path = "/alice/demo/settings";
 
-    let bad_visibility = form(&[("csrf", &csrf), ("visibility", "secret")]);
+    let bad_visibility = form(&[("csrf", &csrf), ("visibility", MARKUP)]);
     let response = fx
         .request(Method::POST, path, &session, &bad_visibility)
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let page = text(response).await;
-    assert!(page.contains("Choose public or private visibility."));
+    assert!(page.contains("role=\"alert\">Choose public or private visibility."));
     assert!(page.contains("value=\"public\" checked"));
-    assert!(!fx
-        .hub
-        .db
-        .repo_by_id(&repo.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .private);
+    assert!(!page.contains("value=\"private\" checked"));
+    assert!(!page.contains(MARKUP));
+    assert!(!page.contains(ESCAPED));
+    assert!(
+        !fx.hub
+            .db
+            .repo_by_id(&repo.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .private
+    );
 
     let bad_csrf = form(&[("csrf", "bogus"), ("visibility", "private")]);
     assert_eq!(
@@ -331,30 +406,60 @@ async fn repo_settings_validates_inline_and_preserves_statuses() {
             .status(),
         StatusCode::FORBIDDEN
     );
-    assert!(!fx
-        .hub
-        .db
-        .repo_by_id(&repo.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .private);
+    assert!(
+        !fx.hub
+            .db
+            .repo_by_id(&repo.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .private
+    );
 
     let valid = form(&[("csrf", &csrf), ("visibility", "private")]);
     let response = fx.request(Method::POST, path, &session, &valid).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        response.headers()[header::LOCATION].to_str().unwrap(),
-        path
+    assert_eq!(response.headers()[header::LOCATION].to_str().unwrap(), path);
+    assert!(
+        fx.hub
+            .db
+            .repo_by_id(&repo.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .private
     );
-    assert!(fx
-        .hub
-        .db
-        .repo_by_id(&repo.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .private);
+
+    let response = fx.request(Method::GET, path, &bob_session, "").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(!text(response).await.contains("Save visibility"));
+    let response = fx.request(Method::GET, path, &session, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = text(response).await;
+    assert!(page.contains("value=\"private\" checked"));
+    assert!(!page.contains("role=\"alert\""));
+    for (copy, route) in [
+        ("POST /api/repos/move", Route::ReposMove),
+        ("DELETE /api/repos/delete", Route::ReposDelete),
+        (
+            "PUT /api/models/&lt;id&gt;/settings",
+            Route::Settings {
+                repo_type: RepoType::Model,
+                id: RepoId::parse("alice/demo").unwrap(),
+            },
+        ),
+        (
+            "PUT /api/datasets/&lt;id&gt;/settings",
+            Route::Settings {
+                repo_type: RepoType::Dataset,
+                id: RepoId::parse("alice/demo").unwrap(),
+            },
+        ),
+    ] {
+        assert!(page.contains(copy));
+        let (_, api_path) = copy.split_once(' ').unwrap();
+        assert_eq!(parse(&api_path.replace("&lt;id&gt;", "alice/demo")), route);
+    }
 }
 
 #[tokio::test]
@@ -364,28 +469,30 @@ async fn mirror_planner_validates_inline_and_preserves_safe_fields() {
 
     let bad_repo = form(&[
         ("csrf", &csrf),
-        ("repo", "-bad"),
+        ("repo", MARKUP),
         ("type", "dataset"),
-        ("endpoint", ENDPOINT),
+        ("endpoint", OTHER_ENDPOINT),
         ("local", "alice/local"),
         ("revisions", "refs/tags/v1"),
         ("include", "*.bin"),
-        ("exclude", "*.tmp"),
+        ("exclude", MARKUP),
     ]);
     let response = fx
         .request(Method::POST, "/admin/mirrors/preview", &session, &bad_repo)
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let page = text(response).await;
-    assert!(page.contains("invalid repo id segment"), "{page}");
-    assert!(page.contains("value=\"-bad\""));
+    assert!(page.contains("role=\"alert\">Enter a valid upstream repository ID"));
+    assert!(page.contains(&format!("value=\"{ESCAPED}\"")));
+    assert!(page.contains(&format!("{ESCAPED}</textarea>")));
+    assert!(!page.contains(MARKUP));
     assert!(page.contains("value=\"dataset\" selected"));
-    assert!(page.contains(&format!("value=\"{ENDPOINT}\" selected")));
+    assert!(page.contains(&format!("value=\"{OTHER_ENDPOINT}\" selected")));
+    assert!(!page.contains(&format!("value=\"{ENDPOINT}\" selected")));
     assert!(page.contains("value=\"alice/local\""));
     assert!(page.contains("refs/tags/v1"));
     assert!(page.contains("*.bin"));
-    assert!(page.contains("*.tmp"));
-    assert!(page.contains("role=\"alert\""));
+    assert!(!page.contains("name=\"draft\""));
 
     let bad_kind = form(&[
         ("csrf", &csrf),
@@ -400,8 +507,23 @@ async fn mirror_planner_validates_inline_and_preserves_safe_fields() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let page = text(response).await;
     assert!(page.contains("Choose a model or dataset."));
+    assert!(page.contains("value=\"\" selected disabled>Choose a type"));
     assert!(page.contains("value=\"acme/demo\""));
     assert!(page.contains("value=\"alice/local\""));
+
+    let bad_local = form(&[
+        ("csrf", &csrf),
+        ("repo", "acme/demo"),
+        ("endpoint", OTHER_ENDPOINT),
+        ("local", "too/many/segments"),
+    ]);
+    let response = fx
+        .request(Method::POST, "/admin/mirrors/preview", &session, &bad_local)
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let page = text(response).await;
+    assert!(page.contains("role=\"alert\">Enter a valid local repository ID"));
+    assert!(page.contains("value=\"too/many/segments\""));
 
     let bad_endpoint = form(&[
         ("csrf", &csrf),
@@ -420,8 +542,10 @@ async fn mirror_planner_validates_inline_and_preserves_safe_fields() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let page = text(response).await;
     assert!(page.contains("Choose a configured upstream endpoint."));
+    assert!(page.contains("value=\"\" selected disabled>Choose an upstream"));
     assert!(page.contains("value=\"acme/demo\""));
     assert!(!page.contains("evil.test"));
+    assert!(!page.contains("name=\"draft\""));
 
     let bad_csrf = form(&[
         ("csrf", "bogus"),
@@ -430,14 +554,11 @@ async fn mirror_planner_validates_inline_and_preserves_safe_fields() {
         ("endpoint", ENDPOINT),
     ]);
     assert_eq!(
-        fx.request(
-            Method::POST,
-            "/admin/mirrors/preview",
-            &session,
-            &bad_csrf
-        )
-        .await
-        .status(),
+        fx.request(Method::POST, "/admin/mirrors/preview", &session, &bad_csrf)
+            .await
+            .status(),
         StatusCode::FORBIDDEN
     );
+    assert!(fx.hub.db.list_mirrors().await.unwrap().is_empty());
+    assert_eq!(fx.hub.db.queued_job_count(None).await.unwrap(), 0);
 }

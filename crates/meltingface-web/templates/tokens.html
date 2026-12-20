@@ -27,8 +27,8 @@
     <label class="field">
       <span>Scope</span>
       <select name="scope">
-        <option value="read"{% if form.scope == "read" %} selected{% endif %}>read</option>
-        <option value="write"{% if form.scope == "write" %} selected{% endif %}>write</option>
+        <option value="read"{% if !form.write %} selected{% endif %}>read</option>
+        <option value="write"{% if form.write %} selected{% endif %}>write</option>
       </select>
     </label>
     <button class="btn btn-primary" type="submit">Create token</button>

@@ -11,7 +11,6 @@ use tower_sessions::Session;
 
 pub(crate) const CSRF_KEY: &str = "csrf";
 
-#[derive(Clone)]
 pub(crate) struct Context {
     pub title: String,
     pub actor: Actor,

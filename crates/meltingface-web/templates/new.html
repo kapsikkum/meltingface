@@ -15,19 +15,20 @@
     </label>
     <label class="field">
       <span>Name</span>
-      <input type="text" name="name" value="{{ form.name }}" required autofocus maxlength="96" pattern="[A-Za-z0-9][A-Za-z0-9._-]*" title="1–96 letters, digits, '.', '_' or '-', starting with a letter or digit" placeholder="my-model">
+      <input type="text" name="name" value="{{ form.name }}" required autofocus maxlength="96" pattern="[A-Za-z0-9][A-Za-z0-9._\-]*" title="1–96 letters, digits, '.', '_' or '-', starting with a letter or digit" placeholder="my-model">
     </label>
     <label class="field">
       <span>Type</span>
-      <select name="kind">
+      <select name="kind" required>
+        {% if form.kind.is_empty() %}<option value="" selected disabled>Choose a type</option>{% endif %}
         <option value="model"{% if form.kind == "model" %} selected{% endif %}>Model</option>
         <option value="dataset"{% if form.kind == "dataset" %} selected{% endif %}>Dataset</option>
       </select>
     </label>
     <fieldset class="field">
       <legend>Visibility</legend>
-      <label class="radio"><input type="radio" name="visibility" value="public"{% if !form.private %} checked{% endif %} required> Public</label>
-      <label class="radio"><input type="radio" name="visibility" value="private"{% if form.private %} checked{% endif %} required> Private</label>
+      <label class="radio"><input type="radio" name="visibility" value="public"{% if form.visibility == "public" %} checked{% endif %} required> Public</label>
+      <label class="radio"><input type="radio" name="visibility" value="private"{% if form.visibility == "private" %} checked{% endif %} required> Private</label>
     </fieldset>
     <button class="btn btn-primary" type="submit">Create repository</button>
   </form>

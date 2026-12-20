@@ -198,22 +198,14 @@ struct Tokens {
     ctx: Context,
     tokens: Vec<TokenRow>,
     created: Option<String>,
-    error: Option<String>,
+    error: Option<&'static str>,
     form: TokenFields,
 }
 
+#[derive(Default)]
 struct TokenFields {
     name: String,
-    scope: String,
-}
-
-impl Default for TokenFields {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            scope: "read".into(),
-        }
-    }
+    write: bool,
 }
 
 struct TokenRow {
@@ -236,38 +228,16 @@ impl From<Token> for TokenRow {
     }
 }
 
-pub(crate) async fn tokens(
+pub(crate) async fn tokens(state: &WebState, ctx: Context) -> Result<Response, WebError> {
+    token_page(state, ctx, None, TokenFields::default(), None).await
+}
+
+async fn token_page(
     state: &WebState,
     ctx: Context,
     created: Option<String>,
-) -> Result<Response, WebError> {
-    token_page_with_status(
-        state,
-        ctx,
-        created,
-        None,
-        TokenFields::default(),
-        StatusCode::OK,
-    )
-    .await
-}
-
-async fn token_error(
-    state: &WebState,
-    ctx: Context,
     form: TokenFields,
-    message: String,
-) -> Result<Response, WebError> {
-    token_page_with_status(state, ctx, None, Some(message), form, StatusCode::BAD_REQUEST).await
-}
-
-async fn token_page_with_status(
-    state: &WebState,
-    ctx: Context,
-    created: Option<String>,
-    error: Option<String>,
-    form: TokenFields,
-    status: StatusCode,
+    error: Option<&'static str>,
 ) -> Result<Response, WebError> {
     let Some(username) = ctx.actor.name() else {
         return Ok(Redirect::to("/login").into_response());
@@ -285,11 +255,15 @@ async fn token_page_with_status(
             error,
             form,
         },
-        status,
+        if error.is_some() {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::OK
+        },
     )
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct CreateTokenForm {
     #[serde(default)]
     csrf: String,
@@ -306,56 +280,33 @@ pub(crate) async fn create_token(
 ) -> Result<Response, WebError> {
     let input = form::<CreateTokenForm>(request).await?;
     ctx.check_csrf(&input.csrf)?;
-    let username = ctx.actor.name().ok_or(HfError::Forbidden)?.to_owned();
+    let username = ctx.actor.name().ok_or(HfError::Forbidden)?;
     let name = input.name.trim();
-    let valid_scope = users::check_scope(&input.scope).is_ok();
-    let form = TokenFields {
-        name: input.name.clone(),
-        scope: if valid_scope {
-            input.scope.clone()
-        } else {
-            "read".into()
-        },
+    let error = if name.is_empty() {
+        Some("Enter a token name.")
+    } else if name.chars().count() > 80 || name.chars().any(char::is_control) {
+        Some("Token name must be at most 80 characters, with no control characters.")
+    } else if !users::TOKEN_SCOPES.contains(&input.scope.as_str()) {
+        Some("Choose read or write for the token scope.")
+    } else {
+        None
     };
-    if name.is_empty() {
-        return token_error(state, ctx, form, "Enter a token name.".into()).await;
-    }
-    if name.chars().count() > 80 || name.chars().any(char::is_control) {
-        return token_error(
+    if error.is_some() {
+        return token_page(
             state,
             ctx,
-            form,
-            "Token name must be at most 80 characters, with no control characters.".into(),
+            None,
+            TokenFields {
+                name: input.name,
+                write: input.scope == "write",
+            },
+            error,
         )
         .await;
     }
-    if !valid_scope {
-        return token_error(
-            state,
-            ctx,
-            form,
-            "Choose read or write for the token scope.".into(),
-        )
-        .await;
-    }
-    match users::create_token(&state.app.hub, &username, name, &input.scope).await {
-        Ok(secret) => {
-            token_page_with_status(
-                state,
-                ctx,
-                Some(secret),
-                None,
-                TokenFields::default(),
-                StatusCode::OK,
-            )
-            .await
-        }
-        Err(err @ (HfError::BadRequest(_) | HfError::Conflict(_))) => {
-            let status = err.status();
-            token_page_with_status(state, ctx, None, Some(err.message()), form, status).await
-        }
-        Err(err) => Err(err.into()),
-    }
+    let secret = users::create_token(&state.app.hub, username, name, &input.scope).await?;
+    // Do not put plaintext in the URL, session store or any subsequent GET.
+    token_page(state, ctx, Some(secret), TokenFields::default(), None).await
 }
 
 #[derive(Deserialize)]
@@ -381,42 +332,43 @@ pub(crate) async fn revoke_token(
 struct NewRepo {
     ctx: Context,
     owners: Vec<String>,
-    error: Option<String>,
+    error: Option<&'static str>,
     form: NewRepoFields,
 }
 
 struct NewRepoFields {
     owner: String,
     name: String,
-    kind: String,
-    private: bool,
+    kind: &'static str,
+    visibility: &'static str,
 }
 
-async fn available_owners(state: &WebState, ctx: &Context) -> Result<Vec<String>, WebError> {
-    let (Some(id), Some(username)) = (ctx.actor.id(), ctx.actor.name().map(str::to_owned))
-    else {
-        return Ok(Vec::new());
+async fn available_owners(
+    state: &WebState,
+    actor: &Actor,
+) -> Result<Option<Vec<String>>, WebError> {
+    let Some((id, username)) = actor.id().zip(actor.name()) else {
+        return Ok(None);
     };
-    let mut owners = vec![username];
+    let mut owners = vec![username.to_owned()];
     let db = &state.app.hub.db;
     for org in db.list_user_orgs(id).await.map_err(db_error)? {
         if let Some(namespace) = db.resolve_namespace(&org.name).await.map_err(db_error)? {
-            if can_create_in(db, &ctx.actor, &namespace).await.is_ok() {
+            if can_create_in(db, actor, &namespace).await.is_ok() {
                 owners.push(org.name);
             }
         }
     }
-    Ok(owners)
+    Ok(Some(owners))
 }
 
-async fn new_repo_error(
-    state: &WebState,
+fn new_repo_error(
     ctx: Context,
+    owners: Vec<String>,
     form: NewRepoFields,
-    message: String,
+    message: &'static str,
     status: StatusCode,
 ) -> Result<Response, WebError> {
-    let owners = available_owners(state, &ctx).await?;
     render_with_status(
         NewRepo {
             ctx: ctx.titled("New repository"),
@@ -429,27 +381,23 @@ async fn new_repo_error(
 }
 
 pub(crate) async fn new_form(state: &WebState, ctx: Context) -> Result<Response, WebError> {
-    let Some(username) = ctx.actor.name().map(str::to_owned) else {
+    let Some(owners) = available_owners(state, &ctx.actor).await? else {
         return Ok(Redirect::to("/login").into_response());
     };
-    if ctx.actor.id().is_none() {
-        return Ok(Redirect::to("/login").into_response());
-    }
-    let owners = available_owners(state, &ctx).await?;
     render(NewRepo {
         ctx: ctx.titled("New repository"),
+        form: NewRepoFields {
+            owner: String::new(),
+            name: String::new(),
+            kind: "model",
+            visibility: "public",
+        },
         owners,
         error: None,
-        form: NewRepoFields {
-            owner: username,
-            name: String::new(),
-            kind: "model".into(),
-            private: false,
-        },
     })
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct VisibilityForm {
     #[serde(default)]
     pub csrf: String,
@@ -457,33 +405,21 @@ pub(crate) struct VisibilityForm {
     pub visibility: String,
 }
 
-pub(crate) enum Visibility {
-    Public,
-    Private,
-}
-
-impl Visibility {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "public" => Some(Self::Public),
-            "private" => Some(Self::Private),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Public => "public",
-            Self::Private => "private",
-        }
-    }
-
-    pub fn private(&self) -> bool {
-        matches!(self, Self::Private)
+impl VisibilityForm {
+    pub fn private(&self) -> Option<bool> {
+        parse_visibility(&self.visibility)
     }
 }
 
-#[derive(Default, Deserialize)]
+fn parse_visibility(value: &str) -> Option<bool> {
+    match value {
+        "public" => Some(false),
+        "private" => Some(true),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
 struct NewRepoForm {
     #[serde(default)]
     csrf: String,
@@ -497,6 +433,44 @@ struct NewRepoForm {
     visibility: String,
 }
 
+impl NewRepoForm {
+    fn kind(&self) -> Option<RepoType> {
+        match self.kind.as_str() {
+            "model" => Some(RepoType::Model),
+            "dataset" => Some(RepoType::Dataset),
+            _ => None,
+        }
+    }
+
+    fn validate(&self) -> Result<(RepoId, RepoType, bool), &'static str> {
+        if self.owner.is_empty() {
+            return Err("Choose an owner.");
+        }
+        if self.name.trim().is_empty() {
+            return Err("Enter a repository name.");
+        }
+        let id = RepoId::new(Some(self.owner.clone()), self.name.trim()).map_err(|_| {
+            "Use 1–96 letters, digits, dots, underscores or hyphens for the repository name. Start with a letter or digit and do not end with .git."
+        })?;
+        let kind = self.kind().ok_or("Choose model or dataset.")?;
+        let private = parse_visibility(&self.visibility).ok_or("Choose public or private.")?;
+        Ok((id, kind, private))
+    }
+
+    fn into_fields(self) -> NewRepoFields {
+        NewRepoFields {
+            kind: self.kind().map_or("", RepoType::as_str),
+            visibility: match parse_visibility(&self.visibility) {
+                Some(true) => "private",
+                Some(false) => "public",
+                None => "",
+            },
+            owner: self.owner,
+            name: self.name,
+        }
+    }
+}
+
 pub(crate) async fn new_repo(
     state: &WebState,
     ctx: Context,
@@ -504,92 +478,39 @@ pub(crate) async fn new_repo(
 ) -> Result<Response, WebError> {
     let input = form::<NewRepoForm>(request).await?;
     ctx.check_csrf(&input.csrf)?;
-    let owner = input.owner.trim();
-    let name = input.name.trim();
-    let kind = RepoType::parse(input.kind.trim());
-    let visibility = Visibility::parse(&input.visibility);
-    let form = NewRepoFields {
-        owner: owner.to_owned(),
-        name: name.to_owned(),
-        kind: kind
-            .map(|value| value.as_str().to_owned())
-            .unwrap_or_else(|| input.kind.trim().to_owned()),
-        private: visibility
-            .as_ref()
-            .is_some_and(Visibility::private)
-            || (visibility.is_none() && input.visibility.trim().eq_ignore_ascii_case("private")),
-    };
-    if owner.is_empty() {
-        return new_repo_error(
-            state,
-            ctx,
-            form,
-            "Choose an owner.".into(),
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
+    let owners = available_owners(state, &ctx.actor)
+        .await?
+        .ok_or(HfError::Forbidden)?;
+    // For non-admins, unlisted owners are forbidden whether they exist or not.
+    if !ctx.actor.is_admin() && !input.owner.is_empty() && !owners.contains(&input.owner) {
+        return Err(HfError::Forbidden.into());
     }
-    if name.is_empty() {
-        return new_repo_error(
-            state,
-            ctx,
-            form,
-            "Enter a repository name.".into(),
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
-    }
-    let id = match RepoId::new(Some(owner.to_owned()), name) {
-        Ok(id) => id,
-        Err(err) => {
+    let (id, kind, private) = match input.validate() {
+        Ok(fields) => fields,
+        Err(message) => {
             return new_repo_error(
-                state,
                 ctx,
-                form,
-                err.to_string(),
+                owners,
+                input.into_fields(),
+                message,
                 StatusCode::BAD_REQUEST,
             )
-            .await
         }
     };
-    let Some(kind) = kind else {
-        return new_repo_error(
-            state,
-            ctx,
-            form,
-            "Choose model or dataset.".into(),
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
-    };
-    let Some(visibility) = visibility else {
-        return new_repo_error(
-            state,
-            ctx,
-            form,
-            "Choose public or private.".into(),
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
-    };
-    let actor = ctx.actor.clone();
     match state
         .app
         .hub
-        .create_repo(
-            Some(&actor),
-            kind,
-            &id,
-            visibility.private(),
-            "main",
-        )
+        .create_repo(Some(&ctx.actor), kind, &id, private, "main")
         .await
     {
         Ok(repo) => Ok(Redirect::to(&repo_url(&repo)).into_response()),
-        Err(err @ (HfError::BadRequest(_) | HfError::Conflict(_))) => {
-            let status = err.status();
-            new_repo_error(state, ctx, form, err.message(), status).await
-        }
+        Err(HfError::Conflict(_)) => new_repo_error(
+            ctx,
+            owners,
+            input.into_fields(),
+            "A repository of this type already exists with that name and owner.",
+            StatusCode::CONFLICT,
+        ),
         Err(err) => Err(err.into()),
     }
 }

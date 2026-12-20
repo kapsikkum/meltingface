@@ -6,21 +6,27 @@
 
 <section class="panel narrow-left">
   <h2>Visibility</h2>
-  <p class="muted">Private repositories are visible only to their owner, organization members and collaborators.</p>
+  {% if mirrored %}
+  <p class="muted">Mirrors are read-only. Sync can make a mirror private when its upstream becomes private or gated, but does not make a private mirror public.</p>
+  {% else %}
+  <p class="muted">Private repositories are visible only to their owner, authorized organization members and collaborators, and site administrators.</p>
   {% if let Some(error) = error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
   <form class="stack" method="post" action="{{ repo.base }}/settings">
     <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
     <fieldset class="field">
       <legend>Who can see this repository</legend>
-      <label class="radio"><input type="radio" name="visibility" value="public"{% if visibility == "public" %} checked{% endif %}> Public</label>
-      <label class="radio"><input type="radio" name="visibility" value="private"{% if visibility == "private" %} checked{% endif %}> Private</label>
+      <label class="radio"><input type="radio" name="visibility" value="public"{% if !repo.private %} checked{% endif %} required> Public</label>
+      <label class="radio"><input type="radio" name="visibility" value="private"{% if repo.private %} checked{% endif %} required> Private</label>
     </fieldset>
     <button class="btn btn-primary" type="submit">Save visibility</button>
   </form>
+  {% endif %}
 </section>
 
+{% if !mirrored %}
 <section class="panel narrow-left">
   <h2>Other settings</h2>
-  <p class="muted">Visibility is the only setting managed on this page. Gated access lists and collaborators have no management interface yet. Repository rename and deletion are available through the Hub API (<code class="mono">POST /api/repos/move</code>, <code class="mono">DELETE /api/repos/delete</code>), and repository settings can be changed with <code class="mono">PUT /api/models/&lt;id&gt;/settings</code> or under <code class="mono">/api/datasets/</code>. There is no <code class="mono">melt admin repo</code> CLI command.</p>
+  <p class="muted">Repository administrators can rename or move a repository with <code class="mono">POST /api/repos/move</code> and delete it with <code class="mono">DELETE /api/repos/delete</code>. To change visibility or gating, use <code class="mono">PUT /api/models/&lt;id&gt;/settings</code> for models or <code class="mono">PUT /api/datasets/&lt;id&gt;/settings</code> for datasets. Managing individual access grants or collaborators is not supported in the web UI or Hub API.</p>
 </section>
+{% endif %}
 {% endblock %}

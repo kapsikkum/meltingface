@@ -36,7 +36,7 @@
       {% if repo.disabled %}<span class="pill pill-warn">disabled</span>{% endif %}
     </div>
   </div>
-  <nav class="tabs" aria-label="Repository sections">
+  <nav class="tabs" aria-label="Repository sections" tabindex="0">
     <a href="{{ repo.base }}"{% if repo.tab == "card" %} aria-current="page"{% endif %}>Card</a>
     <a href="{{ repo.files }}"{% if repo.tab == "files" %} aria-current="page"{% endif %}>Files</a>
     <a href="{{ repo.commits }}"{% if repo.tab == "commits" %} aria-current="page"{% endif %}>Commits</a>

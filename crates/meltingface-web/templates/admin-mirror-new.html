@@ -21,21 +21,23 @@
     <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
     <div class="mirror-fields">
       <label class="field"><span>Upstream repository</span>
-        <input type="text" name="repo" placeholder="namespace/name" value="{{ fields.repo }}" maxlength="193" required pattern="[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)?" title="Repository id, for example namespace/name or a single name">
+        <input type="text" name="repo" placeholder="namespace/name" value="{{ fields.repo }}" maxlength="193" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,95}(\/[A-Za-z0-9][A-Za-z0-9._\-]{0,95})?" title="Repository ID, for example namespace/name or a single name">
       </label>
       <label class="field"><span>Repository type</span>
-        <select name="type">
-          <option value="model" {% if kind.as_str() == "model" %}selected{% endif %}>Model</option>
-          <option value="dataset" {% if kind.as_str() == "dataset" %}selected{% endif %}>Dataset</option>
+        <select name="type" required>
+          {% if kind.is_empty() %}<option value="" selected disabled>Choose a type</option>{% endif %}
+          <option value="model" {% if kind == "model" %}selected{% endif %}>Model</option>
+          <option value="dataset" {% if kind == "dataset" %}selected{% endif %}>Dataset</option>
         </select>
       </label>
       <label class="field"><span>Configured endpoint</span>
         <select name="endpoint" required>
+          {% if endpoint.is_empty() %}<option value="" selected disabled>Choose an upstream</option>{% endif %}
           {% for url in endpoints %}<option value="{{ url }}" {% if url.as_str() == endpoint.as_str() %}selected{% endif %}>{{ url }}</option>{% endfor %}
         </select>
       </label>
       <label class="field"><span>Local repository (optional)</span>
-        <input type="text" name="local" placeholder="Same as upstream" value="{{ fields.local }}" maxlength="193" pattern="[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)?" title="Repository id, for example namespace/name or a single name">
+        <input type="text" name="local" placeholder="Same as upstream" value="{{ fields.local }}" maxlength="193" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,95}(\/[A-Za-z0-9][A-Za-z0-9._\-]{0,95})?" title="Repository ID, for example namespace/name or a single name">
       </label>
       <label class="field"><span>Revisions (one per line)</span>
         <textarea name="revisions" rows="2" placeholder="Default branch only">{{ fields.revisions }}</textarea>
@@ -81,13 +83,13 @@
     {% else %}<p role="status"><strong>Not enough disk space.</strong> Exclude more LFS content or free up space, then preview again.</p>{% endif %}
   </div>
   <div class="panel-head"><h3>Pinned refs</h3></div>
-  <div class="tbl-wrap">
+  <div class="tbl-wrap" tabindex="0" role="region" aria-label="Pinned refs">
     <table class="tbl mirror-table">
       <thead><tr><th scope="col">Ref</th><th scope="col">Target SHA</th></tr></thead>
       <tbody>
       {% for tip in view.plan.refs %}
-      <tr><td class="mono">{{ tip.name }}</td><td><code>{{ tip.target }}</code>
-        {% if tip.commit != tip.target %}<div class="muted">Commit <code>{{ tip.commit }}</code></div>{% endif %}
+      <tr><td class="mono">{{ tip.name }}</td><td><code class="mono sha-short" title="{{ tip.target }}">{{ tip.target }}</code>
+        {% if tip.commit != tip.target %}<div class="muted">Commit <code class="mono sha-short" title="{{ tip.commit }}">{{ tip.commit }}</code></div>{% endif %}
       </td></tr>
       {% endfor %}
       </tbody>
@@ -100,7 +102,7 @@
     <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
     <input type="hidden" name="draft" value="{{ view.token }}">
   </form>
-  <div class="tbl-wrap">
+  <div class="tbl-wrap" tabindex="0" role="region" aria-label="Files at pinned refs">
     <table class="tbl mirror-table">
       <thead><tr><th scope="col">Path and ref</th><th scope="col" class="num">Size</th><th scope="col">Status</th><th scope="col">LFS selection</th></tr></thead>
       <tbody>
