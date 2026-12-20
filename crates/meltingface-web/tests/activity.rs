@@ -817,6 +817,13 @@ async fn activity_daily_buckets_retention_trends_and_empty_state() {
     assert!(page.contains("First recorded (UTC)"));
     assert!(page.contains("class=\"activity-chart\""));
     assert_eq!(page.matches("class=\"activity-bar\"").count(), 30);
+    let first_label = time::OffsetDateTime::from_unix_timestamp(old * 86_400)
+        .unwrap()
+        .date()
+        .to_string();
+    assert!(page.contains(&format!(
+        "<time datetime=\"{first_label}\">{first_label}</time>"
+    )));
     let two_days_ago_label = time::OffsetDateTime::from_unix_timestamp(two_days_ago * 86_400)
         .unwrap()
         .date()

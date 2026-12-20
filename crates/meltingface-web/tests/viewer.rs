@@ -420,6 +420,38 @@ async fn parquet_paging_is_file_scoped_nonzero_and_above_the_card_without_readme
     assert!(page3.contains("row-59"));
     assert!(!page3.contains("row-25"));
     assert!(!page3.contains("rel=\"next\""));
+
+    fx.hub.flush_activity().await;
+    assert_eq!(
+        fx.hub
+            .db
+            .repo_activity(&repo.id, meltingface_db::now())
+            .await
+            .unwrap()
+            .total,
+        0,
+        "the viewer's internal Parquet reads must not count as HTTP downloads"
+    );
+    let download = fx
+        .get(
+            &format!("/datasets/acme/paged/resolve/{sha}/data/paged.parquet"),
+            "",
+        )
+        .await;
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(download.into_body(), bytes.len())
+            .await
+            .unwrap()
+            .as_ref(),
+        bytes.as_slice()
+    );
+    fx.hub.flush_activity().await;
+
+    let card = text(fx.get(&page3_path, "").await).await;
+    assert!(card.contains("showing rows 51-60"));
+    assert!(card.contains("class=\"activity-chart\""));
+    assert!(card.contains("<dt>Total full-file responses</dt><dd class=\"repo-value\">1</dd>"));
 }
 
 #[tokio::test]

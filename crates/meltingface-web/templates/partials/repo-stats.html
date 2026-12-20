@@ -5,7 +5,7 @@
   <dl class="kv repo-activity-totals">
     <dt>Total full-file responses</dt><dd class="repo-value">{{ stats.total }}</dd>
     {% if !stats.bars.is_empty() %}<dt>Last 30 UTC days</dt><dd class="repo-value">{{ stats.window_total }}</dd>{% endif %}
-    <dt>First recorded (UTC)</dt><dd class="repo-value">{{ stats.since }}</dd>
+    <dt>First recorded (UTC)</dt><dd class="repo-value"><time datetime="{{ stats.since }}">{{ stats.since }}</time></dd>
   </dl>
   {% if !stats.bars.is_empty() %}
   <figure class="repo-activity-figure">

@@ -789,6 +789,9 @@ a.file:hover { color: var(--accent); }
 
 /* Repository activity */
 
+.repo-activity-totals { grid-template-columns: minmax(0, 1fr) auto; column-gap: .75rem; }
+.repo-activity-totals dd { text-align: end; font-variant-numeric: tabular-nums; }
+.repo-activity-totals time { white-space: nowrap; }
 .repo-activity-figure { margin: 0 0 10px; }
 .repo-activity-figure figcaption { margin-bottom: 4px; }
 .activity-chart { display: block; width: 100%; height: 72px; overflow: visible; }
