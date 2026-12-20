@@ -16,6 +16,7 @@ use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Connection, SqlitePool};
 
+mod admin;
 mod audit;
 mod collaborators;
 mod error;
@@ -32,6 +33,7 @@ mod time;
 mod tokens;
 mod users;
 
+pub use admin::{AdminCounts, AdminJobRow, AdminStorage, ADMIN_JOB_KIND_MAX_BYTES};
 pub use audit::AuditEntry;
 pub use collaborators::Collaborator;
 pub use error::{DbError, Result};

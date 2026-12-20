@@ -6,6 +6,7 @@
 <title>{% block title %}{{ ctx.title }} · meltingface{% endblock %}</title>
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/app.css">
+{% block head %}{% endblock %}
 <script src="/static/htmx.min.js" defer></script>
 <script src="/static/header.js" defer></script>
 </head>
@@ -45,7 +46,7 @@
           </div>
           <a class="head-menu-item" href="/users/{{ name }}">Profile</a>
           <a class="head-menu-item" href="/settings/tokens">Tokens</a>
-          {% if ctx.actor.is_admin() %}<a class="head-menu-item" href="/admin/users">Admin</a>{% endif %}
+          {% if ctx.actor.is_admin() %}<a class="head-menu-item" href="/admin">Admin</a>{% endif %}
           <div class="head-menu-rule" role="separator"></div>
           <form class="head-menu-form" method="post" action="/logout">
             <input type="hidden" name="csrf" value="{{ ctx.csrf }}">

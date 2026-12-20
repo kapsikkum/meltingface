@@ -15,7 +15,9 @@ pub(crate) enum Page {
     Tokens,
     RevokeToken,
     New,
+    AdminOverview,
     AdminUsers,
+    AdminJobs,
     AdminMirrors,
     AdminMirrorStatus,
     AdminMirrorNew,
@@ -104,7 +106,9 @@ fn parse(path: &str) -> Option<Page> {
         ["settings", "profile"] => Page::ProfileSettings,
         ["settings", "tokens", "revoke"] => Page::RevokeToken,
         ["new"] => Page::New,
-        ["admin"] | ["admin", "users"] => Page::AdminUsers,
+        ["admin"] => Page::AdminOverview,
+        ["admin", "users"] => Page::AdminUsers,
+        ["admin", "jobs"] => Page::AdminJobs,
         ["admin", "mirrors"] => Page::AdminMirrors,
         ["admin", "mirrors", "status"] => Page::AdminMirrorStatus,
         ["admin", "mirrors", "new"] => Page::AdminMirrorNew,
@@ -239,16 +243,20 @@ fn escaped_name(name: &str) -> String {
 }
 
 pub(crate) fn repo_url(repo: &Repo) -> String {
-    if let Some(owner) = repo.namespace.as_deref() {
+    repo_url_parts(repo.kind(), repo.namespace.as_deref(), &repo.name)
+}
+
+pub(crate) fn repo_url_parts(kind: RepoType, namespace: Option<&str>, name: &str) -> String {
+    if let Some(owner) = namespace {
         format!(
             "/{}{}/{}",
-            repo.kind().url_prefix(),
+            kind.url_prefix(),
             segment(owner),
-            escaped_name(&repo.name)
+            escaped_name(name)
         )
     } else {
         // Avoid ambiguity with namespaced repos and top-level pages.
-        format!("/repos/{}/{}", repo.kind(), segment(&repo.name))
+        format!("/repos/{}/{}", kind, segment(name))
     }
 }
 
