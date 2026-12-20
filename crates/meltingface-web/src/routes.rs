@@ -10,6 +10,7 @@ use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 pub(crate) enum Page {
     Home,
     Search,
+    Catalog(RepoType),
     Login,
     Logout,
     Tokens,
@@ -101,6 +102,8 @@ fn parse(path: &str) -> Option<Page> {
     Some(match parts.as_slice() {
         [""] => Page::Home,
         ["search"] => Page::Search,
+        ["models"] => Page::Catalog(RepoType::Model),
+        ["datasets"] => Page::Catalog(RepoType::Dataset),
         ["login"] => Page::Login,
         ["logout"] => Page::Logout,
         ["settings", "tokens"] | ["settings"] => Page::Tokens,

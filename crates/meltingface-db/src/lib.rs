@@ -18,6 +18,7 @@ use sqlx::{Connection, SqlitePool};
 
 mod admin;
 mod audit;
+mod catalog;
 mod collaborators;
 mod error;
 mod follows;
@@ -35,6 +36,10 @@ mod users;
 
 pub use admin::{AdminCounts, AdminJobRow, AdminStorage, ADMIN_JOB_KIND_MAX_BYTES};
 pub use audit::AuditEntry;
+pub use catalog::{
+    CatalogFacets, CatalogFilter, CatalogPage, CatalogSort, FacetCount, MAX_FACET_FILTERS,
+    MAX_FACET_VALUE_BYTES,
+};
 pub use collaborators::Collaborator;
 pub use error::{DbError, Result};
 pub use follows::FollowUser;

@@ -17,7 +17,7 @@ pub(crate) const REPO_COLUMNS: &str = r#"id, "type", namespace, name, private, g
 
 /// Same columns, qualified for joins. The selected names stay identical so
 /// `FromRow` keeps working.
-const REPO_COLUMNS_QUALIFIED: &str = r#"r.id, r."type", r.namespace, r.name, r.private, r.gated,
+pub(crate) const REPO_COLUMNS_QUALIFIED: &str = r#"r.id, r."type", r.namespace, r.name, r.private, r.gated,
     r.disabled, r.created_at, r.updated_at, r.default_branch, r.mirror_id, r.card_data, r.tags,
     r.pipeline_tag, r.library_name, r.downloads, r.likes"#;
 
@@ -280,14 +280,35 @@ fn push_repo_filter_clauses(
         qb.push(" AND repos_fts MATCH ").push_bind(query);
     }
 
-    if !viewer.is_admin {
-        qb.push(" AND r.disabled = 0");
-    }
+    push_repo_visibility(qb, viewer, readable_ids_only);
 
+    if let Some(repo_type) = filter.repo_type {
+        qb.push(" AND r.\"type\" = ")
+            .push_bind(repo_type.as_str().to_owned());
+    }
+    if let Some(author) = &filter.author {
+        // The namespace column and its index both use NOCASE collation.
+        qb.push(" AND r.namespace = ").push_bind(author.clone());
+    }
+    for tag in &filter.tags {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM json_each(r.tags) WHERE lower(json_each.value) = lower(",
+        )
+        .push_bind(tag.clone())
+        .push("))");
+    }
+}
+
+/// Append the shared listing visibility predicate for the `repos r` alias.
+pub(crate) fn push_repo_visibility(
+    qb: &mut QueryBuilder<'_, Sqlite>,
+    viewer: RepoViewer,
+    readable_ids_only: bool,
+) {
     // HF lists public gated metadata. Readable-ID search requires the
     // explicit grant used by the shared read authorization gate, before LIMIT.
     if !viewer.is_admin {
-        qb.push(" AND (r.private = 0");
+        qb.push(" AND r.disabled = 0 AND (r.private = 0");
         if readable_ids_only {
             qb.push(" AND r.gated = 0");
         }
@@ -314,22 +335,6 @@ fn push_repo_filter_clauses(
             .push(")");
         }
         qb.push(")");
-    }
-
-    if let Some(repo_type) = filter.repo_type {
-        qb.push(" AND r.\"type\" = ")
-            .push_bind(repo_type.as_str().to_owned());
-    }
-    if let Some(author) = &filter.author {
-        // The namespace column and its index both use NOCASE collation.
-        qb.push(" AND r.namespace = ").push_bind(author.clone());
-    }
-    for tag in &filter.tags {
-        qb.push(
-            " AND EXISTS (SELECT 1 FROM json_each(r.tags) WHERE lower(json_each.value) = lower(",
-        )
-        .push_bind(tag.clone())
-        .push("))");
     }
 }
 

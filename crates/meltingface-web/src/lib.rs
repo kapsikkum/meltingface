@@ -3,6 +3,7 @@
 mod account;
 mod browse;
 mod cards;
+mod catalog;
 mod discovery;
 mod git_storage;
 mod jobs;
@@ -202,6 +203,7 @@ async fn dispatch(
     match page.as_ref() {
         Page::Home => browse::home(&state, ctx).await,
         Page::Search => browse::search(&state, ctx, request).await,
+        Page::Catalog(kind) => catalog::page(&state, ctx, *kind, request).await,
         Page::Profile(name, tab) => profile::page(&state, ctx, name, *tab, request).await,
         Page::ProfileSettings => profile::own_edit(&state, ctx, request).await,
         Page::Follow(name) | Page::Unfollow(name) => {
@@ -259,7 +261,7 @@ fn static_asset(path: &str) -> Response {
     let name = path.strip_prefix("/static/").unwrap_or_default();
     let mime = match name {
         "app.css" | "admin.css" => "text/css; charset=utf-8",
-        "htmx.min.js" | "header.js" => "text/javascript; charset=utf-8",
+        "htmx.min.js" | "header.js" | "catalog.js" => "text/javascript; charset=utf-8",
         "favicon.svg" => "image/svg+xml",
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
