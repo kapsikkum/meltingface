@@ -1,4 +1,4 @@
-"""M3: authenticated write paths (create_repo, uploads, commits, refs, deletes).
+"""Authenticated write paths (create_repo, uploads, commits, refs, deletes).
 
 Deselected by default via ``-m "not m3"`` in pyproject.toml.  Enable with::
 
@@ -119,7 +119,7 @@ def test_create_commit_parent_conflict(write_api):
             commit_message="stale parent",
             parent_commit=first.oid,  # no longer the branch tip
         )
-    # The Hub answers 409 for a stale `parentCommit` (api-compat §8.9); both 409
+    # The Hub answers 409 for a stale `parentCommit`; both 409
     # and 412 surface as HfHubHTTPError client-side, so this pins the wire code.
     assert excinfo.value.response.status_code == 409
 

@@ -1,6 +1,6 @@
 //! `list_models` / `list_datasets`: `GET /api/models`, `GET /api/datasets`.
 //!
-//! Wire contract: `docs/api-compat.md` §6. The response is a bare JSON array of
+//! Repository listing contract: the response is a bare JSON array of
 //! `ModelInfo`/`DatasetInfo`-shaped objects (`id` is the only mandatory key) and
 //! pagination is a **absolute** `Link: <...>; rel="next"` that the client
 //! requests verbatim, so the cursor has to be re-encoded into a full URL.

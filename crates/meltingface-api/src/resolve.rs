@@ -1,7 +1,7 @@
 //! `resolve`: the download path (`GET|HEAD /{repo}/resolve/{rev}/{path}`).
 //!
-//! The wire contract is in `docs/api-compat.md` §1 and plan §4.2. The headers
-//! that matter to huggingface_hub are `X-Repo-Commit` (always), a strong quoted
+//! The headers that matter to huggingface_hub are `X-Repo-Commit` (always), a
+//! strong quoted
 //! `ETag` (git blob sha1 for regular files, real sha256 for LFS), and
 //! `Content-Length`; LFS adds `X-Linked-Etag`/`X-Linked-Size`, which take
 //! precedence client-side. Ranges answer `206` + `Content-Range`, and an

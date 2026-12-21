@@ -3,7 +3,7 @@
 //! huggingface_hub only *requires* `id` and `sha`, but `snapshot_download`
 //! asserts `sha`, 0.x builds its whole file list from `siblings`, and
 //! `revision_exists` depends on `RevisionNotFound`. Everything else here is the
-//! cheap metadata the clients read when present (plan §4.1, api-compat §2).
+//! cheap metadata the clients read when present.
 
 use axum::response::{IntoResponse, Response};
 use axum::Json;

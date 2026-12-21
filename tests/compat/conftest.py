@@ -354,7 +354,7 @@ def cache_dir(tmp_path: Path) -> Path:
 
 @pytest.fixture(scope="session")
 def admin_token(melt: harness.MeltEnv) -> str:
-    """Admin token from the documented `melt admin` CLI contract (M3)."""
+    """Admin token from the documented `melt admin` CLI contract."""
     try:
         melt.add_user("compatadmin", "compat-password", admin=True)
         token = melt.create_token("compatadmin", "compat-admin", "write")
@@ -370,7 +370,7 @@ def admin_token(melt: harness.MeltEnv) -> str:
 
 @pytest.fixture(scope="session")
 def other_token(melt: harness.MeltEnv) -> str:
-    """Token of a non-admin second user (private-repo visibility checks, M3)."""
+    """Token of a non-admin second user (private-repo visibility checks)."""
     try:
         melt.add_user("compatother", "compat-password", admin=False)
         token = melt.create_token("compatother", "compat-other", "write")

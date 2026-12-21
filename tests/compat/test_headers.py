@@ -1,4 +1,4 @@
-"""M1: exact `resolve` response headers (plan §4.2) via raw requests."""
+"""Exact `resolve` response headers via raw requests."""
 
 from __future__ import annotations
 

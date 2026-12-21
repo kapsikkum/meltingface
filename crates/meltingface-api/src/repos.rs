@@ -1,4 +1,4 @@
-//! Repository administration endpoints (api-compat §8.1-§8.4).
+//! Repository administration endpoints.
 //!
 //! * `POST /api/repos/create` — accepts the 0.x `{private: bool}` body and the
 //!   1.x/2.x `{visibility: "public"|"private"}` body, tolerates

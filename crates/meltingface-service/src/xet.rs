@@ -3,8 +3,7 @@
 //! Wire formats and validation live in `meltingface-xet`; this type only owns
 //! the *process-wide* pieces the API must share: the HMAC signing key, the
 //! on-disk stores under `{data}/xet`, the size caps, and the global semaphores
-//! that bound how many xorb/shard ingests run at once (plan §9: cap concurrent
-//! CAS uploads).
+//! that bound how many xorb/shard ingests run at once.
 //!
 //! Enabled by default. Until `meltingface_core::Config` grows an `xet` section
 //! the switch is the environment variable `MELT_XET_ENABLED` (`1`/`true`/`on`

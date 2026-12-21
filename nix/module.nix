@@ -33,7 +33,7 @@ let
   vhostName = if cfg.nginx.hostName != null then cfg.nginx.hostName else publicUrlHost;
 
   # Hugging Face clients stream multi-gigabyte uploads and downloads; anything
-  # that buffers or times out early breaks them (docs/deploy.md, plan §8).
+  # that buffers or times out early breaks them (see docs/deploy.md).
   proxyLocation = {
     proxyPass = "http://${cfg.listen}";
     # Supply these headers only once, even if recommended settings are on globally.
@@ -227,7 +227,7 @@ in
       "${cfg.group}" = { };
     };
 
-    # The generated configuration is the plan §8 path; the unit reads it there.
+    # The generated configuration is mounted at /etc/meltingface/config.toml.
     environment.etc."meltingface/config.toml".source = configFile;
 
     # Outside /var/lib, StateDirectory= cannot express the path.

@@ -17,8 +17,8 @@ let
 
   # The vendored dependency set only needs the manifests, the crates, and the
   # SQL migrations (the `sqlx::migrate!` macro embeds them at compile time). The
-  # Python compatibility suite (`tests/`), docs, and the plan/notes under
-  # `.opencode/` stay out of the store path so edits there do not rebuild.
+  # Python compatibility suite (`tests/`), docs, and local workspace notes
+  # stay out of the store path so edits there do not rebuild.
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [

@@ -174,7 +174,7 @@ enough for downloads; `write` for pushes). Git remotes work too:
 git clone https://hf.example.com/gpt2
 ```
 
-Disable Xet where the server has not implemented it yet:
+To force the legacy LFS upload path on 2.x clients, disable Xet on the client:
 `export HF_HUB_DISABLE_XET=1`.
 
 For opt-in read-only access from MCP clients, see [MCP setup and limits](mcp.md).

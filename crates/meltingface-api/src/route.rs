@@ -5,7 +5,7 @@
 //! segment (`refs%2Fpr%2F1`), and a file path keeps literal `/`. So the
 //! fallback handler calls [`parse`], which produces a typed [`Route`].
 //!
-//! Disambiguation rule (plan §4): a keyword segment at index 2 means a
+//! Disambiguation rule: a keyword segment at index 2 means a
 //! two-segment repo id, else a keyword at index 1 means a legacy one-segment
 //! id. Keywords are `resolve|blob|tree|raw` for downloads, `info` (git and LFS)
 //! and the git RPC names.
@@ -78,7 +78,7 @@ pub enum Route {
         /// `None` means the default branch.
         revision: Option<Revision>,
     },
-    /// `GET /api/{t}/{repo}/tree/{rev}[/{path...}]` (M1 wave 2).
+    /// `GET /api/{t}/{repo}/tree/{rev}[/{path...}]`.
     Tree {
         /// Model or dataset.
         repo_type: RepoType,
@@ -89,7 +89,7 @@ pub enum Route {
         /// Subdirectory, decoded.
         path: String,
     },
-    /// `POST /api/{t}/{repo}/paths-info/{rev}` (M1 wave 2).
+    /// `POST /api/{t}/{repo}/paths-info/{rev}`.
     PathsInfo {
         /// Model or dataset.
         repo_type: RepoType,
@@ -98,14 +98,14 @@ pub enum Route {
         /// Revision.
         revision: Revision,
     },
-    /// `GET /api/{t}/{repo}/refs` (M1 wave 2).
+    /// `GET /api/{t}/{repo}/refs`.
     Refs {
         /// Model or dataset.
         repo_type: RepoType,
         /// Validated repo id.
         id: RepoId,
     },
-    /// `GET /api/{t}/{repo}/commits/{rev}` (M1 wave 2).
+    /// `GET /api/{t}/{repo}/commits/{rev}`.
     Commits {
         /// Model or dataset.
         repo_type: RepoType,
@@ -114,7 +114,7 @@ pub enum Route {
         /// Revision.
         revision: Revision,
     },
-    /// `GET /api/{models,datasets}` — repo listing (M1 wave 2).
+    /// `GET /api/{models,datasets}` — repo listing.
     RepoList {
         /// Model or dataset.
         repo_type: RepoType,
@@ -183,7 +183,7 @@ pub enum Route {
         /// `true` for `xet-write-token`, `false` for `xet-read-token`.
         write: bool,
     },
-    /// `/xet/...` — the Xet CAS surface (`docs/xet-ingest.md` §6). Only the
+    /// `/xet/...` — the Xet CAS surface (see `docs/xet-ingest.md`). Only the
     /// prefix is reserved here; the segments after it are parsed by
     /// `crate::xet::parse_cas`.
     Xet {

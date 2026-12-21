@@ -1,4 +1,4 @@
-"""M1: error mapping to the exception classes huggingface_hub raises."""
+"""Error mapping to the exception classes huggingface_hub raises."""
 
 from __future__ import annotations
 
@@ -80,7 +80,7 @@ def test_missing_file_list_repo_tree_path(api):
 
 
 # --------------------------------------------------------------------------- #
-# raw error contract (status + X-Error-Code), see plan §4.2
+# raw error contract (status + X-Error-Code)
 # --------------------------------------------------------------------------- #
 
 

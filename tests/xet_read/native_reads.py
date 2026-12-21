@@ -267,7 +267,7 @@ def test_verified_reads(start, tmp_path, monkeypatch):
         missing.rename(xorb)
     assert head(url, owner).headers["X-Xet-Hash"] == file_hash
     manifest, = repo_store.glob(f"read-v1/*/*/{hashlib.sha256(data).hexdigest()}")
-    manifest.unlink()  # emulate a pre-P1 native ingest: xorbs + shard, no receipt
+    manifest.unlink()  # emulate an older ingest: xorbs + shard, no read manifest
     assert "X-Xet-Hash" not in head(url, owner).headers
     assert Path(harness.download(env, repo, path, token=owner, revision=pinned.headers["X-Repo-Commit"],
                                  cache_dir=tmp_path / "old")).read_bytes() == data

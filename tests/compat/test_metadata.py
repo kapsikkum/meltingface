@@ -1,4 +1,4 @@
-"""M1: repo metadata endpoints via HfApi (info, tree, paths, refs, commits, search)."""
+"""Repo metadata endpoints via HfApi (info, tree, paths, refs, commits, search)."""
 
 from __future__ import annotations
 

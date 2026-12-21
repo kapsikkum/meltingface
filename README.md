@@ -148,5 +148,4 @@ MELT_BIN="$PWD/target/debug/melt" nix develop -c bash tests/compat/run.sh
 
 See [deployment](docs/deploy.md) for the NixOS module,
 [Docker and plain Cargo](docs/docker.md) for use without Nix,
-[storage operations](docs/storage.md) for recovery and S3, and the
-[project plan](.opencode/plan.md) for design history.
+[storage operations](docs/storage.md) for recovery and S3.

@@ -8,3 +8,5 @@ __pycache__/
 .pytest_cache/
 /result
 .direnv/
+/.opencode/
+/.serena/

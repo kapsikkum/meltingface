@@ -1,6 +1,6 @@
 //! `commits`: `GET /api/{t}/{repo}/commits/{rev}`.
 //!
-//! `list_repo_commits` (api-compat §5.2) pages with the same absolute
+//! `list_repo_commits` pages with the same absolute
 //! `Link: rel="next"` rule as `tree` and reads `id`, `authors[].user`, `date`,
 //! `title` and `message` off every item; `formatted` is optional and only sent
 //! when the request carries `expand[]=formatted` (the literal query key is

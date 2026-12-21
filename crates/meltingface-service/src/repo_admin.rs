@@ -1,7 +1,6 @@
 //! Repository administration: create, delete, move, settings.
 //!
-//! Everything here is the write half of plan §4.3 and the permission gate of
-//! plan §6:
+//! Everything here is repository administration and its permission gates:
 //!
 //! * creating needs a namespace the actor may write in ([`can_create_in`]),
 //!   checked after resolving `organization` (or the caller's own namespace);
@@ -10,7 +9,7 @@
 //! * settings only change the visibility flags — `gated` becomes the boolean the
 //!   database stores and `xetEnabled` is ignored;
 //! * mirrored repositories are read-only: every write answers `403`, exactly
-//!   like `git receive-pack` (plan §4.4).
+//!   like `git receive-pack`.
 //!
 //! Each successful change is written to the audit log; a failure to audit is
 //! logged, never propagated, because the change itself has already happened.
@@ -89,7 +88,7 @@ pub fn ensure_writable(repo: &Repo) -> Result<(), HfError> {
 
 /// Validate a branch name from `POST|DELETE /api/{t}/{repo}/branch/{branch}`.
 ///
-/// `refs/...` names are refused with `400` as api-compat §8.5 requires (the HF
+/// `refs/...` names are refused with `400` (the HF
 /// client probes `refs/pr/5` and expects a rejection).
 pub fn validate_branch_name(name: &str) -> Result<(), HfError> {
     if name.is_empty() || name.starts_with("refs/") || name == "HEAD" || name.ends_with('/') {

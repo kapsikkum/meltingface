@@ -1,6 +1,6 @@
 //! `refs`: `GET /api/{t}/{repo}/refs[?include_prs=1]`.
 //!
-//! `list_repo_refs` (api-compat §5.1) indexes `branches`, `tags` and `converts`
+//! `list_repo_refs` indexes `branches`, `tags` and `converts`
 //! unconditionally, so all three are always present; `converts` is unused and
 //! stays `[]`. `pullRequests` is read only when the caller asked with
 //! `include_prs=1`, so it is emitted only then. Every element needs `name`,

@@ -1,6 +1,6 @@
 //! `tree`: `GET /api/{t}/{repo}/tree/{rev}[/{path}]`.
 //!
-//! `list_repo_tree` (api-compat §3) is a bare JSON array of `RepoFile`/
+//! `list_repo_tree` is a bare JSON array of `RepoFile`/
 //! `RepoFolder` items, paginated with a GitHub-style **absolute**
 //! `Link: <...>; rel="next"` — 0.x hands that URL straight to `requests`, so a
 //! relative URL fails. `list_repo_files` is `recursive=true` filtered to files.
@@ -8,7 +8,7 @@
 //! `type`, `path` and `oid` are hard indexes client-side; `size` is mandatory
 //! for files only, and `lfs` (when present) needs `oid`, `size` and
 //! `pointerSize`. `xetHash` is never sent: it seeds the client's on-disk tree
-//! cache and, with `hf_xet`, switches downloads to the Xet path (§10).
+//! cache and, with `hf_xet`, switches downloads to the Xet path.
 //!
 //! `lastCommit` (`expand=true`) is optional and read with `.get`, so it is
 //! omitted here: it would cost one git log walk per entry.

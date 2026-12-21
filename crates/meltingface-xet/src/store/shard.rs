@@ -2,7 +2,7 @@
 //!
 //! Kept for audit and replay: if a shard variant we do not understand arrives,
 //! the bytes are still on disk and the reconstruction can be retried without
-//! asking the user to re-upload (doc §8 risk 7).
+//! asking the user to re-upload.
 
 use std::path::{Path, PathBuf};
 

@@ -97,7 +97,7 @@ def test_load_dataset_explicit_data_files(melt, tmp_path):
 
 
 def test_load_dataset_repo_auto_inference(melt, tmp_path):
-    """Direct `load_dataset("ns/name")` (M1 acceptance wording).
+    """Direct `load_dataset("ns/name")`.
 
     The fixture mixes csv and jsonl in ``data/``; older `datasets` releases
     refuse to infer a builder for mixed extensions.  Skip only on that client

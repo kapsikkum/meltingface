@@ -1,6 +1,6 @@
 //! `whoami`: `GET /api/whoami-v2` (and the legacy `GET /api/whoami`).
 //!
-//! Wire contract: `docs/api-compat.md` §7. Consumers index `name` and iterate
+//! Consumers index `name` and iterate
 //! `orgs`; `id` and `auth.accessToken.{role,displayName}` are read with `.get`,
 //! so they are optional but cheap here. An unknown or absent token is a `401`
 //! (the client rewrites that message itself), which is what makes `hf auth whoami`

@@ -1,8 +1,9 @@
 # meltingface HF wire-compatibility gate
 
-Black-box gate for the milestones in `.opencode/plan.md`. It drives the
-**unmodified** `huggingface_hub` client (plus real `git` / `git-lfs`) against a
-real `melt serve` process, so it asserts the wire protocol, not internals.
+Black-box compatibility gate. It drives the **unmodified** `huggingface_hub`
+client (plus real `git` / `git-lfs`) against a real `melt serve` process, so it
+asserts the wire protocol, not internals. See the
+[client compatibility notes](../../docs/api-compat.md) for verified scope.
 
 This suite is **fail-closed**. It is not a smoke test:
 
@@ -110,16 +111,16 @@ issues write tokens and accepts the v1 CAS subset; read tokens answer `404` and
 
 ## Test modules
 
-| file | milestone | scope |
-|---|---|---|
-| `test_download.py` | M1 | `hf_hub_download` (main/sha/tag/branch-with-slash), LFS vs regular, dataset + legacy ids, `snapshot_download` (+ allow/ignore patterns), cache hits, `.incomplete` resume, raw `Range` 206 |
-| `test_metadata.py` | M1 | `model_info`/`dataset_info` (`sha`, siblings, `cardData`, tags, `files_metadata`), `list_repo_files`, `list_repo_tree` (recursive/non-recursive/path), `get_paths_info`, `file_exists`, `repo_exists`, `list_repo_refs`, `list_repo_commits`, `list_models` |
-| `test_errors.py` | M1 | `RepositoryNotFoundError`, `RevisionNotFoundError`, `EntryNotFoundError`; raw `X-Error-Code` |
-| `test_headers.py` | M1 | `resolve` HEAD/GET headers: `X-Repo-Commit`, `ETag`, `X-Linked-Etag`/`X-Linked-Size`, `Accept-Ranges`, `nosniff`, no Xet headers, `Range` |
-| `test_git.py` | M1 | `git clone` (with/without `.git`, branch, tag, dataset) + `git lfs pull`, byte-identical |
-| `test_ml.py` | optional | `AutoConfig`, `AutoTokenizer`, `datasets.load_dataset`; marker `ml`, needs the extra, never gates CI |
-| `test_write.py` | M3 | `create_repo`, `upload_folder` (small + 12 MiB LFS), stale `parent_commit` → 409, branch/tag, `delete_file`, private repo invisibility, read-scope token cannot write, native-Xet vs LFS transport |
-| `test_push.py` | M3 | authenticated `git push` (small files + 12 MiB LFS) is indexed, then `snapshot_download` serves the pushed content |
+| file | scope |
+|---|---|
+| `test_download.py` | `hf_hub_download` (main/sha/tag/branch-with-slash), LFS vs regular, dataset + legacy ids, `snapshot_download` (+ allow/ignore patterns), cache hits, `.incomplete` resume, raw `Range` 206 |
+| `test_metadata.py` | `model_info`/`dataset_info` (`sha`, siblings, `cardData`, tags, `files_metadata`), `list_repo_files`, `list_repo_tree` (recursive/non-recursive/path), `get_paths_info`, `file_exists`, `repo_exists`, `list_repo_refs`, `list_repo_commits`, `list_models` |
+| `test_errors.py` | `RepositoryNotFoundError`, `RevisionNotFoundError`, `EntryNotFoundError`; raw `X-Error-Code` |
+| `test_headers.py` | `resolve` HEAD/GET headers: `X-Repo-Commit`, `ETag`, `X-Linked-Etag`/`X-Linked-Size`, `Accept-Ranges`, `nosniff`, no Xet headers, `Range` |
+| `test_git.py` | `git clone` (with/without `.git`, branch, tag, dataset) + `git lfs pull`, byte-identical |
+| `test_ml.py` | Optional: `AutoConfig`, `AutoTokenizer`, `datasets.load_dataset`; marker `ml`, needs the extra, never gates CI |
+| `test_write.py` | `create_repo`, `upload_folder` (small + 12 MiB LFS), stale `parent_commit` → 409, branch/tag, `delete_file`, private repo invisibility, read-scope token cannot write, native-Xet vs LFS transport |
+| `test_push.py` | authenticated `git push` (small files + 12 MiB LFS) is indexed, then `snapshot_download` serves the pushed content |
 
 Markers: `m3` is deselected by default (`addopts = -m "not m3"`); the gate
 passes an explicit `-m` per leg. `ml` tests are skipped unless installed:

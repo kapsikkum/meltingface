@@ -1,4 +1,4 @@
-//! `commit`: `POST /api/{t}/{repo}/commit/{rev}` (api-compat §8.9).
+//! `commit`: `POST /api/{t}/{repo}/commit/{rev}`.
 //!
 //! The wire body is NDJSON: one `{"key": ..., "value": {...}}` object per line
 //! with exactly five possible keys — `header`, `file`, `lfsFile`, `deletedFile`

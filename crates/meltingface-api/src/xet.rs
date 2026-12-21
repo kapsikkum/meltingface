@@ -1,7 +1,7 @@
 //! The Xet CAS surface: the write-token route plus the ingest subset of `/xet`.
 //!
-//! Wire spec: `docs/xet-ingest.md` §1.2, §1.3 and §6; plan §4.5. The domain
-//! layer lives in `meltingface-service::xet` (tokens, stores, concurrency) and
+//! Protocol details are in `docs/xet-ingest.md`. The domain layer lives in
+//! `meltingface-service::xet` (tokens, stores, concurrency) and
 //! `meltingface-xet` (formats, validation, reconstruction); this module only
 //! turns HTTP into calls and HTTP statuses.
 //!
@@ -53,8 +53,8 @@ use crate::state::AppState;
 /// Lifetime of a minted CAS token, in seconds.
 ///
 /// The client refreshes 30 s before expiry, which costs one cheap GET, so a
-/// long life only saves requests. `docs/xet-ingest.md` §6 suggests one hour;
-/// two keeps a slow `upload_folder` from needing a refresh mid-batch.
+/// long life only saves requests; two hours keeps a slow `upload_folder`
+/// from needing a refresh mid-batch.
 pub const TOKEN_TTL_SECS: u64 = 2 * 60 * 60;
 
 /// Reserved CAS path prefix.
@@ -72,8 +72,7 @@ pub fn is_cas_path(path: &str) -> bool {
 ///
 /// The openapi document says `default-merkledb`, the 1.8.x client sends its
 /// configured `data.default_prefix` (`default`). The prefix never selects
-/// storage here, so any single well-formed segment is accepted
-/// (`docs/xet-ingest.md` §1.3).
+/// storage here, so any single well-formed segment is accepted.
 const MAX_PREFIX_LEN: usize = 64;
 
 /// One parsed CAS request.
@@ -461,7 +460,7 @@ async fn xorb_head(
 
 /// `POST {casUrl}/v1/shards`: validate a shard and reconstruct every file it names.
 ///
-/// Synchronous on purpose (`docs/xet-ingest.md` §4.3): the client's next request
+/// Synchronous on purpose: the client's next request
 /// is the commit that references these blobs, and the v1 shard POST has no read
 /// timeout, so finishing here removes any need for cross-handler coordination.
 async fn shard_upload(

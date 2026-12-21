@@ -1,9 +1,8 @@
 //! Xet ingest domain layer: signed tokens, xorb storage, shard reconstruction.
 //!
 //! This crate is protocol logic only. It has no HTTP layer; the API crate wires
-//! the CAS routes and the `xet-write-token` route onto these types. The wire
-//! formats and the validation rules implemented here are specified in
-//! `docs/xet-ingest.md`.
+//! the CAS routes and the `xet-write-token` route onto these types. It
+//! implements the Xet wire formats and their validation rules directly.
 //!
 //! Layout under `{data}/xet`:
 //!

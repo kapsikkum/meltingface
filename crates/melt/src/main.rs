@@ -190,7 +190,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     );
 
     // Mirror workers and the scheduler run in this process: one node, one data
-    // directory (plan §3.5). They are stopped with the HTTP server below.
+    // directory. They are stopped with the HTTP server below.
     let mirror_options = MirrorSyncOptions::from_hub(&hub);
     let background = BackgroundTasks::spawn(
         hub.clone(),

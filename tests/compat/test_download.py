@@ -1,4 +1,4 @@
-"""M1: resolve/download semantics through huggingface_hub (byte-identical)."""
+"""Resolve/download semantics through huggingface_hub (byte-identical)."""
 
 from __future__ import annotations
 

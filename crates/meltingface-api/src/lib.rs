@@ -1,12 +1,8 @@
 //! axum routers and handlers for the Hugging Face compatible Hub API.
 //!
-//! Milestone M1 wiring: [`router`] serves `/healthz`, the `resolve` download
-//! endpoint (HEAD/GET with exact HF headers and Range support), `repo_info`
-//! (`/api/{models,datasets}/{repo}[/revision/{rev}]`), and the read-only
-//! listings `tree`, `paths-info`, `refs` and `commits`. Every other HF route is
-//! parsed into a typed [`route::Route`] and answered with `501 Not Implemented`
-//! plus a TODO, so a follow-up wave can fill them in without touching the
-//! dispatcher.
+//! [`router`] serves `/healthz`, the Hub API, Git/LFS, and Xet routes.
+//! Unsupported Hugging Face routes parsed into a typed [`route::Route`] are
+//! answered with `501 Not Implemented`.
 
 pub mod app;
 pub mod auth;

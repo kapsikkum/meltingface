@@ -1,6 +1,6 @@
 //! `paths-info`: `POST /api/{t}/{repo}/paths-info/{rev}`.
 //!
-//! `get_paths_info` (api-compat §4) posts an **form-encoded** body — `paths`
+//! `get_paths_info` posts a **form-encoded** body — `paths`
 //! repeated plus `expand` — and expects the same `RepoFile`/`RepoFolder`
 //! objects as the tree endpoint. Unknown paths are silently omitted: a 404 for
 //! one path would break `create_commit`'s copy operations and

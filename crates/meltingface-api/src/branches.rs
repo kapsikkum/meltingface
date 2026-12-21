@@ -1,4 +1,4 @@
-//! Branches and tags (api-compat §8.5-§8.6).
+//! Branches and tags.
 //!
 //! * `POST /api/{t}/{repo}/branch/{branch}` with `{}` or
 //!   `{"startingPoint": "<rev>"}`; `409` when the branch exists (`exist_ok`

@@ -1,5 +1,5 @@
-//! Format round-trips: put xorb -> ingest shard -> blob, plus the rejection
-//! paths from `docs/xet-ingest.md` §2.4 and §7.
+//! Format round-trips: put xorb -> ingest shard -> blob, plus rejection
+//! paths for malformed and invalid inputs.
 
 use bytes::Bytes;
 use meltingface_store::{BlobStore, FsBlobStore, Oid};

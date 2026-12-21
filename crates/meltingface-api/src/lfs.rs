@@ -1,7 +1,6 @@
 //! Git LFS: batch (download and upload), blob transfer, and lock stubs.
 //!
-//! Wire spec: `docs/api-compat.md` §8.8 and §11 plus the git-lfs batch API
-//! (`docs/api/batch.md`).
+//! Protocol: the git-lfs batch API (`docs/api/batch.md`).
 //!
 //! * **Download**: actions point at `GET /{repo}.git/lfs/objects/{oid}` on this
 //!   same server (no signed tokens, no redirects); the blob streams from the
@@ -14,8 +13,8 @@
 //!   **no** `actions` at all, which the client reads as "already uploaded".
 //!   Otherwise the response carries an `upload` and a `verify` action pointing
 //!   at this server with a short-lived HMAC in the query string, because the
-//!   upload `PUT` is sent **without an `Authorization` header**
-//!   (api-compat §14 item 12).
+//!   git-lfs client sends upload `PUT` requests **without an
+//!   `Authorization` header**.
 //!
 //! The signature covers `repo_uuid|oid|size|expires` (HMAC-SHA256 under a key
 //! derived from the server secret with the `lfs-upload-v1` label), so a leaked
@@ -75,8 +74,8 @@ const UPLOAD_BUFFER: usize = 64 * 1024;
 
 /// Largest single object accepted through LFS.
 ///
-/// `huggingface_hub` refuses plain-HTTP files above 50 GB anyway
-/// (api-compat §1.4), so this is a server-side guard against a client that
+/// `huggingface_hub` refuses plain-HTTP files above 50 GB anyway,
+/// so this is a server-side guard against a client that
 /// declares an absurd size, not a functional limit.
 pub const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
@@ -821,7 +820,7 @@ pub async fn object(
 
 /// `POST .../info/lfs/locks/verify` and `GET .../info/lfs/locks`.
 ///
-/// File locking is a non-goal (plan §4.4): both answer an empty list so the
+/// File locking is not supported: both answer an empty list so the
 /// `git lfs` client stops warning about a missing locks API.
 pub async fn locks(
     state: &AppState,

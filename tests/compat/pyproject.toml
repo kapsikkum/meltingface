@@ -37,7 +37,7 @@ addopts = "-m \"not m3\" -p no:huggingface_hub -ra --strict-markers --strict-con
 timeout = 300
 timeout_method = "thread"
 markers = [
-  "m3: write-path tests, only enabled once the M3 milestone lands",
+  "m3: write-path tests, selected explicitly by the compatibility harness",
   "ml: optional transformers/datasets tests (install the `ml` extra)",
   "slow: long-running tests (large uploads)",
 ]

@@ -1,8 +1,8 @@
 //! The Hub commit API: apply an NDJSON commit onto a branch.
 //!
 //! `POST /api/{t}/{repo}/commit/{rev}` is the single write path behind
-//! `upload_file`, `upload_folder`, `create_commit` and `delete_file`
-//! (api-compat §8.9). The wire body is parsed by the API crate into a
+//! `upload_file`, `upload_folder`, `create_commit` and `delete_file`.
+//! The wire body is parsed by the API crate into a
 //! [`CommitPlan`]; this module owns everything that touches git and the
 //! database:
 //!

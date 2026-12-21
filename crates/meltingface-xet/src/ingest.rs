@@ -1,8 +1,8 @@
 //! Shard ingest: validate an uploaded shard, then stream each file it describes
 //! out of the stored xorbs into the sha256 blob store.
 //!
-//! The threat model is in `docs/xet-ingest.md` §2.4: the shard is
-//! client-authored, so nothing in it is trusted. The client's sha256 is treated
+//! The shard is client-authored, so nothing in it is trusted. The client's
+//! sha256 is treated
 //! as the *expected* value only; the blob store recomputes it while writing and
 //! rejects a mismatch.
 
@@ -190,7 +190,7 @@ async fn prepare_file(
 ) -> Result<(Vec<BatchSpec>, Oid, u64), XetError> {
     let xet_file_hash = file.metadata.file_hash;
 
-    // Doc §2.4 item 9: a file without the sha256 extension cannot be committed
+    // A file without the sha256 extension cannot be committed
     // by the client, so it is a bad request rather than a partial accept.
     let metadata_ext = file
         .metadata_ext
@@ -239,7 +239,7 @@ async fn prepare_file(
             )));
         }
 
-        // Doc §2.4 item 6: the shard's own xorb table must agree with the xorb
+        // The shard's own xorb table must agree with the xorb
         // we stored. When the shard carries no table entry for a referenced
         // xorb, the stored footer is authoritative.
         if let Some(shard_xorb) = shard_xorbs.get(&xorb_hash) {
@@ -274,7 +274,7 @@ async fn prepare_file(
             }
         }
 
-        // Doc §2.4 items 5 and 7: the file hash and each range hash are bound to
+        // The file hash and each range hash are bound to
         // this chunk list.
         let mut segment_bytes: u64 = 0;
         let mut segment_hashes: Vec<MerkleHash> =

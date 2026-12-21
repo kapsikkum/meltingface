@@ -1,10 +1,10 @@
 //! Background job worker pool and the mirror scheduler.
 //!
-//! Plan §5.2: a DB-backed `jobs` table, N workers that claim with a lease and
+//! A DB-backed `jobs` table, N workers that claim with a lease and
 //! renew it while they work, and a scheduler tick that enqueues `mirror_sync`
 //! for mirrors whose schedule elapsed and that have no active job.
 //!
-//! Ownership rules (M2 review):
+//! Ownership rules:
 //!
 //! * A claim grabs the job **and** excludes other workers from the same mirror
 //!   (`claim_job`: no second `running` row for one `mirror_id`).

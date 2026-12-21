@@ -1,4 +1,4 @@
-"""M1: git smart-HTTP clone + Git LFS batch download (real git, real git-lfs)."""
+"""Git smart-HTTP clone + Git LFS batch download (real git, real git-lfs)."""
 
 from __future__ import annotations
 

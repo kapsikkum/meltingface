@@ -2,7 +2,7 @@
 //!
 //! The upstream half of mirroring lives in `meltingface-mirror` (Hub HTTP
 //! client, LFS downloader, include/exclude filters, planner, disk guard, git
-//! plumbing). This module is the engine plan §5.1 describes:
+//! plumbing). This module is the sync engine:
 //!
 //! 1. cheap pre-check against the upstream default-branch sha,
 //! 2. fetch into an **isolated staging repository** outside the served one,
@@ -13,7 +13,7 @@
 //! 7. import the selected objects and publish only complete selected tips,
 //! 8. card reindex, visibility sync from upstream, `record_mirror_sync`.
 //!
-//! Publication and access-control rules (M2 review):
+//! Publication and access-control rules:
 //!
 //! * The served repository never receives `refs/mirror-staging/*` or any other
 //!   intermediate ref. A commit becomes reachable only through a selected
@@ -148,7 +148,7 @@ pub struct MirrorCreated {
 
 /// Register an upstream mirror and queue its first sync.
 ///
-/// The local repo is private when the upstream is private or gated (§5.3);
+/// The local repo is private when the upstream is private or gated;
 /// otherwise it is created public. A gated upstream also marks the local repo
 /// gated, so access is explicit from the start and nothing can be exposed while
 /// the first sync runs.
@@ -582,7 +582,7 @@ fn payload_mirror_id(payload: &str) -> Option<i64> {
         .as_i64()
 }
 
-/// The whole §5.1 algorithm for one mirror.
+/// Sync one mirror.
 async fn sync_mirror(
     hub: &Hub,
     mirror: &Mirror,
@@ -1142,7 +1142,7 @@ async fn local_tree_complete(
 
 /// Revisions to mirror for `configured`, given the default branch.
 ///
-/// Empty means "the default branch only" (plan §13.2). `*` or `all` means every
+/// Empty means "the default branch only". `*` or `all` means every
 /// branch that was fetched into staging. Duplicates are dropped, order is kept
 /// otherwise so the result is deterministic.
 pub fn wanted_revisions(configured: &[String], default_branch: &str) -> Vec<String> {

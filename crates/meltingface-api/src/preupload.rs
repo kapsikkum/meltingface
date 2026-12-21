@@ -1,4 +1,4 @@
-//! `preupload`: the server-side LFS/regular decision (api-compat §8.7).
+//! `preupload`: the server-side LFS/regular decision.
 //!
 //! `huggingface_hub` sends every file of a commit here before uploading:
 //!
@@ -10,10 +10,9 @@
 //! and indexes `files[].path`, `files[].uploadMode` and — as a hard index —
 //! `files[].shouldIgnore` on the answer. `oid` is deliberately **omitted**: the
 //! client compares it against a sha256 for `lfs` files and a git blob sha1 for
-//! `regular` files, and a mismatch silently drops the file from the commit
-//! (api-compat §14 items 6-7).
+//! `regular` files, and a mismatch silently drops the file from the commit.
 //!
-//! The decision (api-compat §8.7):
+//! The decision:
 //!
 //! 1. `size == 0` ⇒ `regular` (the client forces this too);
 //! 2. `size >= 10 MiB` ⇒ `lfs`;

@@ -1,6 +1,6 @@
 //! Short-lived HMAC-SHA256 bearer tokens for the Xet CAS write path.
 //!
-//! Wire format (see `docs/xet-ingest.md` §6):
+//! Wire format:
 //!
 //! ```text
 //! mfx1.<base64url(payload JSON)>.<base64url(HMAC-SHA256(key, "mfx1.<payload>"))>

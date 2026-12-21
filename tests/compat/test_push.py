@@ -1,4 +1,4 @@
-"""M3: authenticated `git push` is indexed and then served by `snapshot_download`.
+"""Authenticated `git push` is indexed and then served by `snapshot_download`.
 
 This is the regression that ties the two write surfaces together: a real
 smart-HTTP push (with git-lfs uploading a large object through the LFS batch
