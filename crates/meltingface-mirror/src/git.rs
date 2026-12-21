@@ -238,10 +238,11 @@ pub async fn upstream_head(
 
 /// Import objects for selected refs from an isolated staging repository.
 ///
-/// Each pair is `(staging ref, temporary ref in the served repo)`. The objects
-/// become available without any public ref; the temporary refs are deleted again
-/// in the same call, so an interrupted sync leaves no reachable commit. The
-/// caller publishes separately, after checking visibility and LFS completeness.
+/// Each pair is `(staging ref, ignored legacy label)`. Objects are transferred
+/// with source-only refspecs and `--no-write-fetch-head`, so the served
+/// repository gets no temporary ref and no `FETCH_HEAD`: an interrupted import
+/// leaves only unreachable objects, never a ref. The caller publishes the
+/// selected tips atomically after checking visibility and LFS completeness.
 pub async fn import_selected_objects(
     live: &Path,
     staging: &Path,
@@ -252,6 +253,18 @@ pub async fn import_selected_objects(
         return Err(MirrorError::Config(
             "no mirror refs selected for import".into(),
         ));
+    }
+    for (source, _) in refs {
+        if !source.starts_with("refs/")
+            || source.contains("..")
+            || source
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control() || ch == ':')
+        {
+            return Err(MirrorError::Config(
+                "invalid staging ref for mirror import".into(),
+            ));
+        }
     }
     let staging = tokio::fs::canonicalize(staging).await?;
     let url = reqwest::Url::from_file_path(staging)
@@ -267,24 +280,12 @@ pub async fn import_selected_objects(
         "--stdin",
         url.as_str(),
     ]);
+    // Source-only refspecs update no local ref and write no FETCH_HEAD.
     let input: String = refs
         .iter()
-        .map(|(source, target)| format!("+{source}:{target}\n"))
+        .map(|(source, _)| format!("+{source}\n"))
         .collect();
     run_with_stdin(command, input, "import selected mirror objects", &local).await?;
-
-    // Drop the temporary refs; the objects stay in the object database and are
-    // made reachable by the publication transaction below.
-    let mut command = base_command(&local, None);
-    command
-        .arg("--git-dir")
-        .arg(live)
-        .args(["update-ref", "--stdin"]);
-    let cleanup: String = refs
-        .iter()
-        .map(|(_, target)| format!("delete {target}\n"))
-        .collect();
-    run_with_stdin(command, cleanup, "clean mirror import refs", &local).await?;
     Ok(())
 }
 
@@ -326,13 +327,30 @@ pub async fn publish_selected_refs(
     for (name, oid) in updates {
         input.push_str(&format!("update {name} {oid}\n"));
     }
+    let mut deletes = std::collections::BTreeSet::new();
     for name in previous.keys().filter(|name| !updates.contains_key(*name)) {
-        if public(name)
-            || name.starts_with(STAGING_PREFIX)
-            || name.starts_with("refs/mirror-import/")
-        {
-            input.push_str(&format!("delete {name}\n"));
+        if public(name) || name.starts_with("refs/mirror-import/") {
+            deletes.insert(name.clone());
         }
+    }
+    // Repair repositories created by older builds or interrupted imports:
+    // publication removes any remaining internal staging/import refs too.
+    let mut command = base_command(options, None);
+    command
+        .arg("--git-dir")
+        .arg(live)
+        .arg("for-each-ref")
+        .arg("--format=%(refname)")
+        .arg(STAGING_PREFIX)
+        .arg("refs/mirror-import/");
+    let internal = run(command, "for-each-ref", options).await?;
+    for name in internal.lines().map(str::trim) {
+        if name.starts_with(STAGING_PREFIX) || name.starts_with("refs/mirror-import/") {
+            deletes.insert(name.to_owned());
+        }
+    }
+    for name in deletes {
+        input.push_str(&format!("delete {name}\n"));
     }
     let mut command = base_command(options, None);
     command
@@ -717,6 +735,10 @@ mod tests {
     }
 
     fn git(args: &[&str], cwd: &Path) {
+        let _ = git_out(args, cwd);
+    }
+
+    fn git_out(args: &[&str], cwd: &Path) -> String {
         let status = StdCommand::new("git")
             .args(args)
             .current_dir(cwd)
@@ -726,9 +748,14 @@ mod tests {
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Test")
             .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .status()
+            .output()
             .expect("run git");
-        assert!(status.success(), "git {args:?} failed");
+        assert!(
+            status.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        String::from_utf8_lossy(&status.stdout).into_owned()
     }
 
     #[test]
@@ -995,5 +1022,124 @@ mod tests {
         rev_parse(&local, "refs/heads/main", &options)
             .await
             .expect("main kept");
+    }
+
+    #[tokio::test]
+    async fn import_transfers_objects_without_temporary_refs_or_fetch_head() {
+        if !git_available() {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).expect("work dir");
+        git(&["init", "--quiet", "--initial-branch=main"], &work);
+        std::fs::write(work.join("README.md"), "hello\n").expect("write file");
+        git(&["add", "."], &work);
+        git(&["commit", "--quiet", "-m", "initial"], &work);
+        git(&["tag", "-a", "v1", "-m", "release"], &work);
+        let commit = git_out(&["rev-parse", "HEAD"], &work).trim().to_owned();
+
+        let upstream = dir.path().join("upstream.git");
+        git(
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                work.to_str().expect("utf8 path"),
+                upstream.to_str().expect("utf8 path"),
+            ],
+            dir.path(),
+        );
+        let remote =
+            reqwest::Url::parse(&format!("file://{}", upstream.display())).expect("file url");
+        let options = GitFetchOptions::new()
+            .with_file_transport(true)
+            .with_timeout(Duration::from_secs(60));
+
+        let staging = dir.path().join("staging.git");
+        git_mirror_fetch_with(&staging, &remote, &options)
+            .await
+            .expect("stage");
+        let live = dir.path().join("live.git");
+        git(
+            &[
+                "init",
+                "--bare",
+                "--quiet",
+                "--initial-branch=main",
+                live.to_str().expect("utf8 path"),
+            ],
+            dir.path(),
+        );
+        let refs = vec![
+            (
+                "refs/mirror-staging/heads/main".to_owned(),
+                "refs/mirror-import/0".to_owned(),
+            ),
+            (
+                "refs/mirror-staging/tags/v1".to_owned(),
+                "refs/mirror-import/1".to_owned(),
+            ),
+        ];
+        import_selected_objects(&live, &staging, &refs, &options)
+            .await
+            .expect("import objects");
+
+        let listing = git_out(
+            &[
+                "--git-dir",
+                live.to_str().expect("utf8 path"),
+                "for-each-ref",
+                "--format=%(refname)",
+            ],
+            dir.path(),
+        );
+        assert!(listing.trim().is_empty(), "temporary refs leaked: {listing}");
+        assert!(
+            !live.join("FETCH_HEAD").exists(),
+            "import must not write FETCH_HEAD"
+        );
+        git(
+            &[
+                "--git-dir",
+                live.to_str().expect("utf8 path"),
+                "cat-file",
+                "-e",
+                &commit,
+            ],
+            dir.path(),
+        );
+
+        let mut updates = std::collections::BTreeMap::new();
+        updates.insert("refs/heads/main".to_owned(), commit.clone());
+        let previous = std::collections::BTreeMap::new();
+        publish_selected_refs(
+            &live,
+            &updates,
+            &previous,
+            "refs/heads/main",
+            &commit,
+            &options,
+        )
+        .await
+        .expect("publish");
+        assert_eq!(
+            rev_parse(&live, "refs/heads/main", &options)
+                .await
+                .expect("published ref"),
+            commit
+        );
+        let listing = git_out(
+            &[
+                "--git-dir",
+                live.to_str().expect("utf8 path"),
+                "for-each-ref",
+                "--format=%(refname)",
+            ],
+            dir.path(),
+        );
+        assert!(!listing.contains("mirror-import"), "{listing}");
+        assert!(!listing.contains("mirror-staging"), "{listing}");
     }
 }

@@ -144,7 +144,7 @@ async fn commits(
 
     // Fetch one extra row to know whether a `next` page exists.
     let mut commits = git
-        .log(&resolved.commit, page.skip, page.limit + 1)
+        .log_from_commit(&resolved.commit, page.skip, page.limit + 1)
         .await
         .map_err(ApiError::from)?;
     let has_more = commits.len() > page.limit;

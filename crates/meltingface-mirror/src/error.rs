@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use meltingface_store::{Oid, StoreError};
-use reqwest::StatusCode;
+use reqwest::{StatusCode, Url};
 
 /// Convenience alias for fallible mirror operations.
 pub type MirrorResult<T> = Result<T, MirrorError>;
@@ -48,8 +48,10 @@ pub enum MirrorError {
     },
 
     /// Transport-level failure (DNS, TLS, connection reset, timeout, ...).
+    /// The reqwest URL is stripped in [`From<reqwest::Error>`] so presigned
+    /// query strings and credentials never reach logs or stored job errors.
     #[error("HTTP transport error: {0}")]
-    Transport(#[from] reqwest::Error),
+    Transport(reqwest::Error),
 
     /// Non-success status that has no more specific meaning.
     #[error("upstream {url} returned status {status}: {body}")]
@@ -165,6 +167,47 @@ pub enum MirrorError {
     /// Filesystem failure outside the blob store (part files, temp dirs).
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl From<reqwest::Error> for MirrorError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Transport(err.without_url())
+    }
+}
+
+/// Render a URL without credentials, query, or fragment for logs and errors.
+pub(crate) fn redact_url(url: &Url) -> String {
+    let mut clean = url.clone();
+    let _ = clean.set_username("");
+    let _ = clean.set_password(None);
+    clean.set_query(None);
+    clean.set_fragment(None);
+    clean.to_string()
+}
+
+/// Redact a URL-shaped string that may not parse (for example an invalid LFS
+/// href or a malformed configured endpoint).
+pub(crate) fn redact_url_text(raw: &str) -> String {
+    if let Ok(url) = Url::parse(raw) {
+        return redact_url(&url);
+    }
+    let without_fragment = raw.split('#').next().unwrap_or(raw);
+    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
+    match without_query.split_once("://") {
+        Some((scheme, rest)) => match rest.rsplit_once('@') {
+            Some((_userinfo, host)) => format!("{scheme}://{host}"),
+            None => without_query.to_owned(),
+        },
+        None => without_query.to_owned(),
+    }
+}
+
+/// Remove a known secret (bearer token, signed URL credential) from text.
+pub(crate) fn redact_secret(text: String, secret: Option<&str>) -> String {
+    match secret {
+        Some(secret) if !secret.is_empty() => text.replace(secret, "<redacted>"),
+        _ => text,
+    }
 }
 
 impl MirrorError {

@@ -341,6 +341,14 @@ fn apply_server_config(cmd: &mut Command, guard: Option<&PushGuardSpec>) {
     cmd.arg("-c")
         .arg("uploadpack.allowFilter=true")
         .arg("-c")
+        .arg("uploadpack.allowAnySHA1InWant=false")
+        .arg("-c")
+        .arg("uploadpack.allowReachableSHA1InWant=false")
+        .arg("-c")
+        .arg("uploadpack.allowTipSHA1InWant=false")
+        .arg("-c")
+        .arg("uploadpack.allowRefInWant=false")
+        .arg("-c")
         .arg("receive.fsckObjects=true")
         .arg("-c")
         .arg("receive.shallowUpdate=false")
@@ -353,6 +361,14 @@ fn apply_server_config(cmd: &mut Command, guard: Option<&PushGuardSpec>) {
         .arg("transfer.hideRefs=refs/mirror-import")
         .arg("-c")
         .arg("transfer.hideRefs=refs/replace/")
+        .arg("-c")
+        .arg("uploadpack.hideRefs=refs/mirror-staging")
+        .arg("-c")
+        .arg("uploadpack.hideRefs=refs/mirror-import")
+        .arg("-c")
+        .arg("receive.hideRefs=refs/mirror-staging")
+        .arg("-c")
+        .arg("receive.hideRefs=refs/mirror-import")
         .arg("-c")
         .arg("credential.helper=");
     let mut hooks_config = OsString::from("core.hooksPath=");
@@ -424,6 +440,21 @@ mod tests {
             rendered.contains("uploadpack.allowFilter=true"),
             "{rendered}"
         );
+        for policy in [
+            "uploadpack.allowAnySHA1InWant=false",
+            "uploadpack.allowReachableSHA1InWant=false",
+            "uploadpack.allowTipSHA1InWant=false",
+            "uploadpack.allowRefInWant=false",
+            "transfer.hideRefs=refs/mirror-staging",
+            "transfer.hideRefs=refs/mirror-import",
+            "transfer.hideRefs=refs/replace/",
+            "uploadpack.hideRefs=refs/mirror-staging",
+            "uploadpack.hideRefs=refs/mirror-import",
+            "receive.hideRefs=refs/mirror-staging",
+            "receive.hideRefs=refs/mirror-import",
+        ] {
+            assert!(rendered.contains(policy), "missing {policy}: {rendered}");
+        }
         assert!(
             rendered.contains("core.hooksPath=/dev/null"),
             "unguarded services must not run repository hooks: {rendered}"

@@ -347,3 +347,85 @@ async fn rpc_error_paths_do_not_hang() {
         advertise_refs_with(&dir.path().join("nope.git"), Service::UploadPack, None).await;
     assert!(missing.is_err());
 }
+
+#[tokio::test]
+async fn internal_mirror_refs_are_not_advertised_or_fetchable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).expect("work dir");
+    git(&work, &["init", "-q", "-b", "main"]);
+    std::fs::write(work.join("a"), b"a").expect("write");
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-qm", "one"]);
+    let first = git(&work, &["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(work.join("hidden"), b"hidden").expect("write");
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-qm", "hidden"]);
+    let hidden = git(&work, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let server_path = dir.path().join("server.git");
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            work.to_str().expect("utf8 path"),
+            server_path.to_str().expect("utf8 path"),
+        ],
+    );
+    // Keep the hidden commit in the object database only through internal refs.
+    git(&server_path, &["update-ref", "refs/heads/main", &first]);
+    git(
+        &server_path,
+        &["update-ref", "refs/mirror-import/0", &hidden],
+    );
+    git(
+        &server_path,
+        &["update-ref", "refs/mirror-staging/heads/x", &hidden],
+    );
+
+    let hooks = dir.path().join("hooks");
+    std::fs::create_dir(&hooks).expect("hooks dir");
+    let port = start(
+        server_path.clone(),
+        PushGuardSpec {
+            hooks_path: hooks,
+            env: Vec::new(),
+        },
+    )
+    .await;
+    let url = format!("http://127.0.0.1:{port}/server.git");
+    let listing = git_async(dir.path(), vec!["ls-remote".into(), url.clone()]).await;
+    assert!(listing.contains(&first), "{listing}");
+    assert!(listing.contains("refs/heads/main"), "{listing}");
+    assert!(!listing.contains("mirror-import"), "{listing}");
+    assert!(!listing.contains("mirror-staging"), "{listing}");
+
+    let probe = dir.path().join("probe");
+    std::fs::create_dir(&probe).expect("probe dir");
+    git(&probe, &["init", "-q"]);
+    let fetched_ref = Command::new("git")
+        .args(["fetch", "-q", &url, "refs/mirror-import/0"])
+        .current_dir(&probe)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("HOME", &probe)
+        .status()
+        .expect("git fetch");
+    assert!(!fetched_ref.success(), "hidden ref must not be fetchable");
+    let fetched_sha = Command::new("git")
+        .args(["fetch", "-q", &url, &hidden])
+        .current_dir(&probe)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("HOME", &probe)
+        .status()
+        .expect("git fetch sha");
+    assert!(
+        !fetched_sha.success(),
+        "raw object want must not be allowed"
+    );
+}

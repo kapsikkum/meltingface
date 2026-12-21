@@ -139,7 +139,7 @@ async fn info(
         Err(e) => return Err(e.into()),
     };
     let entries = git
-        .list_tree(&resolved.commit, "", true)
+        .list_tree_at_commit(&resolved.commit, "", true)
         .await
         .map_err(ApiError::from)?;
 

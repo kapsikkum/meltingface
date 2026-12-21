@@ -249,7 +249,7 @@ impl Hub {
 
 /// Blob id of `README.md` at `rev`, `None` when it is absent on that revision.
 async fn readme_blob(git: &GitRepo, rev: &str) -> Option<String> {
-    match git.get_entry(rev, README).await {
+    match git.get_entry_at_commit(rev, README).await {
         Ok(entry) => Some(entry.blob_oid),
         Err(_) => None,
     }

@@ -38,8 +38,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::bandwidth::TokenBucket;
-use crate::client::{error_from_response, UpstreamClient};
-use crate::error::{MirrorError, MirrorResult};
+use crate::client::UpstreamClient;
+use crate::error::{redact_url, MirrorError, MirrorResult};
 
 /// Progress callback: called with the number of bytes written since the last
 /// call. The job layer sums these into `bytes_done`.
@@ -82,7 +82,7 @@ async fn lock_part(part: &Path) -> tokio::sync::OwnedMutexGuard<()> {
 const HASH_BUF: usize = 256 * 1024;
 
 /// One place bytes can be fetched from.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DownloadSource {
     /// URL to GET.
     pub url: Url,
@@ -93,6 +93,22 @@ pub struct DownloadSource {
     pub authorized: bool,
     /// Short label used in reports and logs (`lfs-batch`, `resolve`).
     pub label: String,
+}
+
+impl std::fmt::Debug for DownloadSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(name, _)| (name.as_str(), "<redacted>"))
+            .collect();
+        f.debug_struct("DownloadSource")
+            .field("url", &redact_url(&self.url))
+            .field("headers", &headers)
+            .field("authorized", &self.authorized)
+            .field("label", &self.label)
+            .finish()
+    }
 }
 
 impl DownloadSource {
@@ -389,6 +405,7 @@ impl Downloader {
                 .await;
         }
 
+        let safe_url = redact_url(&source.url);
         let response = self
             .client
             .fetch(
@@ -406,20 +423,18 @@ impl Downloader {
                 // Our resume offset is bogus; start over next attempt.
                 let _ = tokio::fs::remove_file(part).await;
                 return Err(MirrorError::Transient(format!(
-                    "{} rejected range bytes={existing}-",
-                    source.url
+                    "{safe_url} rejected range bytes={existing}-"
                 )));
             }
             _ if response.status().is_success() => {
                 return Err(MirrorError::Decode {
                     message: format!(
-                        "{} returned unexpected status {}",
-                        source.url,
+                        "{safe_url} returned unexpected status {}",
                         response.status()
                     ),
                 });
             }
-            _ => return Err(error_from_response(&source.url, response).await),
+            _ => return Err(self.client.error_from_response(&source.url, response).await),
         };
 
         let resumed_from = if append {
@@ -431,22 +446,19 @@ impl Downloader {
                 .to_owned();
             let start = parse_content_range_start(&header).ok_or_else(|| MirrorError::Decode {
                 message: format!(
-                    "{} sent a partial response without a usable Content-Range ({header:?})",
-                    source.url
+                    "{safe_url} sent a partial response without a usable Content-Range ({header:?})"
                 ),
             })?;
             if start != existing {
                 let _ = tokio::fs::remove_file(part).await;
                 return Err(MirrorError::Transient(format!(
-                    "{} resumed at byte {start}, expected {existing}",
-                    source.url
+                    "{safe_url} resumed at byte {start}, expected {existing}"
                 )));
             }
             if let Some(total) = parse_content_range_total(&header) {
                 if total != size {
                     return Err(MirrorError::Transient(format!(
-                        "{} reports a total of {total} bytes, expected {size}",
-                        source.url
+                        "{safe_url} reports a total of {total} bytes, expected {size}"
                     )));
                 }
             }
@@ -462,8 +474,7 @@ impl Downloader {
                 let _ = tokio::fs::remove_file(part).await;
             }
             return Err(MirrorError::Transient(format!(
-                "{} announced more than the declared {size} bytes",
-                source.url
+                "{safe_url} announced more than the declared {size} bytes"
             )));
         }
 
@@ -479,14 +490,13 @@ impl Downloader {
         let mut written = resumed_from;
         let mut body = response.bytes_stream();
         while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(MirrorError::Transport)?;
+            let chunk = chunk.map_err(MirrorError::from)?;
             let len = chunk.len() as u64;
             if written + len > size {
                 drop(file);
                 let _ = tokio::fs::remove_file(part).await;
                 return Err(MirrorError::Transient(format!(
-                    "{} sent more than the declared {size} bytes",
-                    source.url
+                    "{safe_url} sent more than the declared {size} bytes"
                 )));
             }
             if let Some(bucket) = &self.bucket {
@@ -505,8 +515,7 @@ impl Downloader {
         if written != size {
             // Keep the part file: the next attempt resumes from here.
             return Err(MirrorError::Transient(format!(
-                "{} sent {written} of {size} bytes",
-                source.url
+                "{safe_url} sent {written} of {size} bytes"
             )));
         }
 

@@ -840,3 +840,130 @@ async fn concurrent_commits_never_corrupt() {
         .all(|r| r.is_ok() || matches!(r, Err(HfError::EntryNotFound))));
     fsck(&path);
 }
+
+#[tokio::test]
+async fn unreachable_objects_cannot_be_addressed_but_history_and_published_refs_can() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path();
+    git(path, &["init", "-q", "-b", "main"]);
+    std::fs::write(path.join("a"), b"a").expect("write");
+    git(path, &["add", "-A"]);
+    git(path, &["commit", "-qm", "one"]);
+    let first = git(path, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(path, &["tag", "-a", "v1", "-m", "release"]);
+    let tag_object = git(path, &["rev-parse", "v1"]).trim().to_owned();
+    std::fs::write(path.join("b"), b"b").expect("write");
+    git(path, &["add", "-A"]);
+    git(path, &["commit", "-qm", "two"]);
+    let second = git(path, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    // A commit left in the object database without any ref (like a crashed
+    // import or an old force-pushed tip) must stay unaddressable by raw id.
+    git(path, &["checkout", "-q", "--detach"]);
+    std::fs::write(path.join("orphan"), b"secret").expect("write");
+    git(path, &["add", "-A"]);
+    git(path, &["commit", "-qm", "orphan"]);
+    let orphan = git(path, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(path, &["checkout", "-q", "main"]);
+    git(path, &["tag", "-a", "orphan-tag", "-m", "tmp", &orphan]);
+    let orphan_tag = git(path, &["rev-parse", "orphan-tag"]).trim().to_owned();
+    git(path, &["tag", "-d", "orphan-tag"]);
+
+    let repo = GitRepo::open(path).expect("open");
+    // Historical ancestors and published tag objects remain resolvable.
+    assert_eq!(repo.resolve_rev(&second).await.expect("tip").commit, second);
+    assert_eq!(repo.resolve_rev(&first).await.expect("ancestor").commit, first);
+    assert_eq!(
+        repo.resolve_rev(&tag_object).await.expect("tag object").commit,
+        first
+    );
+    assert_eq!(
+        repo.resolve_rev("refs/tags/v1")
+            .await
+            .expect("tag ref")
+            .commit,
+        first
+    );
+    repo.verify_commit_pin(&first).await.expect("reachable pin");
+    assert!(repo.list_tree_at_commit(&first, "", true).await.is_ok());
+    assert!(repo.get_entry_at_commit(&first, "a").await.is_ok());
+
+    for bad in [&orphan, &orphan_tag] {
+        assert!(
+            matches!(
+                repo.resolve_rev(bad).await,
+                Err(HfError::RevisionNotFound)
+            ),
+            "expected RevisionNotFound for unreachable {bad}"
+        );
+        assert!(matches!(
+            repo.verify_commit_pin(bad).await,
+            Err(HfError::RevisionNotFound)
+        ));
+    }
+    assert!(matches!(
+        repo.verify_commit_pin(&tag_object).await,
+        Err(HfError::RevisionNotFound)
+    ));
+    for result in [
+        repo.list_tree(&orphan, "", true).await.map(|_| ()),
+        repo.get_entry(&orphan, "orphan").await.map(|_| ()),
+        repo.log(&orphan, 0, 1).await.map(|_| ()),
+        repo.changed_files(&orphan, 1).await.map(|_| ()),
+        repo.file_oids_at_commit(&orphan, 10, 1024).await.map(|_| ()),
+        repo.lfs_pointers_at(&orphan).await.map(|_| ()),
+    ] {
+        assert!(
+            matches!(result, Err(HfError::RevisionNotFound)),
+            "unreachable commit exposed: {result:?}"
+        );
+    }
+
+    // Isolated mirror staging repositories may address commits reachable from
+    // refs/mirror-staging/*, while ordinary opens of the same repo may not.
+    let staging = dir.path().join("staging.git");
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            path.to_str().expect("utf8 path"),
+            staging.to_str().expect("utf8 path"),
+        ],
+    );
+    git(&staging, &["update-ref", "refs/mirror-staging/heads/main", &second]);
+    git(&staging, &["update-ref", "-d", "refs/heads/main"]);
+
+    let public = GitRepo::open(&staging).expect("open staging as public");
+    assert!(matches!(
+        public.resolve_rev(&second).await,
+        Err(HfError::RevisionNotFound)
+    ));
+    assert!(matches!(
+        public.resolve_rev("refs/mirror-staging/heads/main").await,
+        Err(HfError::RevisionNotFound)
+    ));
+
+    let internal = GitRepo::open_mirror_staging(&staging).expect("open staging internal");
+    assert_eq!(
+        internal.resolve_rev(&second).await.expect("staged tip").commit,
+        second
+    );
+    assert_eq!(
+        internal
+            .resolve_rev("refs/mirror-staging/heads/main")
+            .await
+            .expect("staged ref")
+            .commit,
+        second
+    );
+    assert!(internal
+        .list_tree_at_commit(&second, "", true)
+        .await
+        .is_ok());
+    assert!(matches!(
+        internal.resolve_rev(&orphan).await,
+        Err(HfError::RevisionNotFound)
+    ));
+}

@@ -32,11 +32,16 @@ impl Origin {
     /// Parse an origin from a URL such as `https://huggingface.co` or
     /// `http://127.0.0.1:8080`. Any path in the input is ignored.
     pub fn parse(raw: &str) -> MirrorResult<Self> {
-        let url = Url::parse(raw)
-            .map_err(|err| MirrorError::Config(format!("invalid origin {raw:?}: {err}")))?;
+        let url = Url::parse(raw).map_err(|err| {
+            MirrorError::Config(format!(
+                "invalid origin {:?}: {err}",
+                crate::error::redact_url_text(raw)
+            ))
+        })?;
         Self::from_url(&url).ok_or_else(|| {
             MirrorError::Config(format!(
-                "origin {raw:?} must have a scheme, a host, and a known or explicit port"
+                "origin {:?} must have a scheme, a host, and a known or explicit port",
+                crate::error::redact_url_text(raw)
             ))
         })
     }

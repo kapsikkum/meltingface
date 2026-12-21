@@ -369,7 +369,9 @@ async fn list(
                         sha = Some(resolved.commit.clone());
                     }
                     if parsed.wants_siblings() {
-                        if let Ok(entries) = git.list_tree(&resolved.commit, "", true).await {
+                        if let Ok(entries) =
+                            git.list_tree_at_commit(&resolved.commit, "", true).await
+                        {
                             files = Some(
                                 entries
                                     .into_iter()

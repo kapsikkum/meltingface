@@ -39,7 +39,7 @@ use secrecy::ExposeSecret;
 use serde::de::DeserializeOwned;
 
 use crate::download::DownloadSource;
-use crate::error::{MirrorError, MirrorResult};
+use crate::error::{redact_secret, redact_url, redact_url_text, MirrorError, MirrorResult};
 use crate::net::{is_forbidden_ip, split_rel_path, Origin};
 use crate::upstream::{LfsBatchItem, LfsBatchResponse, RepoInfo, UpstreamConfig};
 
@@ -47,7 +47,14 @@ use crate::upstream::{LfsBatchItem, LfsBatchResponse, RepoInfo, UpstreamConfig};
 pub const LFS_MIME: &str = "application/vnd.git-lfs+json";
 
 /// Largest error body we keep when reporting an upstream failure.
-const MAX_ERROR_BODY: usize = 2048;
+pub const MAX_ERROR_BODY: usize = 2048;
+/// Largest successful `repo_info` response body accepted.
+pub const MAX_REPO_INFO_BODY: usize = 8 * 1024 * 1024;
+/// Largest successful LFS batch response body accepted.
+pub const MAX_LFS_BATCH_BODY: usize = 8 * 1024 * 1024;
+/// Deadline for consuming an error response body (the metadata call itself has
+/// its own total deadline).
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Upstream Hub client.
 #[derive(Clone, Debug)]
@@ -181,6 +188,9 @@ impl UpstreamClient {
     // ------------------------------------------------------------- API calls
 
     /// Fetch repo metadata at `revision`.
+    ///
+    /// Bounded by the configured total metadata deadline and a response body
+    /// cap, including error responses.
     pub async fn repo_info(
         &self,
         ty: RepoType,
@@ -188,8 +198,15 @@ impl UpstreamClient {
         revision: &Revision,
     ) -> MirrorResult<RepoInfo> {
         let url = self.api_url(ty, repo, &["revision", revision.as_str()])?;
-        let response = self.fetch(&url, &[], None, true).await?;
-        self.decode(url, response).await
+        let deadline = self.cfg.metadata_timeout;
+        let call = async {
+            let response = self.fetch(&url, &[], None, true).await?;
+            self.decode_bounded(&url, response, MAX_REPO_INFO_BODY)
+                .await
+        };
+        tokio::time::timeout(deadline, call)
+            .await
+            .map_err(|_| MirrorError::Transient("upstream repo info request timed out".into()))?
     }
 
     /// Download batch for LFS objects.
@@ -223,8 +240,15 @@ impl UpstreamClient {
         if let Some(token) = &self.cfg.token {
             request = request.bearer_auth(token.expose_secret());
         }
-        let response = request.send().await?;
-        self.decode(url, response).await
+        let deadline = self.cfg.metadata_timeout;
+        let call = async {
+            let response = request.send().await?;
+            self.decode_bounded(&url, response, MAX_LFS_BATCH_BODY)
+                .await
+        };
+        tokio::time::timeout(deadline, call)
+            .await
+            .map_err(|_| MirrorError::Transient("upstream LFS batch request timed out".into()))?
     }
 
     /// Convert one batch entry into a download source.
@@ -242,7 +266,10 @@ impl UpstreamClient {
             return fallback.ok_or_else(|| MirrorError::LfsObject {
                 oid: item.oid.clone(),
                 code: error.code,
-                message: error.message.clone(),
+                message: redact_secret(
+                    error.message.clone(),
+                    self.cfg.token.as_ref().map(|token| token.expose_secret().as_str()),
+                ),
             });
         }
         let Some(action) = item.download() else {
@@ -253,7 +280,10 @@ impl UpstreamClient {
             });
         };
         let url = Url::parse(&action.href).map_err(|err| MirrorError::Decode {
-            message: format!("invalid LFS href {:?}: {err}", action.href),
+            message: format!(
+                "invalid LFS href {:?}: {err}",
+                redact_url_text(&action.href)
+            ),
         })?;
         let headers = action
             .header
@@ -313,7 +343,7 @@ impl UpstreamClient {
             hops += 1;
             if hops > self.cfg.max_redirects {
                 return Err(MirrorError::TooManyRedirects {
-                    url: url.to_string(),
+                    url: redact_url(url),
                     limit: self.cfg.max_redirects,
                 });
             }
@@ -324,11 +354,14 @@ impl UpstreamClient {
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
             let Some(location) = location else {
-                return Err(error_from_response(&current, response).await);
+                return Err(self.error_from_response(&current, response).await);
             };
 
             let next = current.join(&location).map_err(|err| MirrorError::Decode {
-                message: format!("invalid redirect location {location:?}: {err}"),
+                message: format!(
+                    "invalid redirect location {:?}: {err}",
+                    redact_url_text(&location)
+                ),
             })?;
             self.check_target(&next).await?;
             current = next;
@@ -347,7 +380,7 @@ impl UpstreamClient {
         }
         if to.scheme() != "https" {
             return Err(MirrorError::RedirectBlocked {
-                url: to.to_string(),
+                url: redact_url(to),
                 reason: format!("scheme {:?} is not https", to.scheme()),
             });
         }
@@ -358,7 +391,7 @@ impl UpstreamClient {
             Some(url::Host::Domain(domain)) => domain,
             None => {
                 return Err(MirrorError::RedirectBlocked {
-                    url: to.to_string(),
+                    url: redact_url(to),
                     reason: "redirect target has no host".to_owned(),
                 });
             }
@@ -368,22 +401,82 @@ impl UpstreamClient {
             resolve_public(host, port)
                 .await
                 .map_err(|err| MirrorError::RedirectBlocked {
-                    url: to.to_string(),
+                    url: redact_url(to),
                     reason: err.to_string(),
                 })?;
         debug_assert!(!addrs.is_empty());
         Ok(())
     }
 
-    /// Decode a JSON body, mapping upstream statuses onto typed errors.
-    async fn decode<T: DeserializeOwned>(&self, url: Url, response: Response) -> MirrorResult<T> {
+    /// Decode a bounded JSON body, mapping upstream statuses onto typed errors.
+    async fn decode_bounded<T: DeserializeOwned>(
+        &self,
+        url: &Url,
+        response: Response,
+        limit: usize,
+    ) -> MirrorResult<T> {
         if !response.status().is_success() {
-            return Err(error_from_response(&url, response).await);
+            return Err(self.error_from_response(url, response).await);
         }
-        let bytes = response.bytes().await?;
+        let bytes = self.read_bounded_body(url, response, limit).await?;
         serde_json::from_slice(&bytes).map_err(|err| MirrorError::Decode {
-            message: format!("{url}: {err}"),
+            message: format!("{}: {err}", redact_url(url)),
         })
+    }
+
+    async fn read_bounded_body(
+        &self,
+        url: &Url,
+        mut response: Response,
+        limit: usize,
+    ) -> MirrorResult<Vec<u8>> {
+        let oversized = || MirrorError::Decode {
+            message: format!("{}: response body exceeds {limit} bytes", redact_url(url)),
+        };
+        if response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
+        {
+            return Err(oversized());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > limit.saturating_sub(bytes.len()) {
+                return Err(oversized());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
+    /// Build the typed error for a non-success response, reading at most
+    /// [`MAX_ERROR_BODY`] bytes under a short deadline and redacting URLs,
+    /// query strings, and the configured bearer token.
+    pub(crate) async fn error_from_response(&self, url: &Url, response: Response) -> MirrorError {
+        let status = response.status();
+        let retry_after = retry_after(response.headers());
+        let body = tokio::time::timeout(ERROR_BODY_TIMEOUT, read_error_body(response))
+            .await
+            .unwrap_or_default();
+        let token = self.cfg.token.as_ref().map(|token| token.expose_secret().as_str());
+        let body = redact_secret(body, token);
+        let target = redact_url(url);
+        match status {
+            StatusCode::UNAUTHORIZED => MirrorError::Unauthorized { url: target },
+            StatusCode::FORBIDDEN => MirrorError::Gated { url: target },
+            StatusCode::NOT_FOUND => MirrorError::NotFound { url: target },
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+                MirrorError::RateLimited {
+                    url: target,
+                    retry_after,
+                }
+            }
+            _ => MirrorError::Status {
+                url: target,
+                status,
+                body: truncate(&body, MAX_ERROR_BODY),
+            },
+        }
     }
 }
 
@@ -427,7 +520,7 @@ impl Resolve for GuardedResolver {
 fn check_ip(url: &Url, ip: IpAddr) -> MirrorResult<()> {
     if is_forbidden_ip(ip) {
         Err(MirrorError::RedirectBlocked {
-            url: url.to_string(),
+            url: redact_url(url),
             reason: format!("{ip} is a private, loopback, link-local, or reserved address"),
         })
     } else {
@@ -435,28 +528,24 @@ fn check_ip(url: &Url, ip: IpAddr) -> MirrorResult<()> {
     }
 }
 
-/// Build the typed error for a non-success upstream response.
-pub(crate) async fn error_from_response(url: &Url, response: Response) -> MirrorError {
-    let status = response.status();
-    let retry_after = retry_after(response.headers());
-    let body = response.text().await.unwrap_or_default();
-    let target = url.to_string();
-    match status {
-        StatusCode::UNAUTHORIZED => MirrorError::Unauthorized { url: target },
-        StatusCode::FORBIDDEN => MirrorError::Gated { url: target },
-        StatusCode::NOT_FOUND => MirrorError::NotFound { url: target },
-        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
-            MirrorError::RateLimited {
-                url: target,
-                retry_after,
+/// Read at most [`MAX_ERROR_BODY`] bytes of an error response; never wait for
+/// the rest of an unbounded or never-ending body.
+async fn read_error_body(mut response: Response) -> String {
+    let mut kept = Vec::with_capacity(MAX_ERROR_BODY);
+    while kept.len() < MAX_ERROR_BODY {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = MAX_ERROR_BODY - kept.len();
+                let take = chunk.len().min(room);
+                kept.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
             }
+            Ok(None) | Err(_) => break,
         }
-        _ => MirrorError::Status {
-            url: target,
-            status,
-            body: truncate(&body, MAX_ERROR_BODY),
-        },
     }
+    String::from_utf8_lossy(&kept).into_owned()
 }
 
 /// `Retry-After` in delta-seconds form. The HTTP-date form is ignored; callers
@@ -690,5 +779,191 @@ mod tests {
             Some("Bearer hf_tok")
         );
         assert_eq!(second.requests()[0].authorization, None);
+    }
+
+    async fn serve_router(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn test_config(endpoint: &str) -> UpstreamConfig {
+        UpstreamConfig::with_allowlist(endpoint, &[endpoint]).expect("config")
+    }
+
+    #[tokio::test]
+    async fn metadata_and_batch_reads_have_body_caps_and_redact_secrets() {
+        use axum::body::Body;
+        use axum::http::StatusCode;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::{get, post};
+
+        let repo = RepoId::parse("acme/tiny").expect("repo");
+        let revision = Revision::new("main").expect("revision");
+
+        let oversized = format!(
+            "{}/api/models/acme/tiny/revision/main",
+            serve_router(axum::Router::new().route(
+                "/api/models/acme/tiny/revision/main",
+                get(|| async {
+                    (StatusCode::OK, vec![b' '; MAX_REPO_INFO_BODY + 1]).into_response()
+                }),
+            ))
+            .await
+        );
+        let client = UpstreamClient::new(test_config(&oversized)).expect("client");
+        let error = client
+            .repo_info(RepoType::Model, &repo, &revision)
+            .await
+            .expect_err("oversized repo info");
+        assert!(matches!(error, MirrorError::Decode { .. }), "{error:?}");
+
+        let oversized_batch = format!(
+            "{}/acme/tiny.git/info/lfs/objects/batch",
+            serve_router(axum::Router::new().route(
+                "/acme/tiny.git/info/lfs/objects/batch",
+                post(|| async {
+                    use axum::body::Bytes;
+                    use futures::stream;
+                    let chunk = || {
+                        Ok::<Bytes, std::io::Error>(Bytes::from(vec![b' '; 5 * 1024 * 1024]))
+                    };
+                    Response::builder()
+                        .status(200)
+                        .body(Body::from_stream(stream::iter([chunk(), chunk()])))
+                        .expect("response")
+                }),
+            ))
+            .await
+        );
+        let client = UpstreamClient::new(test_config(&oversized_batch)).expect("client");
+        let oid = Oid::from_hex("a".repeat(64)).expect("oid");
+        let error = client
+            .lfs_batch_download(RepoType::Model, &repo, &[(oid, 1)])
+            .await
+            .expect_err("oversized batch");
+        assert!(matches!(error, MirrorError::Decode { .. }), "{error:?}");
+
+        const SECRET: &str = "hf_inline_error_secret";
+        let echo = format!(
+            "{}/api/models/acme/tiny/revision/main",
+            serve_router(axum::Router::new().route(
+                "/api/models/acme/tiny/revision/main",
+                get(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("upstream echoed {SECRET} and query=secret"),
+                    )
+                        .into_response()
+                }),
+            ))
+            .await
+        );
+        let cfg = test_config(&echo)
+            .with_token(Some(secrecy::SecretString::from(SECRET.to_owned())));
+        let client = UpstreamClient::new(cfg).expect("client");
+        let error = client
+            .repo_info(RepoType::Model, &repo, &revision)
+            .await
+            .expect_err("error status");
+        let rendered = error.to_string();
+        assert!(!rendered.contains(SECRET), "{rendered}");
+        match error {
+            MirrorError::Status { body, .. } => {
+                assert!(body.len() <= MAX_ERROR_BODY + 4, "{body}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Query strings, userinfo, and fragments are stripped from URL-bearing errors.
+        let blocked = client
+            .check_target(
+                &Url::parse("https://127.0.0.1/x?token=query_secret#frag").expect("url"),
+            )
+            .await
+            .expect_err("blocked");
+        let rendered = blocked.to_string();
+        assert!(!rendered.contains("query_secret"), "{rendered}");
+        assert!(!rendered.contains("token="), "{rendered}");
+        let bad_item = crate::upstream::LfsBatchItem {
+            oid: "b".repeat(64),
+            size: 1,
+            authenticated: false,
+            actions: Some(crate::upstream::LfsActions {
+                download: Some(crate::upstream::LfsDownloadAction {
+                    href: "http://[bad?token=href_secret".into(),
+                    header: Default::default(),
+                    expires_in: None,
+                    expires_at: None,
+                }),
+            }),
+            error: None,
+        };
+        let rendered = client
+            .batch_item_source(&bad_item, None)
+            .expect_err("invalid href")
+            .to_string();
+        assert!(!rendered.contains("href_secret"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn metadata_and_batch_calls_honor_a_total_deadline() {
+        use axum::body::{Body, Bytes};
+        use axum::response::Response;
+        use axum::routing::{get, post};
+        use futures::{stream, StreamExt};
+        use std::time::Instant;
+
+        fn stalled() -> Response {
+            let body = stream::once(async { Ok::<Bytes, std::io::Error>(Bytes::from_static(b"{")) })
+                .chain(stream::pending::<Result<Bytes, std::io::Error>>());
+            Response::builder()
+                .status(200)
+                .body(Body::from_stream(body))
+                .expect("response")
+        }
+
+        let endpoint = serve_router(
+            axum::Router::new()
+                .route(
+                    "/api/models/acme/tiny/revision/main",
+                    get(|| async { stalled() }),
+                )
+                .route(
+                    "/acme/tiny.git/info/lfs/objects/batch",
+                    post(|| async { stalled() }),
+                ),
+        )
+        .await;
+        let cfg = test_config(&endpoint).with_metadata_timeout(Duration::from_millis(50));
+        let client = UpstreamClient::new(cfg).expect("client");
+        let repo = RepoId::parse("acme/tiny").expect("repo");
+        let revision = Revision::new("main").expect("revision");
+
+        let started = Instant::now();
+        let info = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.repo_info(RepoType::Model, &repo, &revision),
+        )
+        .await
+        .expect("repo_info returned within outer bound");
+        assert!(info.is_err(), "stalled repo_info must fail");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let oid = Oid::from_hex("a".repeat(64)).expect("oid");
+        let started = Instant::now();
+        let batch = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.lfs_batch_download(RepoType::Model, &repo, &[(oid, 1)]),
+        )
+        .await
+        .expect("batch returned within outer bound");
+        assert!(batch.is_err(), "stalled batch must fail");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
