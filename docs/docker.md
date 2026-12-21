@@ -3,7 +3,8 @@
 The repository root `Dockerfile` builds a Linux image from the locked workspace
 (`Cargo.lock`) without Nix. The build stage uses the official
 `rust:1.99.1-bookworm` image; the runtime stage uses `debian:bookworm-slim`, so
-the compiled binary matches the runtime glibc.
+the compiled binary matches the runtime glibc. Both base images are pinned by
+their verified official multi-arch digest.
 
 Image contract:
 
@@ -18,12 +19,15 @@ Image contract:
 ## Container image
 
 CI publishes the image from the root `Dockerfile` to
-`ghcr.io/kapsikkum/meltingface:main`. The tagged release workflow publishes the
-exact smoke-tested image under the matching version tag, for example
-`ghcr.io/kapsikkum/meltingface:v0.1.0`; a tag push never updates `:main`.
-Treat a tag as available only after the workflow has published it. GHCR
-package visibility and private-package access have not been verified. Until
-then, or for a local build, build from a checkout:
+`ghcr.io/kapsikkum/meltingface:main`; `:main` moves only when the workflow run
+is for the current remote `main` tip, so historical reruns cannot roll it back.
+The tagged release workflow publishes the exact smoke-tested image under the
+matching version tag, for example `ghcr.io/kapsikkum/meltingface:v0.1.0`; a tag
+push never updates `:main`. A versioned tag is never overwritten with different
+image content; rerunning the same release may reuse an identical existing image.
+Treat a tag as available only after the workflow has published it. GHCR package
+visibility and private-package access have not been verified. Until then, or
+for a local build, build from a checkout:
 
 ```sh
 docker build --pull -t meltingface:local .

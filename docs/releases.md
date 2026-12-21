@@ -8,28 +8,44 @@ tags are rejected; the Cargo workspace version and the binary's
 
 ## Release gates and order
 
-A tag push runs the full `.github/workflows/ci.yml` gate before anything is
-published:
+Before building or publishing a tag, preflight rejects an existing release or
+draft for the same tag. A tag push then runs the full
+`.github/workflows/checks.yml` gate before anything is published:
 
 1. `rustfmt`, strict `clippy`, and the workspace test suite pass.
 2. The root `Dockerfile` builds the Linux amd64 image and its container
    contract and lifecycle smoke test pass.
 3. All seven mandatory Hub compatibility legs pass using the one
    `melt-linux-x86_64` binary built once by `.github/workflows/compat.yml`.
-4. The release jobs verify that binary's checksum and that `melt --version`
-   equals the tag version before publishing any versioned asset.
+4. The release jobs install the runtime SQLite library, then verify that
+   binary's checksum and that `melt --version` equals the tag version before
+   publishing any versioned asset.
 5. The exact smoke-tested image artifact is loaded and verified (image ID,
-   `linux/amd64`, source/revision labels, and version), then pushed to GHCR
-   under the matching tag `ghcr.io/kapsikkum/meltingface:vX.Y.Z`.
+   `linux/amd64`, source/revision labels, and version). A read-only GHCR
+   metadata check runs first: a definitively missing tag is published, an
+   existing tag with the same image config digest is accepted without pushing
+   again (safe resume), and a tag with different content, an auth/error
+   response, or an uncertain network result fails closed without overwriting.
+   Only after that check is the image pushed under the matching tag
+   `ghcr.io/kapsikkum/meltingface:vX.Y.Z`.
 6. Only after the GHCR image push succeeds is the GitHub release created: a
-   draft with the Linux x86_64 tar.gz and its `.sha256` file is uploaded,
-   checked for both assets, and then published. Existing releases are never
+   draft with the Linux x86_64 tar.gz and its `.sha256` file is uploaded, the
+   draft is rechecked for a pre-existing release or draft, and each uploaded
+   asset's name, size, and SHA-256 digest are verified before the draft is
+   published. If a draft upload or publish response is interrupted, the draft
+   is preserved with its release ID for manual recovery; the workflow never
+   automatically deletes a release or draft. Existing releases are never
    overwritten or modified; a retry with an existing release fails closed.
 
 Tag pushes never update `ghcr.io/kapsikkum/meltingface:main`. The moving
-`:main` tag is still published only by the main-branch CI workflow. The
-release job uses the workflow's default token limited to `contents: write`;
-the GHCR job separately uses `packages: write` and `contents: read`.
+`:main` tag is published only by the main-branch `ci.yml` workflow, and only
+after confirming that the remote `main` branch still points at the workflow
+run's commit; a historical rerun fails closed instead of rolling `:main` back.
+The reusable check workflow runs with `contents: read` only. Release preflight
+uses `contents: write` solely to list releases including drafts before any
+versioned publication. The verification and publishing jobs receive only the
+specific token scopes they need: `contents: write` for the release publisher
+and `packages: write` plus `contents: read` for the GHCR image job.
 
 A successful `v0.1.0` release run publishes the container image
 `ghcr.io/kapsikkum/meltingface:v0.1.0` and these release assets:
@@ -40,6 +56,22 @@ A successful `v0.1.0` release run publishes the container image
 These names are outputs of the release workflow; the image tag and assets are
 not available until that workflow has published them. GHCR package visibility
 and private-package access have not been verified.
+
+If a run fails after creating a draft, the log reports the preserved release ID.
+Inspect that release in GitHub (or `gh api repos/kapsikkum/meltingface/releases/<id>`)
+and confirm its state before removing or completing it manually; reruns refuse to
+touch an existing release or draft.
+
+## Verification limits
+
+The workflow proves that the published binary and image are the exact artifacts
+that passed the checks, verifies checksums and uploaded asset metadata, and
+refuses to overwrite versioned outputs. It is not a bit-for-bit reproducible
+build guarantee: base images and the Rust toolchain are pinned, but the build
+environment is not fully normalized for reproducibility. It also does not
+publish SLSA or GitHub artifact attestations; the `.sha256` files establish
+integrity of the workflow-produced files, not independent reproducibility or
+provenance attestation.
 
 ## Install the Linux x86_64 release
 
