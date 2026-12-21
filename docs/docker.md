@@ -18,9 +18,11 @@ Image contract:
 ## Container image
 
 CI publishes the image from the root `Dockerfile` to
-`ghcr.io/kapsikkum/meltingface:main`. Treat that tag as available only after
-the CI image workflow has published it. Until then, or for a local build, build
-from a checkout:
+`ghcr.io/kapsikkum/meltingface:main`. The tagged release workflow publishes the
+exact smoke-tested image under the matching version tag, for example
+`ghcr.io/kapsikkum/meltingface:v0.1.0`; a tag push never updates `:main`.
+Treat a tag as available only after the workflow has published it. Until then,
+or for a local build, build from a checkout:
 
 ```sh
 docker build --pull -t meltingface:local .
@@ -40,7 +42,10 @@ unset GHCR_TOKEN
 ```
 
 Use `meltingface:local` below, or replace it with
-`ghcr.io/kapsikkum/meltingface:main` after CI has published the image.
+`ghcr.io/kapsikkum/meltingface:main` after CI has published the image (use a
+version tag such as `ghcr.io/kapsikkum/meltingface:v0.1.0` for a fixed
+release). See the [release guide](releases.md) for Linux x86_64 tarball
+installation, checksum verification, and runtime dependencies.
 
 ## Run with a persistent named volume
 
