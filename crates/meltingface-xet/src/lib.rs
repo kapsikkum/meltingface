@@ -20,6 +20,7 @@ pub mod store;
 pub mod token;
 
 pub use error::XetError;
+pub use format::max_stored_xorb_bytes;
 pub use ingest::{ingest_shard, IngestedFile};
 pub use store::{ShardStore, XetLimits, XorbHandle, XorbStore};
 pub use token::{

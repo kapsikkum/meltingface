@@ -69,12 +69,32 @@ Payload and size guards:
 | Maximum bytes reconstructed per shard | 1 TiB |
 | Concurrent xorb ingests | 8 |
 | Concurrent shard reconstructions | 2 |
+| Concurrent LFS/Xet upload writes (process-wide) | 8 |
+| Upload body idle timeout | 60 s |
+| Xorb request body deadline | 15 min |
+| Shard request body deadline | 30 min |
+
+Every LFS and Xet upload reserves conservative local disk space before reading
+the body and holds the reservation through staging and completion:
+
+* LFS reserves the declared payload size, including S3 local staging.
+* Xorb uploads reserve the maximum accepted 96 MiB body plus the maximum
+  footer overhead before reading the stream (the declared `Content-Length` is
+  not trusted). The rebuilt footer is included in the stored file estimate.
+* Shards reserve the raw shard bytes plus the full planned reconstruction
+  total, including S3 local staging. A shard with no file entries is rejected
+  with `400` and is not persisted.
+
+Reservations use actual filesystem free space and keep `storage_reserve_bytes`
+free (default 1 GiB). Capacity is released on errors, deadlines, and canceled
+requests through an RAII guard. Rejection answers `507 Insufficient Storage`
+with `X-Error-Code: InsufficientStorage`.
 
 Oversized payloads answer `413`; malformed xorbs/shards, missing xorbs, hash or
-size mismatches, and missing sha256 metadata answer `400`; quota exhaustion
-answers `507`. Client-caused rejections are not `5xx` because the client retries
-server errors. Mirrors do not accept uploads through the Hub write routes or
-Xet CAS.
+size mismatches, missing sha256 metadata, and empty shards answer `400`; quota
+exhaustion answers `507`. Client-caused rejections are not `5xx` because the
+client retries server errors. Mirrors do not accept uploads through the Hub
+write routes or Xet CAS.
 
 ## Native downloads (opt-in)
 
@@ -146,12 +166,16 @@ for quota accounting.
 
 Operational notes:
 
-- **Disk use:** raw xorbs and shards remain on disk alongside the reconstructed
-  file payload. A newly uploaded file can therefore use roughly twice its size
-  before any manual cleanup. There is no automatic retention sweep for
+- **Disk use and quotas:** raw xorbs and shards remain on disk alongside the
+  reconstructed file payload. A newly uploaded file can therefore use roughly
+  twice its size before any manual cleanup. Native Xet CAS is not charged to
+  namespace storage quotas; the upload guard only reserves in-flight writes
+  against actual free space minus `storage_reserve_bytes` (default 1 GiB).
+  There is no hard cumulative raw-CAS cap and no automatic retention sweep for
   published Xet CAS, shards, or manifests. `melt gc` only reports recognized
-  Xet staging files as candidates and never deletes published Xet data; plan
-  capacity and backups accordingly.
+  Xet staging files as candidates and never deletes published Xet data. For a
+  hard total disk bound, use a filesystem quota or a dedicated data mount;
+  otherwise monitor capacity and plan backups accordingly.
 - **Backups:** `melt backup` includes durable Xet data and read manifests and
   skips Xet staging. Keep the server secret with the snapshot; restore and
   verify with the same `melt` version.

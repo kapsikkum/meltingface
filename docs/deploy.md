@@ -96,7 +96,7 @@ services.meltingface.settings = {
   allow_registration = false;                   # self-service signup off
   upstream_allowlist = [ "https://huggingface.co" ];
   mirror_concurrency = 8;
-  storage_reserve_bytes = 1073741824;           # keep 1 GiB free
+  storage_reserve_bytes = 1073741824;           # safety floor; default 1 GiB
 };
 ```
 
@@ -148,6 +148,8 @@ multi-gigabyte model transfers:
 - `proxy_read_timeout 3600s` / `proxy_send_timeout 3600s`.
 - A separate `/xet/` location with the same long timeouts (Xet transfers are
   long-lived; at least 600 s is required).
+- Upload bodies also have server-side deadlines: 60 s idle between chunks,
+  with total body limits for LFS (6 h), xorbs (15 min), and shards (30 min).
 - The proxy sets `Host` and `X-Forwarded-Proto`; `publicUrl` still decides the
   URLs the server hands out.
 - The vhost overwrites `X-Real-IP` with nginx's `$remote_addr` and strips
@@ -278,7 +280,8 @@ Behaviour worth knowing before pointing this at a large repo:
 - Pushes to mirrored repositories are rejected (`403`); mirror them writable by
   importing instead.
 - Disk space is checked from the pointer sizes before the first byte is
-  downloaded (`storage_reserve_bytes` keeps a reserve). Failed jobs retry with
+  downloaded (`storage_reserve_bytes` keeps a reserve for mirrors and uploads;
+  it defaults to 1 GiB). Failed jobs retry with
   exponential backoff and resume from the blob store; a mirror whose job used up
   its attempts is parked in `error` and is resynced with `melt mirror sync`.
 - Selected Git histories stay intact. LFS objects referenced only by older

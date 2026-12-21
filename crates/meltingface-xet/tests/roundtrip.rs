@@ -179,6 +179,14 @@ async fn xorb_put_then_shard_ingest_roundtrip() {
         "re-put is a no-op"
     );
     assert!(fixture.xorbs.exists(&xorb_hash).await.expect("exists"));
+    let stored_size = tokio::fs::metadata(fixture.xorbs.path(&xorb_hash))
+        .await
+        .expect("stored xorb metadata")
+        .len();
+    assert!(
+        stored_size <= meltingface_xet::max_stored_xorb_bytes(body.len() as u64),
+        "footer reservation bound must cover the rebuilt xorb file"
+    );
 
     // The stored xorb is footered and chunk-range reads decompress.
     let middle = fixture

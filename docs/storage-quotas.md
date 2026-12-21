@@ -33,6 +33,35 @@ write without increasing the namespace's logical usage.
   and temp files, and physical orphan blobs do **not** count. This is not a
   disk-space cap. Keep filesystem free-space guards and request and Xet limits
   in place independently.
+
+## Physical disk guard
+
+Raw Xet CAS traffic and temporary staging files bypass the logical quota.
+LFS and Xet upload handlers share an in-process physical byte estimate that is
+reserved before reading a body:
+
+* LFS writes reserve the declared object size, including local staging for S3
+  LFS storage.
+* Xet xorb writes reserve the maximum accepted body plus the maximum rebuilt
+  footer overhead before reading the stream; `Content-Length` is untrusted.
+* Xet shard writes reserve the raw shard bytes plus the full planned
+  reconstruction total, including local staging for S3 LFS storage.
+* Raw Xet shard and xorb writes are local even when LFS uses S3.
+
+Reservations use the data filesystem's actual `statvfs` free space and keep the
+configured `storage_reserve_bytes` safety floor free. The floor defaults to
+1 GiB for uploads and mirrors; set it to `0` only if the filesystem itself
+provides an equivalent guard. A global cap of 8 concurrent LFS/Xet upload
+writes bounds staging pressure. Upload bodies have server-side idle and total
+deadlines, and LFS batch requests accept at most 1000 objects. RAII reservations
+are released on completion, error, timeout, and request cancellation.
+
+This guard bounds in-flight writes and keeps a free-space floor; it is not a
+hard cap on cumulative published Xet CAS. Published xorbs, shards, and read
+manifests remain on disk
+and are never automatically deleted by `melt`; plan filesystem quotas,
+capacity, and backups accordingly. Physical rejection returns `507 Insufficient
+Storage` with `X-Error-Code: InsufficientStorage`.
 * New imports require source LFS bytes for pointers in imported Git history;
   merely having the OID in the global store is not enough. Unreferenced LFS
   cache files are not copied. Mirrors charge LFS objects at selected tips that

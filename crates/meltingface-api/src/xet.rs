@@ -30,6 +30,8 @@
 //! * a `5xx` is retried five times, so client-caused rejections must be `400`,
 //!   `401`, `403` or `413` (`retry_wrapper.rs:583-591`).
 
+use std::time::Duration;
+
 use axum::body::{to_bytes, Body};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
@@ -44,7 +46,7 @@ use meltingface_service::xet::valid_repo_id;
 use meltingface_store::ByteStream;
 use meltingface_xet::format::shard::shard_hash;
 use meltingface_xet::ingest::prepare_shard;
-use meltingface_xet::{MerkleHash, XetError, XetTokenClaims, XetTokens};
+use meltingface_xet::{max_stored_xorb_bytes, MerkleHash, XetError, XetTokenClaims, XetTokens};
 use serde_json::json;
 
 use crate::error::{json_error, method_not_allowed, ApiError, X_ERROR_CODE};
@@ -59,6 +61,15 @@ pub const TOKEN_TTL_SECS: u64 = 2 * 60 * 60;
 
 /// Reserved CAS path prefix.
 pub const CAS_PATH: &str = "/xet";
+
+/// Maximum silence between xorb body chunks.
+const XORB_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum total time an xorb body may take to arrive.
+const XORB_BODY_DEADLINE: Duration = Duration::from_secs(15 * 60);
+
+/// Maximum total time a shard body may take to arrive.
+const SHARD_BODY_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 /// Whether `path` belongs to the CAS surface (`/xet` and below).
 ///
@@ -411,17 +422,50 @@ async fn xorb_upload(
     // Waiting for a slot (rather than rejecting) is what the adaptive client
     // pool expects; the cap keeps memory bounded at `concurrency * max_xorb`.
     let _slot = xet.xorb_slot().await;
-    let stream: ByteStream = Box::pin(
-        body.into_data_stream()
-            .map(|item| item.map_err(std::io::Error::other)),
-    );
-    match store.xorbs().put_footerless_stream(&hash, stream).await {
-        Ok(was_inserted) => {
+    // Reserve before reading the stream. Content-Length is untrusted, so always
+    // reserve for the configured maximum body plus the worst-case rebuilt footer.
+    let _storage = match state
+        .hub
+        .upload_storage
+        .reserve(max_stored_xorb_bytes(xet.limits().max_xorb_bytes))
+        .await
+    {
+        Ok(storage) => storage,
+        Err(err) => return hf_error_response(err),
+    };
+    let stream = timed_xorb_stream(body);
+    match tokio::time::timeout(
+        XORB_BODY_DEADLINE,
+        store.xorbs().put_footerless_stream(&hash, stream),
+    )
+    .await
+    {
+        Ok(Ok(was_inserted)) => {
             tracing::debug!(xorb = %hash, prefix, was_inserted, "xet xorb upload");
             json_response(StatusCode::OK, &json!({ "was_inserted": was_inserted }))
         }
-        Err(err) => xet_error_response(&err),
+        Ok(Err(err)) => xet_error_response(&err),
+        Err(_) => xet_error_response(&XetError::BadXorb("xorb upload body timed out".to_owned())),
     }
+}
+
+/// Wrap an xorb request body with an idle deadline.
+fn timed_xorb_stream(body: Body) -> ByteStream {
+    let stream = Box::pin(body.into_data_stream());
+    Box::pin(futures::stream::unfold(stream, |mut stream| async move {
+        match tokio::time::timeout(XORB_IDLE_TIMEOUT, stream.next()).await {
+            Ok(Some(Ok(bytes))) => Some((Ok(bytes), stream)),
+            Ok(Some(Err(err))) => Some((Err(std::io::Error::other(err)), stream)),
+            Ok(None) => None,
+            Err(_) => Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "xorb upload body idle timeout",
+                )),
+                stream,
+            )),
+        }
+    }))
 }
 
 /// `HEAD {casUrl}/v1/xorbs/{prefix}/{hash}`: does this repo already hold it?
@@ -487,13 +531,16 @@ async fn shard_upload(
 
     let _slot = xet.shard_slot().await;
     let limit = usize::try_from(max).unwrap_or(usize::MAX);
-    let bytes = match to_bytes(body, limit).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
+    let bytes = match tokio::time::timeout(SHARD_BODY_DEADLINE, to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => {
             return xet_error_response(&XetError::ShardTooLarge {
                 size: max.saturating_add(1),
                 max,
             });
+        }
+        Err(_) => {
+            return xet_error_response(&XetError::BadShard("Shard upload timed out".into()));
         }
     };
     if bytes.len() as u64 > max {
@@ -510,6 +557,17 @@ async fn shard_upload(
     let prepared = match prepare_shard(&bytes, store.xorbs()).await {
         Ok(prepared) => prepared,
         Err(err) => return xet_error_response(&err),
+    };
+    // Reserve the raw shard file plus the full planned reconstruction total.
+    // This also covers local staging when the configured LFS store is S3.
+    let _storage = match state
+        .hub
+        .upload_storage
+        .reserve((bytes.len() as u64).saturating_add(prepared.total_bytes()))
+        .await
+    {
+        Ok(storage) => storage,
+        Err(err) => return hf_error_response(err),
     };
     let objects = match quota_objects(prepared.objects()) {
         Ok(objects) => objects,
@@ -629,7 +687,7 @@ fn xet_error_response(err: &XetError) -> Response {
 
 /// Map a Hub error (database, blob store) onto a CAS response.
 fn hf_error_response(err: HfError) -> Response {
-    if matches!(err, HfError::QuotaExceeded) {
+    if matches!(err, HfError::QuotaExceeded | HfError::InsufficientStorage) {
         return ApiError::new(err).into_response();
     }
     if let HfError::Internal(detail) = &err {

@@ -79,6 +79,11 @@ pub async fn prepare_shard<'a>(
     }
 
     let shard = parse_shard(bytes)?;
+    if shard.file_content.is_empty() {
+        // A shard with no files cannot commit anything and must not become a
+        // durable raw-CAS file outside logical quota.
+        return Err(XetError::BadShard("shard contains no files".to_owned()));
+    }
 
     // Phase 1: validate every file against the stored xorbs before touching the
     // blob store, so a shard with one bad file leaves nothing behind.
@@ -120,6 +125,13 @@ pub async fn prepare_shard<'a>(
 impl PreparedShard<'_> {
     pub fn objects(&self) -> impl Iterator<Item = (&Oid, u64)> {
         self.files.iter().map(|(_, _, oid, size, _)| (oid, *size))
+    }
+
+    /// Total uncompressed bytes this shard will reconstruct before accounting.
+    pub fn total_bytes(&self) -> u64 {
+        self.files.iter().fold(0_u64, |total, (_, _, _, size, _)| {
+            total.saturating_add(*size)
+        })
     }
 
     pub async fn ingest(

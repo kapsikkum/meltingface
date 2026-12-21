@@ -30,20 +30,22 @@ use std::collections::BTreeSet;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::response::Response;
+use futures::StreamExt;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{HeaderMap, Method, StatusCode};
 use meltingface_auth::{Action, Actor};
 use meltingface_core::{HfError, RepoId, RepoType};
 use meltingface_db::Repo;
-use meltingface_service::quota::{quota_objects, RESERVATION_TTL};
+use meltingface_service::quota::quota_objects;
 use meltingface_service::secret::{
     sign_lfs_upload, verify_lfs_upload, LfsGrantError, LfsUploadGrant,
 };
 use meltingface_service::{db_error, ensure_writable};
-use meltingface_store::{Oid, StoreError};
+use meltingface_store::{ByteStream, Oid, StoreError};
 use serde_json::{json, Value};
 use tokio_util::io::ReaderStream;
 
@@ -58,8 +60,26 @@ pub const LFS_CONTENT_TYPE: &str = "application/vnd.git-lfs+json";
 /// Largest accepted batch body; git-lfs sends at most a few hundred objects.
 const BATCH_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
+/// Maximum number of objects accepted in one LFS batch request.
+pub const MAX_BATCH_OBJECTS: usize = 1000;
+
+/// Parse error used when a batch exceeds [`MAX_BATCH_OBJECTS`].
+const BATCH_OBJECT_LIMIT_MESSAGE: &str = "batch request exceeds the object count limit";
+
 /// Read buffer for streamed blobs.
 const STREAM_BUFFER: usize = 64 * 1024;
+
+/// Maximum silence between upload body chunks before the request is rejected.
+const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum total time one LFS upload body may take.
+const UPLOAD_BODY_DEADLINE: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Deadline for reading a small LFS batch request body.
+const BATCH_BODY_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Deadline for reading a small LFS verify request body.
+const VERIFY_BODY_DEADLINE: Duration = Duration::from_secs(15);
 
 /// Realm in `LFS-Authenticate` (never `WWW-Authenticate`: git-lfs must not make
 /// a browser prompt).
@@ -177,6 +197,9 @@ pub fn parse_batch(body: &[u8]) -> Result<BatchRequest, String> {
         .get("objects")
         .and_then(Value::as_array)
         .ok_or("batch request is missing the `objects` array")?;
+    if objects.len() > MAX_BATCH_OBJECTS {
+        return Err(BATCH_OBJECT_LIMIT_MESSAGE.to_owned());
+    }
     let mut parsed = Vec::with_capacity(objects.len());
     for object in objects {
         let Some(fields) = object.as_object() else {
@@ -269,18 +292,27 @@ pub async fn batch(
     id: &RepoId,
     body: Body,
 ) -> Response {
-    let bytes = match axum::body::to_bytes(body, BATCH_BODY_LIMIT).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
+    let bytes = match tokio::time::timeout(
+        BATCH_BODY_DEADLINE,
+        axum::body::to_bytes(body, BATCH_BODY_LIMIT),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => {
             return lfs_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "batch request body is too large",
             )
         }
+        Err(_) => return lfs_error(StatusCode::REQUEST_TIMEOUT, "batch request body timed out"),
     };
 
     let request = match parse_batch(&bytes) {
         Ok(request) => request,
+        Err(message) if message == BATCH_OBJECT_LIMIT_MESSAGE => {
+            return lfs_error(StatusCode::PAYLOAD_TOO_LARGE, &message)
+        }
         Err(message) => return lfs_error(StatusCode::UNPROCESSABLE_ENTITY, &message),
     };
 
@@ -313,9 +345,13 @@ pub async fn batch(
         Err(response) => return response,
     };
     // Mirrored repositories are read-only, exactly like `git receive-pack`.
+    // Disabled repositories also reject LFS writes for every caller.
     if uploading {
         if let Err(err) = ensure_writable(&repo) {
             return lfs_hf_error(err);
+        }
+        if repo.disabled {
+            return lfs_hf_error(HfError::Disabled);
         }
     }
 
@@ -538,6 +574,14 @@ pub async fn upload(
         }
     }
 
+    // Reserve bounded physical disk space before touching the database quota
+    // or reading the body. The RAII guard holds the reservation and upload slot
+    // through staging and the final store commit.
+    let _storage = match state.hub.upload_storage.reserve(grant.size).await {
+        Ok(storage) => storage,
+        Err(err) => return lfs_hf_error(err),
+    };
+
     let objects = match quota_objects([(&oid, grant.size)]) {
         Ok(objects) => objects,
         Err(err) => return lfs_error(err.status(), &err.message()),
@@ -546,10 +590,9 @@ pub async fn upload(
         Ok(reservation) => reservation,
         Err(err) => return lfs_hf_error(err),
     };
-    let reader = BodyReader::new(body);
-    let stream = meltingface_store::read_stream(reader, UPLOAD_BUFFER);
+    let stream = timed_upload_stream(body);
     match tokio::time::timeout(
-        RESERVATION_TTL,
+        UPLOAD_BODY_DEADLINE,
         state
             .hub
             .store
@@ -564,6 +607,10 @@ pub async fn upload(
                 StatusCode::BAD_REQUEST,
                 &format!("upload did not match the declared object: {err}"),
             );
+        }
+        Ok(Err(StoreError::Io(err))) if err.kind() == io::ErrorKind::TimedOut => {
+            reservation.release().await;
+            return lfs_error(StatusCode::REQUEST_TIMEOUT, "Upload timed out");
         }
         Ok(Err(err)) => {
             reservation.release().await;
@@ -590,11 +637,12 @@ pub async fn upload(
 /// Mirrors are read-only by construction, so they can never accumulate blobs.
 async fn upload_repo(state: &AppState, repo_id: &str) -> Result<Repo, Response> {
     match state.hub.db.repo_by_id(repo_id).await {
-        Ok(Some(repo)) if repo.mirror_id.is_none() => Ok(repo),
-        Ok(Some(_)) => Err(lfs_error(
+        Ok(Some(repo)) if repo.mirror_id.is_some() => Err(lfs_error(
             StatusCode::FORBIDDEN,
             "this repository is a mirror; uploads are refused",
         )),
+        Ok(Some(repo)) if repo.disabled => Err(lfs_hf_error(HfError::Disabled)),
+        Ok(Some(repo)) => Ok(repo),
         Ok(None) => Err(lfs_error(StatusCode::NOT_FOUND, "Repository not found.")),
         Err(err) => Err(lfs_hf_error(db_error(err))),
     }
@@ -612,9 +660,15 @@ pub async fn verify(state: &AppState, oid: &str, query: Option<&str>, body: Body
 
     // Fall back to the JSON body when the query string carries no size, which
     // keeps hand-written clients working.
-    let bytes = match axum::body::to_bytes(body, VERIFY_BODY_LIMIT).await {
-        Ok(bytes) => bytes,
-        Err(_) => return lfs_error(StatusCode::BAD_REQUEST, "verify body is too large"),
+    let bytes = match tokio::time::timeout(
+        VERIFY_BODY_DEADLINE,
+        axum::body::to_bytes(body, VERIFY_BODY_LIMIT),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return lfs_error(StatusCode::BAD_REQUEST, "verify body is too large"),
+        Err(_) => return lfs_error(StatusCode::REQUEST_TIMEOUT, "verify body timed out"),
     };
     let body_fields: Option<(String, u64)> =
         serde_json::from_slice::<Value>(&bytes)
@@ -898,7 +952,10 @@ fn lfs_hf_error(err: HfError) -> Response {
     let status = err.status();
     let message = err.message();
     let mut response = lfs_error(status, &message);
-    if let Some(code) = err.code().filter(|_| matches!(err, HfError::QuotaExceeded)) {
+    if let Some(code) = err
+        .code()
+        .filter(|_| matches!(err, HfError::QuotaExceeded | HfError::InsufficientStorage))
+    {
         response
             .headers_mut()
             .insert(crate::error::X_ERROR_CODE, HeaderValue::from_static(code));
@@ -939,6 +996,28 @@ fn range_not_satisfiable(size: u64) -> Response {
     *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
     *response.headers_mut() = headers;
     response
+}
+
+/// Wrap an upload body with an idle deadline and fixed read buffer.
+///
+/// The store rejects the first stream error immediately and drops the stream,
+/// so a timed-out body cannot continue writing staging data.
+fn timed_upload_stream(body: Body) -> ByteStream {
+    let reader = BodyReader::new(body);
+    let stream = Box::pin(ReaderStream::with_capacity(reader, UPLOAD_BUFFER));
+    Box::pin(futures::stream::unfold(stream, |mut stream| async move {
+        match tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, stream.next()).await {
+            Ok(Some(item)) => Some((item, stream)),
+            Ok(None) => None,
+            Err(_) => Some((
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "upload body idle timeout",
+                )),
+                stream,
+            )),
+        }
+    }))
 }
 
 /// `AsyncRead` over an axum [`Body`], so an upload can stream into the blob store
@@ -1059,6 +1138,16 @@ mod tests {
             parse_batch(br#"{"operation":"download","objects":[{"oid":"a","size":-1}]}"#).is_err()
         );
         assert!(parse_batch(br#"{"operation":"download","objects":[{"oid":1}]}"#).is_err());
+    }
+
+    #[test]
+    fn caps_batch_object_count() {
+        let objects: Vec<Value> = (0..=MAX_BATCH_OBJECTS)
+            .map(|_| json!({ "oid": "a".repeat(64), "size": 1 }))
+            .collect();
+        let body = json!({ "operation": "upload", "objects": objects });
+        let err = parse_batch(body.to_string().as_bytes()).expect_err("over count cap");
+        assert_eq!(err, BATCH_OBJECT_LIMIT_MESSAGE);
     }
 
     #[test]

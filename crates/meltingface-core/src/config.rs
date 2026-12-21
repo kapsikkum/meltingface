@@ -14,6 +14,9 @@ pub const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCA
 /// Default upstream endpoint allowlist.
 pub const DEFAULT_UPSTREAM_ALLOWLIST: &[&str] = &["https://huggingface.co"];
 
+/// Free space every data-directory write path keeps by default (1 GiB).
+pub const DEFAULT_STORAGE_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Runtime configuration.
 ///
 /// Load order (later wins): built-in defaults, TOML file, `MELT_`-prefixed
@@ -43,7 +46,7 @@ pub struct Config {
     pub upstream_token_env: BTreeMap<String, String>,
     /// Maximum number of concurrent mirror downloads.
     pub mirror_concurrency: usize,
-    /// Free space kept on the data filesystem, in bytes.
+    /// Free space kept on the data filesystem by uploads and mirrors, in bytes.
     pub storage_reserve_bytes: u64,
     /// Optional private S3-compatible backend for LFS blobs only.
     pub lfs_s3: Option<S3Config>,
@@ -92,7 +95,7 @@ impl Default for Config {
                 .collect(),
             upstream_token_env: BTreeMap::new(),
             mirror_concurrency: 4,
-            storage_reserve_bytes: 0,
+            storage_reserve_bytes: DEFAULT_STORAGE_RESERVE_BYTES,
             lfs_s3: None,
             xet_reads_enabled: false,
             mcp_enabled: false,
@@ -150,7 +153,8 @@ mod tests {
         assert_eq!(cfg.upstream_allowlist, vec!["https://huggingface.co"]);
         assert!(cfg.upstream_token_env.is_empty());
         assert_eq!(cfg.mirror_concurrency, 4);
-        assert_eq!(cfg.storage_reserve_bytes, 0);
+        assert_eq!(cfg.storage_reserve_bytes, DEFAULT_STORAGE_RESERVE_BYTES);
+        assert!(cfg.storage_reserve_bytes > 0);
         assert!(cfg.lfs_s3.is_none());
         assert!(!cfg.xet_reads_enabled);
         assert!(!cfg.mcp_enabled);

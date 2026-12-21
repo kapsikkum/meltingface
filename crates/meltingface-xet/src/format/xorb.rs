@@ -19,6 +19,20 @@ use xet_core_structures::CoreError;
 
 use crate::error::XetError;
 
+/// Conservative fixed footer overhead added to every rebuilt xorb.
+pub const XORB_FOOTER_FIXED_OVERHEAD: u64 = 128;
+/// Conservative per-chunk footer overhead used for upload reservations.
+pub const XORB_FOOTER_PER_CHUNK_OVERHEAD: u64 = 40;
+
+/// Upper bound on the stored footered xorb file for a footerless body of
+/// `body_bytes`, used to reserve local disk before reading the upload stream.
+pub fn max_stored_xorb_bytes(body_bytes: u64) -> u64 {
+    let max_chunks = *MAX_XORB_CHUNKS as u64;
+    body_bytes
+        .saturating_add(XORB_FOOTER_FIXED_OVERHEAD)
+        .saturating_add(XORB_FOOTER_PER_CHUNK_OVERHEAD.saturating_mul(max_chunks))
+}
+
 /// A validated, footered xorb ready to be written to disk.
 #[derive(Debug)]
 pub struct RebuiltXorb {

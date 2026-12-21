@@ -74,9 +74,11 @@ namespace and makes offline tools fail closed even when the server config is
 missing. Do not delete it to switch storage backends. Git repositories, SQLite,
 Xet CAS/metadata and all upload and mirror staging stay local. LFS uploads
 are staged locally and checked against the declared SHA-256 and size before
-S3 writes begin. Allow disk for concurrent staging, including both the mirror
-download and verified staging file. SDK requests are retried with a bounded
-budget; after a download has started, clients can resume via HTTP ranges.
+S3 writes begin. The upload guard reserves the staged size against actual local
+free space and the `storage_reserve_bytes` floor (default 1 GiB). Allow disk
+for additional mirror staging, including both the mirror download and verified
+staging file. SDK requests are retried with a bounded budget; after a download
+has started, clients can resume via HTTP ranges.
 
 Do not use the local backup drill for remote storage. For a separate operator
 recovery workflow, stop all writers and pair a protected copy of the local

@@ -50,6 +50,9 @@ pub enum HfError {
     /// A namespace cannot store additional logical bytes.
     #[error("Namespace storage quota exceeded.")]
     QuotaExceeded,
+    /// Local storage cannot safely fit another in-flight write.
+    #[error("Insufficient server storage capacity.")]
+    InsufficientStorage,
     /// Anything unexpected; the message is not shown to clients.
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
@@ -77,7 +80,7 @@ impl HfError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
-            Self::QuotaExceeded => StatusCode::INSUFFICIENT_STORAGE,
+            Self::QuotaExceeded | Self::InsufficientStorage => StatusCode::INSUFFICIENT_STORAGE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -97,6 +100,7 @@ impl HfError {
             Self::Conflict(_) => Some("Conflict"),
             Self::PreconditionFailed(_) => Some("PreconditionFailed"),
             Self::QuotaExceeded => Some("StorageQuotaExceeded"),
+            Self::InsufficientStorage => Some("InsufficientStorage"),
             Self::Internal(_) => None,
         }
     }

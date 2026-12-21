@@ -22,6 +22,7 @@ pub mod quota;
 pub mod repo_admin;
 pub mod secret;
 pub mod storage_backend;
+pub mod storage_guard;
 mod storage_path;
 pub mod users;
 pub mod watches;
@@ -46,4 +47,5 @@ pub use repo_admin::{
     RepoSettings, DEFAULT_BRANCH,
 };
 pub use secret::{load_or_create_secret, load_or_create_secret_for};
+pub use storage_guard::{StorageReservation, UploadStorage, MAX_CONCURRENT_UPLOADS};
 pub use xet::XetService;

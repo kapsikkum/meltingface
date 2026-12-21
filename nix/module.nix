@@ -131,7 +131,7 @@ in
           allow_registration = false;
           upstream_allowlist = [ "https://huggingface.co" ];
           mirror_concurrency = 8;
-          storage_reserve_bytes = 1073741824;
+          storage_reserve_bytes = 1073741824; # default safety floor
         }
       '';
       description = ''

@@ -12,6 +12,7 @@ use crate::activity::ActivityRecorder;
 use crate::card::{parse_card, MAX_README_BYTES};
 use crate::error::{db_error, store_error};
 use crate::secret::SECRET_LEN;
+use crate::storage_guard::UploadStorage;
 use crate::xet::XetService;
 
 /// Everything the API needs to answer a request, minus HTTP state.
@@ -34,6 +35,8 @@ pub struct Hub {
     pub lfs_upload_key: [u8; SECRET_LEN],
     /// Xet CAS ingest, when `MELT_XET_ENABLED` allows it.
     pub xet: Option<XetService>,
+    /// Shared local-disk / concurrency guard for in-flight upload writes.
+    pub upload_storage: UploadStorage,
     activity: ActivityRecorder,
 }
 
@@ -65,6 +68,7 @@ impl Hub {
             .await
             .map_err(|err| HfError::Internal(anyhow::anyhow!("opening database: {err}")))?;
         let activity = ActivityRecorder::spawn(db.clone());
+        let upload_storage = UploadStorage::new(cfg.data_dir.clone(), cfg.storage_reserve_bytes);
         Ok(Self {
             db,
             store,
@@ -73,6 +77,7 @@ impl Hub {
             secret,
             lfs_upload_key,
             xet,
+            upload_storage,
             activity,
         })
     }
