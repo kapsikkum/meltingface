@@ -394,7 +394,9 @@ jobs:
             "Assets: ${RELEASE_ASSET} and ${RELEASE_ASSET}.sha256." \
             "" \
             "Verify: sha256sum -c ${RELEASE_ASSET}.sha256" \
-            "Installation and runtime dependencies: docs/releases.md")"
+            "Installation and runtime dependencies: docs/releases.md" \
+            "" \
+            "For v0.1.0, enable native Xet only for trusted writers. On servers with untrusted writers, set MELT_XET_ENABLED=0 and use Git LFS unless you enforce a separate raw CAS disk budget and abuse controls. Namespace quotas do not cap raw Xet data.")"
 
           draft_id=""
           preserve_draft() {
