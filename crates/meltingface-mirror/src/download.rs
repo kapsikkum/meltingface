@@ -434,7 +434,7 @@ impl Downloader {
                     ),
                 });
             }
-            _ => return Err(self.client.error_from_response(&source.url, response).await),
+            _ => return Err(self.client.error_from_response(&source.url, &response)),
         };
 
         let resumed_from = if append {
@@ -446,7 +446,7 @@ impl Downloader {
                 .to_owned();
             let start = parse_content_range_start(&header).ok_or_else(|| MirrorError::Decode {
                 message: format!(
-                    "{safe_url} sent a partial response without a usable Content-Range ({header:?})"
+                    "{safe_url} sent a partial response without a usable Content-Range"
                 ),
             })?;
             if start != existing {

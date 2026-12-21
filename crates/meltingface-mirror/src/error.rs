@@ -54,14 +54,12 @@ pub enum MirrorError {
     Transport(reqwest::Error),
 
     /// Non-success status that has no more specific meaning.
-    #[error("upstream {url} returned status {status}: {body}")]
+    #[error("upstream {url} returned status {status}")]
     Status {
         /// Request URL.
         url: String,
         /// Response status.
         status: StatusCode,
-        /// Truncated response body.
-        body: String,
     },
 
     /// Rate limited (429) or temporarily unavailable (503).
@@ -105,7 +103,7 @@ pub enum MirrorError {
     #[error("LFS batch entry for {oid} failed: {code} {message}")]
     LfsObject {
         /// Object id reported by the upstream.
-        oid: String,
+        oid: Oid,
         /// LFS error code.
         code: i64,
         /// LFS error message.
@@ -175,38 +173,13 @@ impl From<reqwest::Error> for MirrorError {
     }
 }
 
-/// Render a URL without credentials, query, or fragment for logs and errors.
+/// Render only the origin for logs and errors. Signed URLs can carry secrets
+/// in path segments as well as in userinfo, query strings or fragments.
 pub(crate) fn redact_url(url: &Url) -> String {
-    let mut clean = url.clone();
-    let _ = clean.set_username("");
-    let _ = clean.set_password(None);
-    clean.set_query(None);
-    clean.set_fragment(None);
-    clean.to_string()
-}
-
-/// Redact a URL-shaped string that may not parse (for example an invalid LFS
-/// href or a malformed configured endpoint).
-pub(crate) fn redact_url_text(raw: &str) -> String {
-    if let Ok(url) = Url::parse(raw) {
-        return redact_url(&url);
-    }
-    let without_fragment = raw.split('#').next().unwrap_or(raw);
-    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
-    match without_query.split_once("://") {
-        Some((scheme, rest)) => match rest.rsplit_once('@') {
-            Some((_userinfo, host)) => format!("{scheme}://{host}"),
-            None => without_query.to_owned(),
-        },
-        None => without_query.to_owned(),
-    }
-}
-
-/// Remove a known secret (bearer token, signed URL credential) from text.
-pub(crate) fn redact_secret(text: String, secret: Option<&str>) -> String {
-    match secret {
-        Some(secret) if !secret.is_empty() => text.replace(secret, "<redacted>"),
-        _ => text,
+    if matches!(url.scheme(), "http" | "https") {
+        url.origin().ascii_serialization()
+    } else {
+        "upstream URL".into()
     }
 }
 

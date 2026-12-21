@@ -203,7 +203,7 @@ impl GitRepo {
                 return Err(HfError::RevisionNotFound);
             };
             if header.kind() != gix::objs::Kind::Commit
-                || !commit_is_reachable(repo, oid, false)?
+                || !commit_is_reachable(repo, oid, false).unwrap_or(false)
             {
                 return Err(HfError::RevisionNotFound);
             }
@@ -309,7 +309,11 @@ impl GitRepo {
     ///
     /// Callers must have verified `commit` through [`GitRepo::resolve_rev`] or
     /// [`GitRepo::verify_commit_pin`].
-    pub async fn get_entry_at_commit(&self, commit: &str, path: &str) -> Result<TreeEntry, HfError> {
+    pub async fn get_entry_at_commit(
+        &self,
+        commit: &str,
+        path: &str,
+    ) -> Result<TreeEntry, HfError> {
         let commit = commit.to_owned();
         let path = path.to_owned();
         self.with_repo(move |repo| get_entry_at_commit_sync(repo, &commit, &path))
@@ -530,6 +534,99 @@ impl GitRepo {
         .await
     }
 
+    /// The server-owned HEAD, including a detached HEAD from a local import.
+    /// This is for recovery, not for resolving a caller-supplied revision.
+    pub async fn trusted_head_commit(&self) -> Result<String, HfError> {
+        self.with_repo(|repo| Ok(repo.head_commit().map_err(gix_error)?.id.to_string()))
+            .await
+    }
+
+    /// Publish verified mirror tips under the repository's push lock and quota
+    /// journal. Prepare the branch, tag, and symbolic HEAD edits together so a
+    /// ref lock failure does not strand HEAD on an unpublished branch.
+    pub async fn publish_mirror_refs(
+        &self,
+        updates: BTreeMap<String, String>,
+        previous: BTreeMap<String, String>,
+        default_ref: String,
+    ) -> Result<(), HfError> {
+        self.with_repo(move |repo| {
+            use gix::refs::transaction::{PreviousValue, RefEdit};
+            use gix::refs::{FullName, Target};
+
+            let public =
+                |name: &str| name.starts_with("refs/heads/") || name.starts_with("refs/tags/");
+            let legacy = |name: &str| {
+                name.starts_with("refs/mirror-staging/") || name.starts_with("refs/mirror-import/")
+            };
+            let expected = |sha: &str| {
+                ObjectId::from_hex(sha.as_bytes())
+                    .map(|id| PreviousValue::MustExistAndMatch(Target::Object(id)))
+                    .map_err(gix_error)
+            };
+            let name = |name: &str| FullName::try_from(name.to_owned()).map_err(gix_error);
+            if !default_ref.starts_with("refs/heads/") || !updates.contains_key(&default_ref) {
+                return Err(internal("publish mirror refs", "missing default branch"));
+            }
+            let mut edits = Vec::new();
+            for (reference, sha) in &updates {
+                if !public(reference) || !is_sha1_hex(sha) {
+                    return Err(internal("publish mirror refs", "invalid target"));
+                }
+                let oid = ObjectId::from_hex(sha.as_bytes()).map_err(gix_error)?;
+                let header = repo.find_header(oid).map_err(gix_error)?;
+                if reference.starts_with("refs/heads/") && header.kind() != gix::objs::Kind::Commit
+                {
+                    return Err(internal(
+                        "publish mirror refs",
+                        "branch target is not a commit",
+                    ));
+                }
+                let old = match previous.get(reference) {
+                    Some(old) => expected(old)?,
+                    None => PreviousValue::MustNotExist,
+                };
+                edits.push(RefEdit::update(
+                    name(reference)?,
+                    oid,
+                    old,
+                    "publish mirror",
+                ));
+            }
+            for (reference, target) in refs::all_ref_targets(repo)? {
+                if legacy(&reference) {
+                    edits.push(RefEdit::delete(name(&reference)?, PreviousValue::MustExist));
+                } else if public(&reference) && !updates.contains_key(&reference) {
+                    let old = match previous.get(&reference) {
+                        Some(old) => expected(old)?,
+                        None if target.is_none() => PreviousValue::MustExist,
+                        None => {
+                            return Err(internal("publish mirror refs", "ref snapshot changed"))
+                        }
+                    };
+                    edits.push(RefEdit::delete(name(&reference)?, old));
+                }
+            }
+            let head = name("HEAD")?;
+            let default = Target::Symbolic(name(&default_ref)?);
+            let current = repo.find_reference("HEAD").map_err(gix_error)?;
+            if current.target() != default.to_ref() {
+                edits.push(RefEdit::update(
+                    head,
+                    default,
+                    PreviousValue::MustExistAndMatch(current.target().into_owned()),
+                    "switch mirror default branch",
+                ));
+            }
+            refs::with_signature(
+                repo,
+                edits,
+                &crate::Signature::now(SERVER_NAME, SERVER_EMAIL),
+            )
+        })
+        .await
+    }
+
     /// Every LFS pointer in `rev`, as `(path, pointer)` in tree order.
     pub async fn lfs_pointers_at(&self, rev: &str) -> Result<Vec<(String, LfsPointer)>, HfError> {
         let rev = rev.to_owned();
@@ -651,11 +748,13 @@ fn is_sha1_hex(rev: &str) -> bool {
 
 /// Upper bound on commits visited while proving a raw revision is reachable.
 pub const MAX_REACHABILITY_COMMITS: usize = 200_000;
-/// Upper bound on published refs inspected for one reachability check.
+/// Upper bound on all refs inspected for one reachability check, including hidden refs.
 pub const MAX_REACHABILITY_REFS: usize = 100_000;
 /// Wall-clock bound for one reachability check; exceeding either bound fails
 /// closed instead of turning a metadata request into unbounded work.
 const REACHABILITY_BUDGET: Duration = Duration::from_secs(10);
+const MAX_TAG_DEPTH: usize = 64;
+const MAX_REVISION_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
 
 fn public_ref_name(name: &str, allow_mirror_staging: bool) -> bool {
     name.starts_with("refs/heads/")
@@ -668,25 +767,26 @@ fn public_ref_name(name: &str, allow_mirror_staging: bool) -> bool {
 /// silently treating the graph as smaller than it is.
 fn ref_target_commit(
     repo: &gix::Repository,
-    target: ObjectId,
+    mut target: ObjectId,
+    started: Instant,
 ) -> Result<Option<ObjectId>, HfError> {
-    let Some(header) = repo.try_find_header(target).map_err(gix_error)? else {
-        return Err(internal(
-            "check revision reachability",
-            format!("ref target object {target} is missing"),
-        ));
-    };
-    match header.kind() {
-        gix::objs::Kind::Commit => Ok(Some(target)),
-        gix::objs::Kind::Tag => {
-            let object = repo.find_object(target).map_err(gix_error)?;
-            match object.peel_to_kind(gix::objs::Kind::Commit) {
-                Ok(peeled) => Ok(Some(peeled.id)),
-                Err(_) => Ok(None),
-            }
+    for _ in 0..=MAX_TAG_DEPTH {
+        if started.elapsed() >= REACHABILITY_BUDGET {
+            return Err(HfError::RevisionNotFound);
         }
-        _ => Ok(None),
+        let Some(header) = repo.try_find_header(target).map_err(gix_error)? else {
+            return Ok(None);
+        };
+        match header.kind() {
+            gix::objs::Kind::Commit => return Ok(Some(target)),
+            gix::objs::Kind::Tag if header.size() <= MAX_REVISION_OBJECT_BYTES => {
+                let tag = repo.find_tag(target).map_err(gix_error)?;
+                target = tag.target_id().map_err(gix_error)?.detach();
+            }
+            _ => return Ok(None),
+        }
     }
+    Ok(None)
 }
 
 /// Whether an allowed reference points directly at `oid` (without peeling).
@@ -694,13 +794,17 @@ fn raw_ref_target_exists(
     repo: &gix::Repository,
     oid: ObjectId,
     allow_mirror_staging: bool,
+    started: Instant,
 ) -> Result<bool, HfError> {
     let platform = repo.references().map_err(gix_error)?;
     let iter = platform.all().map_err(gix_error)?;
-    for item in iter {
+    for (index, item) in iter.enumerate() {
+        if index >= MAX_REACHABILITY_REFS || started.elapsed() >= REACHABILITY_BUDGET {
+            return Err(HfError::RevisionNotFound);
+        }
         let reference = item.map_err(gix_error)?;
         let name = reference.name().to_string();
-        if name == "HEAD" || !public_ref_name(&name, allow_mirror_staging) {
+        if !public_ref_name(&name, allow_mirror_staging) {
             continue;
         }
         if reference.target().try_id() == Some(&oid) {
@@ -720,28 +824,21 @@ fn commit_is_reachable(
     let mut seen: HashSet<ObjectId> = HashSet::new();
     let platform = repo.references().map_err(gix_error)?;
     let iter = platform.all().map_err(gix_error)?;
-    let mut refs = 0usize;
-    for item in iter {
-        let mut reference = item.map_err(gix_error)?;
+    for (index, item) in iter.enumerate() {
+        if index >= MAX_REACHABILITY_REFS || started.elapsed() >= REACHABILITY_BUDGET {
+            return Err(HfError::RevisionNotFound);
+        }
+        let reference = item.map_err(gix_error)?;
         let name = reference.name().to_string();
-        if name == "HEAD" || !public_ref_name(&name, allow_mirror_staging) {
+        if !public_ref_name(&name, allow_mirror_staging) {
             continue;
         }
-        refs += 1;
-        if refs > MAX_REACHABILITY_REFS {
-            return Err(internal(
-                "check revision reachability",
-                format!("ref count limit {MAX_REACHABILITY_REFS} exceeded"),
-            ));
-        }
-        let target_oid = match reference.peel_to_id() {
-            Ok(id) => id.detach(),
-            Err(_) => match reference.target().try_id() {
-                Some(id) => id.to_owned(),
-                None => continue,
-            },
+        // Published branches/tags/PRs are direct. Do not follow aliases into
+        // an internal namespace or use pseudo-refs such as a detached HEAD.
+        let Some(target_oid) = reference.target().try_id().map(ToOwned::to_owned) else {
+            continue;
         };
-        let Some(commit) = ref_target_commit(repo, target_oid)? else {
+        let Some(commit) = ref_target_commit(repo, target_oid, started)? else {
             continue;
         };
         if commit == target {
@@ -752,28 +849,62 @@ fn commit_is_reachable(
         }
     }
 
-    let mut visited = 0usize;
     while let Some(oid) = queue.pop_front() {
-        if visited >= MAX_REACHABILITY_COMMITS || started.elapsed() > REACHABILITY_BUDGET {
-            return Err(internal(
-                "check revision reachability",
-                format!("traversal limit exceeded after {visited} commits"),
-            ));
+        if started.elapsed() >= REACHABILITY_BUDGET {
+            return Err(HfError::RevisionNotFound);
         }
-        visited += 1;
+        let Some(header) = repo.try_find_header(oid).map_err(gix_error)? else {
+            continue;
+        };
+        if header.size() > MAX_REVISION_OBJECT_BYTES {
+            return Err(HfError::RevisionNotFound);
+        }
         let commit = repo.find_commit(oid).map_err(gix_error)?;
-        let decoded = commit.decode().map_err(gix_error)?;
-        for parent in decoded.parents {
-            let parent = ObjectId::from_hex(parent.as_ref()).map_err(gix_error)?;
+        for parent in commit.parent_ids().map(|id| id.detach()) {
+            if started.elapsed() >= REACHABILITY_BUDGET {
+                return Err(HfError::RevisionNotFound);
+            }
             if parent == target {
                 return Ok(true);
             }
             if seen.insert(parent) {
+                if seen.len() > MAX_REACHABILITY_COMMITS {
+                    return Err(HfError::RevisionNotFound);
+                }
                 queue.push_back(parent);
             }
         }
     }
     Ok(false)
+}
+
+fn reachable_object(
+    repo: &gix::Repository,
+    oid: ObjectId,
+    allow_mirror_staging: bool,
+) -> Result<Option<ObjectId>, HfError> {
+    let started = Instant::now();
+    let Some(header) = repo.try_find_header(oid).map_err(gix_error)? else {
+        return Ok(None);
+    };
+    match header.kind() {
+        gix::objs::Kind::Commit => {
+            Ok(commit_is_reachable(repo, oid, allow_mirror_staging)?.then_some(oid))
+        }
+        gix::objs::Kind::Tag
+            if raw_ref_target_exists(repo, oid, allow_mirror_staging, started)? =>
+        {
+            ref_target_commit(repo, oid, started)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn published_ref_commit(repo: &gix::Repository, name: &str) -> Result<Option<ObjectId>, HfError> {
+    match refs::ref_target(repo, name)? {
+        Some(oid) => ref_target_commit(repo, oid, Instant::now()),
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn resolve_rev_sync(repo: &gix::Repository, rev: &str) -> Result<ResolvedRev, HfError> {
@@ -789,24 +920,7 @@ fn resolve_rev_sync_with(
 
     if is_sha1_hex(rev) {
         if let Ok(oid) = ObjectId::from_hex(rev.as_bytes()) {
-            if let Some(header) = repo.try_find_header(oid).map_err(gix_error)? {
-                let commit = match header.kind() {
-                    gix::objs::Kind::Commit => oid,
-                    gix::objs::Kind::Tag => {
-                        if !raw_ref_target_exists(repo, oid, allow_mirror_staging)? {
-                            return Err(HfError::RevisionNotFound);
-                        }
-                        let object = repo.find_object(oid).map_err(gix_error)?;
-                        match object.peel_to_kind(gix::objs::Kind::Commit) {
-                            Ok(peeled) => peeled.id,
-                            Err(_) => return Err(HfError::RevisionNotFound),
-                        }
-                    }
-                    _ => return Err(HfError::RevisionNotFound),
-                };
-                if !commit_is_reachable(repo, commit, allow_mirror_staging)? {
-                    return Err(HfError::RevisionNotFound);
-                }
+            if let Ok(Some(commit)) = reachable_object(repo, oid, allow_mirror_staging) {
                 return Ok(ResolvedRev {
                     commit: commit.to_string(),
                     ref_name: None,
@@ -816,7 +930,7 @@ fn resolve_rev_sync_with(
     }
 
     for candidate in [format!("refs/heads/{rev}"), format!("refs/tags/{rev}")] {
-        if let Some(commit) = refs::ref_commit(repo, &candidate)? {
+        if let Some(commit) = published_ref_commit(repo, &candidate)? {
             return Ok(ResolvedRev {
                 commit: commit.to_string(),
                 ref_name: Some(candidate),
@@ -830,7 +944,7 @@ fn resolve_rev_sync_with(
         // if a crashed import left them behind.
         let allowed = public_ref_name(rev, allow_mirror_staging);
         if allowed {
-            if let Some(commit) = refs::ref_commit(repo, rev)? {
+            if let Some(commit) = published_ref_commit(repo, rev)? {
                 return Ok(ResolvedRev {
                     commit: commit.to_string(),
                     ref_name: Some(rev.to_owned()),
@@ -1189,15 +1303,15 @@ fn list_refs_sync(repo: &gix::Repository) -> Result<Refs, HfError> {
     let iter = platform.all().map_err(gix_error)?;
     let mut out = Refs::default();
     for item in iter {
-        let mut reference = item.map_err(gix_error)?;
+        let reference = item.map_err(gix_error)?;
         let full = reference.name().to_string();
-        let target = match reference.peel_to_id() {
-            Ok(id) => id.detach(),
-            Err(_) => match reference.target().try_id() {
-                Some(oid) => oid.to_owned(),
-                None => continue,
-            },
+        if !public_ref_name(&full, false) {
+            continue;
+        }
+        let Some(raw) = reference.target().try_id().map(ToOwned::to_owned) else {
+            continue;
         };
+        let target = ref_target_commit(repo, raw, Instant::now())?.unwrap_or(raw);
         let hex = target.to_string();
         if let Some(name) = full.strip_prefix("refs/heads/") {
             out.branches.push((name.to_owned(), hex));

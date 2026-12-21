@@ -103,7 +103,10 @@ fn tree_of<'repo>(repo: &'repo gix::Repository, rev: &str) -> Result<gix::Tree<'
     commit_tree(repo, oid)
 }
 
-fn commit_tree<'repo>(repo: &'repo gix::Repository, oid: ObjectId) -> Result<gix::Tree<'repo>, HfError> {
+fn commit_tree<'repo>(
+    repo: &'repo gix::Repository,
+    oid: ObjectId,
+) -> Result<gix::Tree<'repo>, HfError> {
     repo.find_commit(oid)
         .map_err(gix_error)?
         .tree()

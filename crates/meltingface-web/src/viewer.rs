@@ -473,9 +473,12 @@ async fn build_pinned(
     );
 
     check_deadline(deadline)?;
-    let entry = git.get_entry_at_commit(commit, &selected).await.map_err(|_| {
-        ViewerError::Read("The selected Parquet file is no longer in this revision.".into())
-    })?;
+    let entry = git
+        .get_entry_at_commit(commit, &selected)
+        .await
+        .map_err(|_| {
+            ViewerError::Read("The selected Parquet file is no longer in this revision.".into())
+        })?;
     check_deadline(deadline)?;
     if entry.kind != EntryKind::File || inventory.get(&selected) != Some(&entry.blob_oid) {
         return Ok(view.fail(ViewerError::Read(

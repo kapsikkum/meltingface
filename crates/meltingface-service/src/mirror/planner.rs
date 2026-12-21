@@ -229,7 +229,7 @@ async fn inspect(
     let mut files = Vec::new();
     if matches!(mode, PreviewMode::Inventory) {
         for tip in &selected {
-            let resolved = git.resolve_rev(&tip.sha).await?;
+            let resolved = git.resolve_rev(&tip.staging).await?;
             refs.push(PlannerRef {
                 name: tip.name.clone(),
                 target: tip.sha.clone(),

@@ -110,13 +110,8 @@ impl UpstreamConfig {
     /// Fails with [`MirrorError::EndpointNotAllowed`] when the endpoint origin
     /// is not in `allowlist`, which is the SSRF gate for mirror creation.
     pub fn with_allowlist(base_url: impl AsRef<str>, allowlist: &[&str]) -> MirrorResult<Self> {
-        let raw = base_url.as_ref();
-        let base_url = Url::parse(raw).map_err(|err| {
-            MirrorError::Config(format!(
-                "invalid upstream endpoint {:?}: {err}",
-                crate::error::redact_url_text(raw)
-            ))
-        })?;
+        let base_url = Url::parse(base_url.as_ref())
+            .map_err(|err| MirrorError::Config(format!("invalid upstream endpoint: {err}")))?;
         let allowlist = allowlist
             .iter()
             .map(|entry| Origin::parse(entry))

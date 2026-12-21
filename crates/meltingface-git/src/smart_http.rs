@@ -106,7 +106,7 @@ impl Service {
     }
 }
 
-/// Git protocol v2 flush packet.
+/// Git protocol flush packet.
 const FLUSH_PKT: &[u8] = b"0000";
 
 /// Encode one pkt-line.
@@ -124,8 +124,8 @@ pub async fn advertise_refs(repo_path: &Path, service: Service) -> Result<Vec<u8
     advertise_refs_with(repo_path, service, None).await
 }
 
-/// Like [`advertise_refs`], but forwards a validated `GIT_PROTOCOL` value so
-/// protocol v2 clients get a v2 advertisement.
+/// Like [`advertise_refs`], but also validates the requested Git protocol.
+/// Upload-pack advertises protocol v0 so its object-want policy is enforced.
 pub async fn advertise_refs_with(
     repo_path: &Path,
     service: Service,
@@ -142,7 +142,7 @@ pub async fn advertise_refs_with(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    apply_env(&mut cmd, git_protocol, None)?;
+    apply_env(&mut cmd, served_protocol(service, git_protocol)?, None)?;
 
     let output = cmd
         .output()
@@ -217,8 +217,7 @@ impl RpcExit {
 /// The body is written by a separate task while the caller reads stdout, so
 /// requests and responses of any size flow without deadlock. `gzip` decodes a
 /// `Content-Encoding: gzip` request body on the fly. `git_protocol` is
-/// forwarded as `GIT_PROTOCOL` after validation (only `version=<digit>` is
-/// accepted).
+/// validated (only `version=<digit>` is accepted). Upload-pack runs protocol v0.
 ///
 /// `guard` is required for every `receive-pack` RPC: it
 /// installs the server-owned `pre-receive` hook (`core.hooksPath`) and hands the
@@ -261,7 +260,11 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    apply_env(&mut cmd, git_protocol.as_deref(), guard)?;
+    apply_env(
+        &mut cmd,
+        served_protocol(service, git_protocol.as_deref())?,
+        guard,
+    )?;
 
     let mut child = cmd
         .spawn()
@@ -352,25 +355,15 @@ fn apply_server_config(cmd: &mut Command, guard: Option<&PushGuardSpec>) {
         .arg("receive.fsckObjects=true")
         .arg("-c")
         .arg("receive.shallowUpdate=false")
-        // Mirror bookkeeping refs must never be advertised. The sync engine no
-        // longer writes them into a served repository; this is the defence for
-        // repositories created by older builds and for crashed imports.
-        .arg("-c")
-        .arg("transfer.hideRefs=refs/mirror-staging")
-        .arg("-c")
-        .arg("transfer.hideRefs=refs/mirror-import")
-        .arg("-c")
-        .arg("transfer.hideRefs=refs/replace/")
-        .arg("-c")
-        .arg("uploadpack.hideRefs=refs/mirror-staging")
-        .arg("-c")
-        .arg("uploadpack.hideRefs=refs/mirror-import")
-        .arg("-c")
-        .arg("receive.hideRefs=refs/mirror-staging")
-        .arg("-c")
-        .arg("receive.hideRefs=refs/mirror-import")
         .arg("-c")
         .arg("credential.helper=");
+    // Match API revision discovery: only the public namespaces are served.
+    // Later Git patterns take precedence, including over local repo settings.
+    for key in ["uploadpack.hideRefs", "receive.hideRefs"] {
+        for pattern in ["refs", "!refs/heads", "!refs/tags", "!refs/pr"] {
+            cmd.arg("-c").arg(format!("{key}={pattern}"));
+        }
+    }
     let mut hooks_config = OsString::from("core.hooksPath=");
     hooks_config.push(guard.map_or(Path::new("/dev/null"), |guard| guard.hooks_path.as_path()));
     cmd.arg("-c").arg(hooks_config);
@@ -422,6 +415,21 @@ fn valid_git_protocol(value: &str) -> bool {
     value.len() == 9 && value.starts_with("version=") && value.as_bytes()[8].is_ascii_digit()
 }
 
+fn served_protocol(service: Service, requested: Option<&str>) -> Result<Option<&str>, HfError> {
+    if let Some(value) = requested.filter(|value| !valid_git_protocol(value)) {
+        return Err(HfError::BadRequest(format!(
+            "unsupported GIT_PROTOCOL value {value:?}"
+        )));
+    }
+    // Ref hiding alone does not make the v2 service enforce the object-want
+    // restrictions. Use the legacy upload protocol until Git can enforce this
+    // policy in v2. Clients requesting v2 negotiate the advertised version.
+    Ok(match service {
+        Service::UploadPack => None,
+        Service::ReceivePack => requested,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,13 +453,14 @@ mod tests {
             "uploadpack.allowReachableSHA1InWant=false",
             "uploadpack.allowTipSHA1InWant=false",
             "uploadpack.allowRefInWant=false",
-            "transfer.hideRefs=refs/mirror-staging",
-            "transfer.hideRefs=refs/mirror-import",
-            "transfer.hideRefs=refs/replace/",
-            "uploadpack.hideRefs=refs/mirror-staging",
-            "uploadpack.hideRefs=refs/mirror-import",
-            "receive.hideRefs=refs/mirror-staging",
-            "receive.hideRefs=refs/mirror-import",
+            "uploadpack.hideRefs=refs",
+            "uploadpack.hideRefs=!refs/heads",
+            "uploadpack.hideRefs=!refs/tags",
+            "uploadpack.hideRefs=!refs/pr",
+            "receive.hideRefs=refs",
+            "receive.hideRefs=!refs/heads",
+            "receive.hideRefs=!refs/tags",
+            "receive.hideRefs=!refs/pr",
         ] {
             assert!(rendered.contains(policy), "missing {policy}: {rendered}");
         }

@@ -82,6 +82,60 @@ async fn tree_names(repo: &GitRepo, rev: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn mirror_publication_checks_all_refs_before_switching_head() {
+    use std::collections::BTreeMap;
+
+    let (_dir, path, repo) = bare().await;
+    let first = commit_files(
+        &repo,
+        &[("README.md", "first")],
+        "first",
+        RefExpect::MustNotExist,
+    )
+    .await;
+    let last = commit_files(
+        &repo,
+        &[("README.md", "last")],
+        "last",
+        RefExpect::MustMatch(first.clone()),
+    )
+    .await;
+    git(
+        &path,
+        &["tag", "-a", "fixture", "-m", "annotated fixture", &first],
+    );
+    let tag = git(&path, &["rev-parse", "refs/tags/fixture"])
+        .trim()
+        .to_owned();
+    git(&path, &["update-ref", "refs/mirror-import/legacy", &last]);
+    git(&path, &["pack-refs", "--all"]);
+
+    let previous = repo.snapshot_refs().await.unwrap();
+    let updates = BTreeMap::from([
+        ("refs/heads/trunk".into(), last.clone()),
+        ("refs/tags/fixture".into(), tag.clone()),
+    ]);
+    let mut stale = previous.clone();
+    stale.insert("refs/heads/main".into(), first.clone());
+    assert!(repo
+        .publish_mirror_refs(updates.clone(), stale, "refs/heads/trunk".into())
+        .await
+        .is_err());
+    assert_eq!(repo.default_branch().await.unwrap(), "main");
+    assert_eq!(repo.snapshot_refs().await.unwrap(), previous);
+
+    repo.publish_mirror_refs(updates.clone(), previous, "refs/heads/trunk".into())
+        .await
+        .unwrap();
+    assert_eq!(repo.default_branch().await.unwrap(), "trunk");
+    assert_eq!(repo.trusted_head_commit().await.unwrap(), last);
+    assert_eq!(repo.resolve_rev(&tag).await.unwrap().commit, first);
+    assert_eq!(repo.log("trunk", 0, 10).await.unwrap().len(), 2);
+    assert_eq!(repo.snapshot_refs().await.unwrap(), updates);
+    fsck(&path);
+}
+
+#[tokio::test]
 async fn revision_resolution_order_and_validation() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path();
@@ -872,9 +926,15 @@ async fn unreachable_objects_cannot_be_addressed_but_history_and_published_refs_
     let repo = GitRepo::open(path).expect("open");
     // Historical ancestors and published tag objects remain resolvable.
     assert_eq!(repo.resolve_rev(&second).await.expect("tip").commit, second);
-    assert_eq!(repo.resolve_rev(&first).await.expect("ancestor").commit, first);
     assert_eq!(
-        repo.resolve_rev(&tag_object).await.expect("tag object").commit,
+        repo.resolve_rev(&first).await.expect("ancestor").commit,
+        first
+    );
+    assert_eq!(
+        repo.resolve_rev(&tag_object)
+            .await
+            .expect("tag object")
+            .commit,
         first
     );
     assert_eq!(
@@ -890,10 +950,7 @@ async fn unreachable_objects_cannot_be_addressed_but_history_and_published_refs_
 
     for bad in [&orphan, &orphan_tag] {
         assert!(
-            matches!(
-                repo.resolve_rev(bad).await,
-                Err(HfError::RevisionNotFound)
-            ),
+            matches!(repo.resolve_rev(bad).await, Err(HfError::RevisionNotFound)),
             "expected RevisionNotFound for unreachable {bad}"
         );
         assert!(matches!(
@@ -910,7 +967,9 @@ async fn unreachable_objects_cannot_be_addressed_but_history_and_published_refs_
         repo.get_entry(&orphan, "orphan").await.map(|_| ()),
         repo.log(&orphan, 0, 1).await.map(|_| ()),
         repo.changed_files(&orphan, 1).await.map(|_| ()),
-        repo.file_oids_at_commit(&orphan, 10, 1024).await.map(|_| ()),
+        repo.file_oids_at_commit(&orphan, 10, 1024)
+            .await
+            .map(|_| ()),
         repo.lfs_pointers_at(&orphan).await.map(|_| ()),
     ] {
         assert!(
@@ -932,7 +991,10 @@ async fn unreachable_objects_cannot_be_addressed_but_history_and_published_refs_
             staging.to_str().expect("utf8 path"),
         ],
     );
-    git(&staging, &["update-ref", "refs/mirror-staging/heads/main", &second]);
+    git(
+        &staging,
+        &["update-ref", "refs/mirror-staging/heads/main", &second],
+    );
     git(&staging, &["update-ref", "-d", "refs/heads/main"]);
 
     let public = GitRepo::open(&staging).expect("open staging as public");
@@ -947,7 +1009,11 @@ async fn unreachable_objects_cannot_be_addressed_but_history_and_published_refs_
 
     let internal = GitRepo::open_mirror_staging(&staging).expect("open staging internal");
     assert_eq!(
-        internal.resolve_rev(&second).await.expect("staged tip").commit,
+        internal
+            .resolve_rev(&second)
+            .await
+            .expect("staged tip")
+            .commit,
         second
     );
     assert_eq!(

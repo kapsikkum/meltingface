@@ -39,22 +39,17 @@ use secrecy::ExposeSecret;
 use serde::de::DeserializeOwned;
 
 use crate::download::DownloadSource;
-use crate::error::{redact_secret, redact_url, redact_url_text, MirrorError, MirrorResult};
+use crate::error::{redact_url, MirrorError, MirrorResult};
 use crate::net::{is_forbidden_ip, split_rel_path, Origin};
 use crate::upstream::{LfsBatchItem, LfsBatchResponse, RepoInfo, UpstreamConfig};
 
 /// Media type required by the Git LFS batch API.
 pub const LFS_MIME: &str = "application/vnd.git-lfs+json";
 
-/// Largest error body we keep when reporting an upstream failure.
-pub const MAX_ERROR_BODY: usize = 2048;
 /// Largest successful `repo_info` response body accepted.
 pub const MAX_REPO_INFO_BODY: usize = 8 * 1024 * 1024;
 /// Largest successful LFS batch response body accepted.
 pub const MAX_LFS_BATCH_BODY: usize = 8 * 1024 * 1024;
-/// Deadline for consuming an error response body (the metadata call itself has
-/// its own total deadline).
-const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Upstream Hub client.
 #[derive(Clone, Debug)]
@@ -262,28 +257,25 @@ impl UpstreamClient {
         item: &LfsBatchItem,
         fallback: Option<DownloadSource>,
     ) -> MirrorResult<DownloadSource> {
+        let oid = Oid::from_hex(&item.oid).map_err(|_| MirrorError::Decode {
+            message: "invalid object ID in LFS batch response".into(),
+        })?;
         if let Some(error) = &item.error {
             return fallback.ok_or_else(|| MirrorError::LfsObject {
-                oid: item.oid.clone(),
+                oid,
                 code: error.code,
-                message: redact_secret(
-                    error.message.clone(),
-                    self.cfg.token.as_ref().map(|token| token.expose_secret().as_str()),
-                ),
+                message: "upstream rejected the object".into(),
             });
         }
         let Some(action) = item.download() else {
             return fallback.ok_or_else(|| MirrorError::LfsObject {
-                oid: item.oid.clone(),
+                oid,
                 code: 0,
                 message: "no download action in batch response".to_owned(),
             });
         };
-        let url = Url::parse(&action.href).map_err(|err| MirrorError::Decode {
-            message: format!(
-                "invalid LFS href {:?}: {err}",
-                redact_url_text(&action.href)
-            ),
+        let url = Url::parse(&action.href).map_err(|_| MirrorError::Decode {
+            message: "invalid LFS download URL".into(),
         })?;
         let headers = action
             .header
@@ -354,14 +346,11 @@ impl UpstreamClient {
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
             let Some(location) = location else {
-                return Err(self.error_from_response(&current, response).await);
+                return Err(self.error_from_response(&current, &response));
             };
 
-            let next = current.join(&location).map_err(|err| MirrorError::Decode {
-                message: format!(
-                    "invalid redirect location {:?}: {err}",
-                    redact_url_text(&location)
-                ),
+            let next = current.join(&location).map_err(|_| MirrorError::Decode {
+                message: "invalid upstream redirect location".into(),
             })?;
             self.check_target(&next).await?;
             current = next;
@@ -416,11 +405,11 @@ impl UpstreamClient {
         limit: usize,
     ) -> MirrorResult<T> {
         if !response.status().is_success() {
-            return Err(self.error_from_response(url, response).await);
+            return Err(self.error_from_response(url, &response));
         }
         let bytes = self.read_bounded_body(url, response, limit).await?;
-        serde_json::from_slice(&bytes).map_err(|err| MirrorError::Decode {
-            message: format!("{}: {err}", redact_url(url)),
+        serde_json::from_slice(&bytes).map_err(|_| MirrorError::Decode {
+            message: format!("{}: invalid JSON response", redact_url(url)),
         })
     }
 
@@ -449,17 +438,10 @@ impl UpstreamClient {
         Ok(bytes)
     }
 
-    /// Build the typed error for a non-success response, reading at most
-    /// [`MAX_ERROR_BODY`] bytes under a short deadline and redacting URLs,
-    /// query strings, and the configured bearer token.
-    pub(crate) async fn error_from_response(&self, url: &Url, response: Response) -> MirrorError {
+    /// Build a typed error without reading or exposing upstream-controlled text.
+    pub(crate) fn error_from_response(&self, url: &Url, response: &Response) -> MirrorError {
         let status = response.status();
         let retry_after = retry_after(response.headers());
-        let body = tokio::time::timeout(ERROR_BODY_TIMEOUT, read_error_body(response))
-            .await
-            .unwrap_or_default();
-        let token = self.cfg.token.as_ref().map(|token| token.expose_secret().as_str());
-        let body = redact_secret(body, token);
         let target = redact_url(url);
         match status {
             StatusCode::UNAUTHORIZED => MirrorError::Unauthorized { url: target },
@@ -474,7 +456,6 @@ impl UpstreamClient {
             _ => MirrorError::Status {
                 url: target,
                 status,
-                body: truncate(&body, MAX_ERROR_BODY),
             },
         }
     }
@@ -526,26 +507,6 @@ fn check_ip(url: &Url, ip: IpAddr) -> MirrorResult<()> {
     } else {
         Ok(())
     }
-}
-
-/// Read at most [`MAX_ERROR_BODY`] bytes of an error response; never wait for
-/// the rest of an unbounded or never-ending body.
-async fn read_error_body(mut response: Response) -> String {
-    let mut kept = Vec::with_capacity(MAX_ERROR_BODY);
-    while kept.len() < MAX_ERROR_BODY {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                let room = MAX_ERROR_BODY - kept.len();
-                let take = chunk.len().min(room);
-                kept.extend_from_slice(&chunk[..take]);
-                if take < chunk.len() {
-                    break;
-                }
-            }
-            Ok(None) | Err(_) => break,
-        }
-    }
-    String::from_utf8_lossy(&kept).into_owned()
 }
 
 /// `Retry-After` in delta-seconds form. The HTTP-date form is ignored; callers
@@ -806,16 +767,11 @@ mod tests {
         let repo = RepoId::parse("acme/tiny").expect("repo");
         let revision = Revision::new("main").expect("revision");
 
-        let oversized = format!(
-            "{}/api/models/acme/tiny/revision/main",
-            serve_router(axum::Router::new().route(
-                "/api/models/acme/tiny/revision/main",
-                get(|| async {
-                    (StatusCode::OK, vec![b' '; MAX_REPO_INFO_BODY + 1]).into_response()
-                }),
-            ))
-            .await
-        );
+        let oversized = serve_router(axum::Router::new().route(
+            "/api/models/acme/tiny/revision/main",
+            get(|| async { (StatusCode::OK, vec![b' '; MAX_REPO_INFO_BODY + 1]).into_response() }),
+        ))
+        .await;
         let client = UpstreamClient::new(test_config(&oversized)).expect("client");
         let error = client
             .repo_info(RepoType::Model, &repo, &revision)
@@ -823,24 +779,20 @@ mod tests {
             .expect_err("oversized repo info");
         assert!(matches!(error, MirrorError::Decode { .. }), "{error:?}");
 
-        let oversized_batch = format!(
-            "{}/acme/tiny.git/info/lfs/objects/batch",
-            serve_router(axum::Router::new().route(
-                "/acme/tiny.git/info/lfs/objects/batch",
-                post(|| async {
-                    use axum::body::Bytes;
-                    use futures::stream;
-                    let chunk = || {
-                        Ok::<Bytes, std::io::Error>(Bytes::from(vec![b' '; 5 * 1024 * 1024]))
-                    };
-                    Response::builder()
-                        .status(200)
-                        .body(Body::from_stream(stream::iter([chunk(), chunk()])))
-                        .expect("response")
-                }),
-            ))
-            .await
-        );
+        let oversized_batch = serve_router(axum::Router::new().route(
+            "/acme/tiny.git/info/lfs/objects/batch",
+            post(|| async {
+                use axum::body::Bytes;
+                use futures::stream;
+                let chunk =
+                    || Ok::<Bytes, std::io::Error>(Bytes::from(vec![b' '; 5 * 1024 * 1024]));
+                Response::builder()
+                    .status(200)
+                    .body(Body::from_stream(stream::iter([chunk(), chunk()])))
+                    .expect("response")
+            }),
+        ))
+        .await;
         let client = UpstreamClient::new(test_config(&oversized_batch)).expect("client");
         let oid = Oid::from_hex("a".repeat(64)).expect("oid");
         let error = client
@@ -850,22 +802,21 @@ mod tests {
         assert!(matches!(error, MirrorError::Decode { .. }), "{error:?}");
 
         const SECRET: &str = "hf_inline_error_secret";
-        let echo = format!(
-            "{}/api/models/acme/tiny/revision/main",
-            serve_router(axum::Router::new().route(
-                "/api/models/acme/tiny/revision/main",
-                get(|| async {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("upstream echoed {SECRET} and query=secret"),
-                    )
-                        .into_response()
-                }),
-            ))
-            .await
-        );
-        let cfg = test_config(&echo)
-            .with_token(Some(secrecy::SecretString::from(SECRET.to_owned())));
+        let echo = serve_router(axum::Router::new().route(
+            "/api/models/acme/tiny/revision/main",
+            get(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "upstream echoed {SECRET} and https://upstream.invalid/?sig=query_secret"
+                    ),
+                )
+                    .into_response()
+            }),
+        ))
+        .await;
+        let cfg =
+            test_config(&echo).with_token(Some(secrecy::SecretString::from(SECRET.to_owned())));
         let client = UpstreamClient::new(cfg).expect("client");
         let error = client
             .repo_info(RepoType::Model, &repo, &revision)
@@ -873,22 +824,25 @@ mod tests {
             .expect_err("error status");
         let rendered = error.to_string();
         assert!(!rendered.contains(SECRET), "{rendered}");
-        match error {
-            MirrorError::Status { body, .. } => {
-                assert!(body.len() <= MAX_ERROR_BODY + 4, "{body}");
+        assert!(!rendered.contains("query_secret"), "{rendered}");
+        assert!(matches!(
+            error,
+            MirrorError::Status {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                ..
             }
-            other => panic!("unexpected {other:?}"),
-        }
+        ));
 
         // Query strings, userinfo, and fragments are stripped from URL-bearing errors.
         let blocked = client
             .check_target(
-                &Url::parse("https://127.0.0.1/x?token=query_secret#frag").expect("url"),
+                &Url::parse("https://127.0.0.1/path_secret?token=query_secret#frag").expect("url"),
             )
             .await
             .expect_err("blocked");
         let rendered = blocked.to_string();
         assert!(!rendered.contains("query_secret"), "{rendered}");
+        assert!(!rendered.contains("path_secret"), "{rendered}");
         assert!(!rendered.contains("token="), "{rendered}");
         let bad_item = crate::upstream::LfsBatchItem {
             oid: "b".repeat(64),
@@ -920,8 +874,9 @@ mod tests {
         use std::time::Instant;
 
         fn stalled() -> Response {
-            let body = stream::once(async { Ok::<Bytes, std::io::Error>(Bytes::from_static(b"{")) })
-                .chain(stream::pending::<Result<Bytes, std::io::Error>>());
+            let body =
+                stream::once(async { Ok::<Bytes, std::io::Error>(Bytes::from_static(b"{")) })
+                    .chain(stream::pending::<Result<Bytes, std::io::Error>>());
             Response::builder()
                 .status(200)
                 .body(Body::from_stream(body))
@@ -952,7 +907,7 @@ mod tests {
         )
         .await
         .expect("repo_info returned within outer bound");
-        assert!(info.is_err(), "stalled repo_info must fail");
+        assert!(matches!(info, Err(MirrorError::Transient(_))), "{info:?}");
         assert!(started.elapsed() < Duration::from_secs(2));
 
         let oid = Oid::from_hex("a".repeat(64)).expect("oid");
@@ -963,7 +918,7 @@ mod tests {
         )
         .await
         .expect("batch returned within outer bound");
-        assert!(batch.is_err(), "stalled batch must fail");
+        assert!(matches!(batch, Err(MirrorError::Transient(_))), "{batch:?}");
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

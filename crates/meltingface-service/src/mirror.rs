@@ -17,9 +17,9 @@
 //!
 //! * The served repository never receives `refs/mirror-staging/*` or any other
 //!   intermediate ref. A commit becomes reachable only through a selected
-//!   branch/tag, in one atomic `update-ref --stdin` transaction.
-//! * Visibility is raised *before* publication, and immediately before any
-//!   object is imported or any public ref moves every mirror (CLI and browser)
+//!   branch/tag and symbolic HEAD in one prepared reference transaction.
+//! * Visibility is raised *before* publication. Immediately before any
+//!   public ref moves every mirror (CLI and browser)
 //!   rechecks the upstream visibility pinned to the exact commit being
 //!   published. Unknown or disabled upstream visibility fails closed; a newly
 //!   private or gated upstream makes the local repo private/gated first.
@@ -52,10 +52,9 @@ use meltingface_core::{HfError, RepoId, RepoType, Revision};
 use meltingface_db::{Db, Job, Mirror, NewMirror, Repo};
 use meltingface_git::GitRepo;
 use meltingface_mirror::{
-    check_free_space, git_mirror_fetch_with, import_selected_objects, plan_sync,
-    publish_selected_refs, rev_parse, upstream_head, DownloadSource, Downloader, GitFetchOptions,
-    MirrorError, MirrorFilter, RepoInfo, RetryPolicy, SyncPlan, UpstreamClient, UpstreamConfig,
-    STAGING_HEADS, STAGING_PREFIX, STAGING_TAGS,
+    check_free_space, git_mirror_fetch_with, import_selected_objects, plan_sync, upstream_head,
+    DownloadSource, Downloader, GitFetchOptions, MirrorError, MirrorFilter, RepoInfo, RetryPolicy,
+    SyncPlan, UpstreamClient, UpstreamConfig, STAGING_HEADS, STAGING_PREFIX, STAGING_TAGS,
 };
 use meltingface_store::{LfsPointer, Oid, StoreError};
 use secrecy::SecretString;
@@ -634,21 +633,9 @@ async fn sync_mirror(
         }
     };
 
-    let info = if configured {
-        let sha = upstream_head_sha.as_deref().ok_or_else(planner::drift)?;
-        Some(planner::pinned_repo_info(&client, kind, &upstream_id, sha).await?)
-    } else {
-        let revision = Revision::new(default_branch.clone())
-            .map_err(|err| HfError::BadRequest(format!("invalid default branch: {err}")))?;
-        match client.repo_info(kind, &upstream_id, &revision).await {
-            Ok(info) if info.disabled => return Err(HfError::Disabled),
-            Ok(info) => Some(info),
-            Err(err) if err.is_source_fatal() => return Err(mirror_error(err)),
-            Err(err) => {
-                tracing::warn!(mirror = mirror.id, error = %err, "upstream repo info failed");
-                None
-            }
-        }
+    let info = match upstream_head_sha.as_deref() {
+        Some(sha) => Some(planner::pinned_repo_info(&client, kind, &upstream_id, sha).await?),
+        None => None,
     };
 
     // (b) Cheap pre-check. Only single-branch mirrors may skip, and only while
@@ -656,18 +643,13 @@ async fn sync_mirror(
     if approved.is_none() && precheck_covers(&mirror.revision_list(), &default_branch) {
         if let Some(upstream_sha) = upstream_head_sha.clone() {
             let flags_ok = info.as_ref().is_some_and(|info| {
-                (!info.private || repo.private) && (!info.gated.is_gated() || repo.gated)
+                (!(info.private || info.gated.is_gated()) || repo.private)
+                    && (!info.gated.is_gated() || repo.gated)
             });
-            let local = rev_parse(
-                &repo_path,
-                &format!("refs/heads/{default_branch}"),
-                &options.git,
-            )
-            .await
-            .ok();
             if flags_ok
                 && mirror.last_upstream_sha.as_deref() == Some(upstream_sha.as_str())
-                && local.as_deref() == Some(upstream_sha.as_str())
+                && repo.default_branch == default_branch
+                && single_branch_matches(&repo_path, &default_branch, &upstream_sha).await?
                 && local_tree_complete(hub, &repo, &repo_path, &upstream_sha).await?
             {
                 hub.db
@@ -693,15 +675,6 @@ async fn sync_mirror(
     // restrictive than the upstream. Flags are only ever raised, never lowered.
     if let Some(info) = &info {
         repo = protect_visibility(hub, repo, info, approved).await?;
-    }
-    // Fail closed when the upstream visibility is unknown and the local repo is
-    // public: a transient upstream error must not let a private upstream's data
-    // become world-readable.
-    if info.is_none() && !repo.private && !repo.gated {
-        return Err(HfError::Internal(anyhow::anyhow!(
-            "refusing to publish mirror {}: upstream visibility is unknown for a public repo",
-            mirror.id
-        )));
     }
     hub.db
         .set_mirror_state(mirror.id, "syncing")
@@ -920,19 +893,7 @@ async fn sync_mirror(
         if let Some(progress) = progress {
             progress.check_lease(hub).await?;
         }
-        // Final fail-closed visibility gate for every mirror (CLI and browser):
-        // re-read the upstream state pinned to the exact default-branch commit
-        // being published. Unknown/disabled visibility aborts before any object
-        // is imported or any public ref moves; a newly private/gated upstream
-        // makes the local repo private/gated first.
-        let final_info =
-            planner::pinned_repo_info(&client, kind, &upstream_id, &default_commit).await?;
-        repo = protect_visibility(hub, repo, &final_info, approved).await?;
-
-        let imports: Vec<(String, String)> = selected
-            .iter()
-            .map(|item| (item.staging.clone(), String::new()))
-            .collect();
+        let imports: Vec<String> = selected.iter().map(|item| item.staging.clone()).collect();
         import_selected_objects(&repo_path, staging.path(), &imports, &git_options)
             .await
             .map_err(mirror_error)?;
@@ -943,21 +904,18 @@ async fn sync_mirror(
             .iter()
             .map(|item| (item.name.clone(), item.sha.clone()))
             .collect();
+        // Ref-free import may take time. Check upstream visibility after it,
+        // pinned to the exact fetched commit, before opening any refs to readers.
+        let final_info =
+            planner::pinned_repo_info(&client, kind, &upstream_id, &default_commit).await?;
+        repo = protect_visibility(hub, repo, &final_info, approved).await?;
         if let Some(progress) = progress {
             progress.check_lease(hub).await?;
         }
         reservation
             .publish(hub, "mirror", &previous, async {
-                publish_selected_refs(
-                    &repo_path,
-                    &updates,
-                    &previous,
-                    &default_ref,
-                    &default_commit,
-                    &git_options,
-                )
-                .await
-                .map_err(mirror_error)
+                live.publish_mirror_refs(updates, previous.clone(), default_ref)
+                    .await
             })
             .await?;
         if repo.default_branch != default_branch {
@@ -1005,6 +963,23 @@ async fn sync_mirror(
     result
 }
 
+/// Skipping must not preserve stale branches/tags after a selection was
+/// narrowed or leave legacy internal refs from a previously interrupted sync.
+async fn single_branch_matches(path: &Path, branch: &str, sha: &str) -> Result<bool, HfError> {
+    let git = GitRepo::open(path)?;
+    let refs = git.snapshot_refs().await?;
+    let default_ref = format!("refs/heads/{branch}");
+    Ok(refs.get(&default_ref).is_some_and(|target| target == sha)
+        && !refs.keys().any(|name| {
+            name != &default_ref
+                && (name.starts_with("refs/heads/")
+                    || name.starts_with("refs/tags/")
+                    || name.starts_with(STAGING_PREFIX)
+                    || name.starts_with("refs/mirror-import/"))
+        })
+        && git.default_branch().await.is_ok_and(|name| name == branch))
+}
+
 async fn protect_visibility(
     hub: &Hub,
     mut repo: Repo,
@@ -1031,7 +1006,7 @@ type StagedPointer = (String, String, LfsPointer); // commit sha, repo-relative 
 async fn staged_pointers(git: &GitRepo, refs: &[MirrorRef]) -> Result<Vec<StagedPointer>, HfError> {
     let mut pointers = Vec::new();
     for item in refs {
-        let commit = git.resolve_rev(&item.sha).await?.commit;
+        let commit = git.resolve_rev(&item.staging).await?.commit;
         for (path, pointer) in git.lfs_pointers_at_commit(&commit).await? {
             pointers.push((commit.clone(), path, pointer));
         }
@@ -1875,8 +1850,10 @@ mod tests {
         blob: Vec<u8>,
         base: Mutex<String>,
         /// 0 = normal, 1 = pinned visibility disabled, 2 = pinned private,
-        /// 3 = pinned metadata failure, 4 = pinned metadata missing fields.
+        /// 3 = pinned metadata failure, 4 = pinned metadata missing fields,
+        /// 5 = pinned metadata for a different commit, 6 = pinned gated.
         mode: AtomicU8,
+        blob_served: std::sync::atomic::AtomicBool,
     }
 
     impl MockHub {
@@ -1921,7 +1898,7 @@ mod tests {
         }
         if path.starts_with("/api/models/") {
             let sha = state.sha.lock().expect("sha lock").clone();
-            if path.ends_with(&sha) {
+            if path.ends_with(&sha) && state.blob_served.load(Ordering::Relaxed) {
                 match state.mode.load(Ordering::Relaxed) {
                     1 => {
                         let body = serde_json::json!({
@@ -1950,6 +1927,16 @@ mod tests {
                         let body = serde_json::json!({"id": "acme/tiny", "sha": sha}).to_string();
                         return reply(200, body.into_bytes());
                     }
+                    5 => {
+                        let body = serde_json::json!({"sha": "0".repeat(40), "private": false, "gated": false}).to_string();
+                        return reply(200, body.into_bytes());
+                    }
+                    6 => {
+                        let body =
+                            serde_json::json!({"sha": sha, "private": false, "gated": "manual"})
+                                .to_string();
+                        return reply(200, body.into_bytes());
+                    }
                     _ => {}
                 }
             }
@@ -1964,6 +1951,7 @@ mod tests {
             return reply(200, body.into_bytes());
         }
         if path.starts_with("/blob/") {
+            state.blob_served.store(true, Ordering::Relaxed);
             return reply(200, state.blob.clone());
         }
         reply(404, Vec::new())
@@ -2012,6 +2000,7 @@ mod tests {
             blob: content.clone(),
             base: Mutex::new(String::new()),
             mode: AtomicU8::new(0),
+            blob_served: false.into(),
         });
         let addr = serve_mock(Arc::clone(&state)).await;
         let endpoint = format!("http://{addr}");
@@ -2188,6 +2177,18 @@ mod tests {
             next_pass.enqueued.is_empty(),
             "the sync advanced the schedule"
         );
+
+        // Simulate a previous broader selection and a legacy import. Even
+        // with the same default tip, the next narrow sync must prune both.
+        for stale in ["refs/tags/stale", "refs/mirror-import/legacy"] {
+            git(&local, &["update-ref", stale, &tip]);
+        }
+        let repair = sync_mirror_now(&hub, mirror.id, &options).await.unwrap();
+        assert!(!repair.skipped);
+        assert_eq!(
+            hub.open_git(&repo).unwrap().snapshot_refs().await.unwrap(),
+            BTreeMap::from([("refs/heads/main".into(), tip)]),
+        );
     }
 
     #[tokio::test]
@@ -2202,6 +2203,7 @@ mod tests {
             blob: content.clone(),
             base: Mutex::new(String::new()),
             mode: AtomicU8::new(0),
+            blob_served: false.into(),
         });
         let addr = serve_mock(Arc::clone(&state)).await;
         let endpoint = format!("http://{addr}");
@@ -2310,7 +2312,9 @@ mod tests {
             (1u8, false, false),
             (3, false, false),
             (4, false, false),
+            (5, false, false),
             (2, true, true),
+            (6, true, true),
         ] {
             let temp = tempfile::tempdir().expect("tempdir");
             let content = b"meltingface visibility gate object\n".to_vec();
@@ -2322,6 +2326,7 @@ mod tests {
                 blob: content,
                 base: Mutex::new(String::new()),
                 mode: AtomicU8::new(mode),
+                blob_served: false.into(),
             });
             let addr = serve_mock(Arc::clone(&state)).await;
             let endpoint = format!("http://{addr}");
@@ -2363,21 +2368,24 @@ mod tests {
             };
 
             let result = sync_mirror_now(&hub, mirror.id, &options).await;
+            assert!(
+                state.blob_served.load(Ordering::Relaxed),
+                "final gate must run after the transfer"
+            );
             let stored = hub
                 .db
                 .repo_by_id(&repo.id)
                 .await
                 .expect("repo lookup")
                 .expect("repo exists");
-            let refs = hub
-                .open_git(&stored)
-                .unwrap()
-                .snapshot_refs()
-                .await
-                .unwrap();
+            let live = hub.open_git(&stored).unwrap();
+            let refs = live.snapshot_refs().await.unwrap();
             if succeeds {
                 result.expect("private final visibility should publish");
-                assert!(stored.private, "mode {mode}: local repo must become private");
+                assert!(
+                    stored.private,
+                    "mode {mode}: local repo must become private"
+                );
                 assert_eq!(refs.get("refs/heads/main"), Some(&tip));
                 assert!(!refs
                     .keys()
@@ -2395,12 +2403,20 @@ mod tests {
                     refs.is_empty(),
                     "mode {mode}: nothing may publish on failed final check: {refs:?}"
                 );
+                live.lfs_pointers_at_commit(&tip)
+                    .await
+                    .expect("ref-free import precedes final visibility revalidation");
+                assert!(matches!(
+                    live.resolve_rev(&tip).await,
+                    Err(HfError::RevisionNotFound)
+                ));
                 assert!(
                     !hub.repo_path(&stored).join("FETCH_HEAD").exists(),
                     "mode {mode}: failed sync must not leave FETCH_HEAD"
                 );
             }
             assert_eq!(stored.private, private, "mode {mode}");
+            assert_eq!(stored.gated, mode == 6, "mode {mode}");
         }
     }
 }

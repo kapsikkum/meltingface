@@ -320,18 +320,18 @@ async fn rpc_error_paths_do_not_hang() {
     .expect("no hang");
     assert!(outcome.is_err(), "{outcome:?}");
 
-    // Gzip bodies are decoded: a v2 `ls-refs` request, compressed.
-    let request = b"0014command=ls-refs\n00010009peel\n0000".to_vec();
+    // Gzip bodies are decoded: an empty v0 negotiation request, compressed.
+    let request = b"0000";
     let mut compressed = Vec::new();
     let mut encoder = async_compression::tokio::write::GzipEncoder::new(&mut compressed);
-    encoder.write_all(&request).await.expect("encode");
+    encoder.write_all(request).await.expect("encode");
     encoder.shutdown().await.expect("finish");
     let process = service_rpc(
         &path,
         Service::UploadPack,
         std::io::Cursor::new(compressed),
         true,
-        Some("version=2".to_owned()),
+        Some("version=0".to_owned()),
         None,
     )
     .await
@@ -339,8 +339,8 @@ async fn rpc_error_paths_do_not_hang() {
     let meltingface_git::RpcProcess { mut stdout, exit } = process;
     let mut out = Vec::new();
     stdout.read_to_end(&mut out).await.expect("read");
-    exit.wait().await.expect("ls-refs ok");
-    assert_eq!(out, b"0000");
+    exit.wait().await.expect("empty negotiation succeeds");
+    assert!(out.is_empty());
 
     // A missing repository fails advertisement and carries git's message.
     let missing =
@@ -384,6 +384,12 @@ async fn internal_mirror_refs_are_not_advertised_or_fetchable() {
         &server_path,
         &["update-ref", "refs/mirror-staging/heads/x", &hidden],
     );
+    git(
+        &server_path,
+        &["update-ref", "refs/internal/snapshot", &hidden],
+    );
+    git(&server_path, &["update-ref", "refs/pr/1", &first]);
+    git(&server_path, &["update-ref", "refs/tags/fixture", &first]);
 
     let hooks = dir.path().join("hooks");
     std::fs::create_dir(&hooks).expect("hooks dir");
@@ -399,33 +405,34 @@ async fn internal_mirror_refs_are_not_advertised_or_fetchable() {
     let listing = git_async(dir.path(), vec!["ls-remote".into(), url.clone()]).await;
     assert!(listing.contains(&first), "{listing}");
     assert!(listing.contains("refs/heads/main"), "{listing}");
+    assert!(listing.contains("refs/pr/1"), "{listing}");
+    assert!(listing.contains("refs/tags/fixture"), "{listing}");
     assert!(!listing.contains("mirror-import"), "{listing}");
     assert!(!listing.contains("mirror-staging"), "{listing}");
+    assert!(!listing.contains("refs/internal/"), "{listing}");
 
     let probe = dir.path().join("probe");
     std::fs::create_dir(&probe).expect("probe dir");
     git(&probe, &["init", "-q"]);
-    let fetched_ref = Command::new("git")
-        .args(["fetch", "-q", &url, "refs/mirror-import/0"])
-        .current_dir(&probe)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("HOME", &probe)
-        .status()
+    for revision in ["refs/mirror-import/0", "refs/internal/snapshot", &hidden] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::process::Command::new("git")
+                .args(["fetch", "-q", &url, revision])
+                .current_dir(&probe)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("HOME", &probe)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("fetch must terminate")
         .expect("git fetch");
-    assert!(!fetched_ref.success(), "hidden ref must not be fetchable");
-    let fetched_sha = Command::new("git")
-        .args(["fetch", "-q", &url, &hidden])
-        .current_dir(&probe)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("HOME", &probe)
-        .status()
-        .expect("git fetch sha");
-    assert!(
-        !fetched_sha.success(),
-        "raw object want must not be allowed"
-    );
+        assert!(
+            !output.status.success(),
+            "hidden revision must not be fetchable"
+        );
+    }
 }

@@ -165,8 +165,8 @@ impl Hub {
             let git = self.open_git(&repo)?;
             let mut after = git.snapshot_refs().await?;
             if intent.kind == "import" {
-                if let Ok(head) = git.resolve_rev("HEAD").await {
-                    after.insert("HEAD".into(), head.commit);
+                if let Ok(head) = git.trusted_head_commit().await {
+                    after.insert("HEAD".into(), head);
                 }
             }
             let changed = diff_refs(&before, &after);
