@@ -34,6 +34,8 @@ pub struct Config {
     pub db_url: Option<String>,
     /// Whether self-service registration is enabled.
     pub allow_registration: bool,
+    /// Exact TCP peer addresses allowed to supply a single `X-Real-IP` on login.
+    pub trusted_login_proxies: Vec<IpAddr>,
     /// Upstream endpoints that mirrors may use.
     pub upstream_allowlist: Vec<String>,
     /// Optional token environment variable per exact configured endpoint URL.
@@ -83,6 +85,7 @@ impl Default for Config {
             secret_key_file: None,
             db_url: None,
             allow_registration: false,
+            trusted_login_proxies: Vec::new(),
             upstream_allowlist: DEFAULT_UPSTREAM_ALLOWLIST
                 .iter()
                 .map(|url| (*url).to_owned())
@@ -143,6 +146,7 @@ mod tests {
         assert_eq!(cfg.listen.to_string(), "127.0.0.1:8080");
         assert_eq!(cfg.data_dir, PathBuf::from("./data"));
         assert!(!cfg.allow_registration);
+        assert!(cfg.trusted_login_proxies.is_empty());
         assert_eq!(cfg.upstream_allowlist, vec!["https://huggingface.co"]);
         assert!(cfg.upstream_token_env.is_empty());
         assert_eq!(cfg.mirror_concurrency, 4);
@@ -177,6 +181,7 @@ listen = "0.0.0.0:9000"
 data_dir = "/srv/meltingface"
 public_url = "https://hf.example.com"
 allow_registration = true
+trusted_login_proxies = ["127.0.0.1", "::1"]
 mirror_concurrency = 16
 storage_reserve_bytes = 1073741824
 xet_reads_enabled = true
@@ -196,6 +201,13 @@ upstream_allowlist = ["https://huggingface.co", "https://hf.example.net"]
         assert_eq!(cfg.data_dir, PathBuf::from("/srv/meltingface"));
         assert_eq!(cfg.public_url.as_deref(), Some("https://hf.example.com"));
         assert!(cfg.allow_registration);
+        assert_eq!(
+            cfg.trusted_login_proxies,
+            [
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "::1".parse().unwrap()
+            ]
+        );
         assert_eq!(cfg.mirror_concurrency, 16);
         assert_eq!(cfg.storage_reserve_bytes, 1_073_741_824);
         assert!(cfg.xet_reads_enabled);

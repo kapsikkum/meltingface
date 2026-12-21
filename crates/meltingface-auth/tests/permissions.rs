@@ -1,14 +1,38 @@
 //! Permission matrix, credential handling, and password roundtrip tests.
 
 use meltingface_auth::{
-    authenticate, authorize, can_create_in, hash_password, hash_token, is_reserved,
-    verify_password, Action, Actor, AuthConfig, AuthDenied, Credentials, Scope,
+    authenticate, authenticate_with_credential, authorize, can_create_in, hash_password,
+    hash_token, is_reserved, verify_password, Action, Actor, AuthConfig, AuthDenied, Credentials,
+    Scope,
 };
 use meltingface_core::{RepoId, RepoType};
 use meltingface_db::{Db, NewRepo, OrgRole, Repo};
 
 fn bearer(token: &str) -> String {
     format!("Bearer {token}")
+}
+
+#[tokio::test]
+async fn write_credential_is_bound_to_the_verified_password_version() {
+    let (_dir, db) = test_db().await;
+    let original = hash_password("original").unwrap();
+    let user = db
+        .create_user("alice", None, Some(&original), true)
+        .await
+        .unwrap();
+    let header = format!("Basic {}", base64_encode("alice:original"));
+    let (actor, proof) =
+        authenticate_with_credential(&db, Some(&header), &AuthConfig::with_password_git_auth())
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(actor.is_admin());
+    db.set_user_admin(user.id, false).await.unwrap();
+    assert!(!proof.revalidate(&db).await.unwrap().is_admin());
+    db.set_user_password_hash(user.id, Some(&hash_password("replacement").unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(proof.revalidate(&db).await, Err(AuthDenied::Unauthorized));
 }
 
 fn id(value: &str) -> RepoId {

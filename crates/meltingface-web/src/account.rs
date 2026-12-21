@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use askama::Template;
@@ -23,14 +23,14 @@ const USER_ID: &str = "user_id";
 
 pub(crate) struct LoginLimits {
     attempts: Mutex<HashMap<IpAddr, (Instant, u8)>>,
-    workers: Semaphore,
+    workers: Arc<Semaphore>,
 }
 
 impl Default for LoginLimits {
     fn default() -> Self {
         Self {
             attempts: Mutex::default(),
-            workers: Semaphore::new(4),
+            workers: Arc::new(Semaphore::new(4)),
         }
     }
 }
@@ -120,6 +120,26 @@ struct LoginForm {
     password: String,
 }
 
+fn login_source(request: &Request, trusted_proxies: &[IpAddr]) -> IpAddr {
+    let Some(peer) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        return IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    };
+    let peer = peer.0.ip().to_canonical();
+    if !trusted_proxies.iter().any(|ip| ip.to_canonical() == peer) {
+        return peer;
+    }
+    let values = request.headers().get_all("x-real-ip");
+    let mut values = values.iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<IpAddr>().ok())
+            .map_or(peer, |ip| ip.to_canonical()),
+        _ => peer,
+    }
+}
+
 pub(crate) async fn login(
     state: &WebState,
     mut ctx: Context,
@@ -129,10 +149,7 @@ pub(crate) async fn login(
     if !ctx.actor.is_anonymous() {
         return Ok(Redirect::to("/").into_response());
     }
-    let addr = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |info| info.0.ip());
+    let addr = login_source(&request, &state.app.hub.cfg.trusted_login_proxies);
     let input = form::<LoginForm>(request).await?;
     ctx.csrf = session
         .get(CSRF_KEY)
@@ -149,10 +166,22 @@ pub(crate) async fn login(
     if !state.login.allow(addr) {
         return Err(limited());
     }
-    let _worker = state.login.workers.try_acquire().map_err(|_| limited())?;
-    let actor = password_actor(&state.app.hub.db, input.username.trim(), &input.password)
-        .await
-        .map_err(|e| WebError::from(e.into_hf_error()))?;
+    let worker = state
+        .login
+        .workers
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| limited())?;
+    let db = state.app.hub.db.clone();
+    // A disconnected HTTP client must not release the global permit while the
+    // blocking password verification is still running.
+    let actor = tokio::spawn(async move {
+        let _worker = worker;
+        password_actor(&db, input.username.trim(), &input.password).await
+    })
+    .await
+    .map_err(WebError::internal)?
+    .map_err(|e| WebError::from(e.into_hf_error()))?;
     let Some(id) = actor.and_then(|a| a.id()) else {
         let mut response = render(Login {
             ctx: ctx.titled("Sign in"),
@@ -531,4 +560,91 @@ pub(crate) async fn admin_users(state: &WebState, ctx: Context) -> Result<Respon
         ctx: ctx.titled("Admin: Users"),
         users,
     })
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+    use axum::body::Body;
+
+    fn source(peer: Option<&str>, real: &[&str], trusted: &[IpAddr]) -> IpAddr {
+        let mut request = Request::new(Body::empty());
+        if let Some(peer) = peer {
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        }
+        let headers = request.headers_mut();
+        headers.insert("forwarded", "for=192.0.2.99".parse().unwrap());
+        headers.insert("x-forwarded-for", "192.0.2.99".parse().unwrap());
+        for value in real {
+            headers.append("x-real-ip", value.parse().unwrap());
+        }
+        login_source(&request, trusted)
+    }
+
+    #[test]
+    fn only_an_exact_trusted_peer_can_supply_one_bare_client_ip() {
+        let proxy = "127.0.0.1".parse::<IpAddr>().unwrap();
+        let truth = "192.0.2.7".parse::<IpAddr>().unwrap();
+        let direct = "192.0.2.8".parse::<IpAddr>().unwrap();
+        let trusted = &[proxy];
+        assert_eq!(
+            source(Some("192.0.2.8:123"), &["192.0.2.7"], trusted),
+            direct
+        );
+        assert_eq!(source(Some("127.0.0.1:123"), &["192.0.2.7"], &[]), proxy);
+        assert_eq!(
+            source(Some("127.0.0.1:123"), &["192.0.2.7"], trusted),
+            truth
+        );
+        assert_eq!(
+            source(
+                Some("[::ffff:127.0.0.1]:123"),
+                &["::ffff:192.0.2.7"],
+                trusted
+            ),
+            truth
+        );
+        for bad in [
+            vec![],
+            vec!["192.0.2.7", "192.0.2.7"],
+            vec!["192.0.2.7,192.0.2.8"],
+            vec!["192.0.2.7:443"],
+        ] {
+            assert_eq!(source(Some("127.0.0.1:123"), &bad, trusted), proxy);
+        }
+        assert_eq!(
+            source(None, &["192.0.2.7"], trusted),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+    }
+
+    #[test]
+    fn rate_budget_follows_resolved_client_but_worker_cap_is_global() {
+        let limits = LoginLimits::default();
+        let trusted = &["127.0.0.1".parse().unwrap()];
+        for last in 1..=12 {
+            let direct = source(
+                Some("192.0.2.8:123"),
+                &[&format!("198.51.100.{last}")],
+                trusted,
+            );
+            assert!(limits.allow(direct));
+        }
+        assert!(!limits.allow(source(Some("192.0.2.8:456"), &["198.51.100.50"], trusted)));
+        let via_proxy = |ip| source(Some("127.0.0.1:123"), &[ip], trusted);
+        for _ in 0..12 {
+            assert!(limits.allow(via_proxy("198.51.100.5")));
+        }
+        assert!(!limits.allow(via_proxy("198.51.100.5")));
+        assert!(limits.allow(via_proxy("198.51.100.6")));
+        let permits: Vec<_> = (0..4)
+            .map(|_| limits.workers.try_acquire().unwrap())
+            .collect();
+        assert!(limits.allow(via_proxy("198.51.100.7")));
+        assert!(limits.workers.try_acquire().is_err());
+        drop(permits);
+        assert!(limits.workers.try_acquire().is_ok());
+    }
 }

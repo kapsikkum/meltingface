@@ -13,12 +13,20 @@ let
 
   # Command-line flags win over the file, so keep the authoritative copies here.
   configFile = tomlFormat.generate "meltingface-config.toml" (
-    lib.recursiveUpdate cfg.settings {
+    lib.recursiveUpdate (lib.recursiveUpdate nginxLoginDefaults cfg.settings) {
       listen = cfg.listen;
       data_dir = cfg.dataDir;
       public_url = cfg.publicUrl;
     }
   );
+
+  # For the shipped local vhost, trust only the exact loopback origin used by
+  # nginx. Non-loopback backends need an explicit trusted_login_proxies list.
+  nginxLoginDefaults = optionalAttrs cfg.nginx.enable {
+    trusted_login_proxies =
+      optional (lib.hasPrefix "127.0.0.1:" cfg.listen) "127.0.0.1"
+      ++ optional (lib.hasPrefix "[::1]:" cfg.listen) "::1";
+  };
 
   # systemd's StateDirectory= is relative to /var/lib; anywhere else needs a
   # tmpfiles rule instead.
@@ -47,7 +55,8 @@ let
       proxy_send_timeout 3600s;
       proxy_set_header Host $host;
       proxy_set_header X-Forwarded-Proto $scheme;
-      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For "";
     '';
   };
 

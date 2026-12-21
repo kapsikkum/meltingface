@@ -10,15 +10,14 @@ use std::sync::Arc;
 use axum::extract::FromRequestParts;
 use http::header;
 use http::request::Parts;
-use meltingface_auth::{authenticate, Actor};
+use meltingface_auth::{authenticate_with_credential, Actor, LiveCredential};
 use meltingface_core::HfError;
 
 use crate::error::ApiError;
 use crate::state::AppState;
 
 /// An authenticated (or explicitly anonymous) caller.
-#[derive(Debug, Clone)]
-pub struct AuthActor(pub Actor);
+pub struct AuthActor(pub Actor, pub Option<LiveCredential>);
 
 impl FromRequestParts<Arc<AppState>> for AuthActor {
     type Rejection = ApiError;
@@ -32,7 +31,7 @@ impl FromRequestParts<Arc<AppState>> for AuthActor {
         // into a 401. The router serves `/xet` on a dedicated route, so this is
         // a second line of defence rather than the primary path.
         if crate::xet::is_cas_path(parts.uri.path()) {
-            return Ok(AuthActor(Actor::anonymous()));
+            return Ok(AuthActor(Actor::anonymous(), None));
         }
         let header = match parts.headers.get(header::AUTHORIZATION) {
             None => None,
@@ -42,9 +41,9 @@ impl FromRequestParts<Arc<AppState>> for AuthActor {
                     .map_err(|_| ApiError::new(HfError::Unauthorized))?,
             ),
         };
-        match authenticate(&state.hub.db, header, &state.auth).await {
-            Ok(Some(actor)) => Ok(AuthActor(actor)),
-            Ok(None) => Ok(AuthActor(Actor::anonymous())),
+        match authenticate_with_credential(&state.hub.db, header, &state.auth).await {
+            Ok(Some((actor, credential))) => Ok(AuthActor(actor, Some(credential))),
+            Ok(None) => Ok(AuthActor(Actor::anonymous(), None)),
             Err(denied) => Err(ApiError::new(denied.into_hf_error())),
         }
     }

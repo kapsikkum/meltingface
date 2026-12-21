@@ -7,10 +7,11 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use meltingface_auth::{Actor, Scope};
+use meltingface_auth::{authenticate_with_credential, AuthConfig, LiveCredential};
 use meltingface_core::{Config, HfError, RepoId, RepoType};
 use meltingface_git::{RefExpect, Signature};
-use meltingface_service::{CommitHeader, CommitOp, CommitPlan, Hub};
+use meltingface_service::write_fence::WriteFence;
+use meltingface_service::{users, CommitHeader, CommitOp, CommitPlan, Hub};
 use meltingface_store::{LfsPointer, Oid};
 use sha2::{Digest, Sha256};
 
@@ -25,8 +26,20 @@ async fn test_hub() -> (tempfile::TempDir, Hub) {
     (dir, hub)
 }
 
-fn admin() -> Actor {
-    Actor::user(1, "alice", true, Scope::Full)
+async fn admin(hub: &Hub) -> LiveCredential {
+    hub.db.create_user("alice", None, None, true).await.unwrap();
+    let token = users::create_token(hub, "alice", "tests", "write")
+        .await
+        .unwrap();
+    authenticate_with_credential(
+        &hub.db,
+        Some(&format!("Bearer {token}")),
+        &AuthConfig::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .1
 }
 
 /// Store `bytes` in the shared blob store and return its oid.
@@ -76,6 +89,7 @@ fn claim_plan(oid: &Oid, size: u64) -> CommitPlan {
 #[tokio::test]
 async fn a_repository_cannot_claim_another_repository_blob() {
     let (_dir, hub) = test_hub().await;
+    let admin = admin(&hub).await;
     let private = hub
         .create_repo(
             None,
@@ -96,6 +110,8 @@ async fn a_repository_cannot_claim_another_repository_blob() {
         )
         .await
         .expect("attacker repo");
+    let private_fence = WriteFence::new(&hub.db, &private, Some(&admin)).unwrap();
+    let attacker_fence = WriteFence::new(&hub.db, &attacker, Some(&admin)).unwrap();
 
     let payload = b"private weights nobody else may claim";
     let oid = store_blob(&hub, payload).await;
@@ -107,10 +123,9 @@ async fn a_repository_cannot_claim_another_repository_blob() {
     // Repo B knows the oid and even the size: it must still be refused.
     let err = hub
         .apply_commit(
-            &attacker,
+            &attacker_fence,
             "main",
             &claim_plan(&oid, payload.len() as u64),
-            &admin(),
             false,
         )
         .await
@@ -122,10 +137,9 @@ async fn a_repository_cannot_claim_another_repository_blob() {
 
     // The owner may commit it; afterwards it references the blob durably.
     hub.apply_commit(
-        &private,
+        &private_fence,
         "main",
         &claim_plan(&oid, payload.len() as u64),
-        &admin(),
         false,
     )
     .await
@@ -141,10 +155,9 @@ async fn a_repository_cannot_claim_another_repository_blob() {
     assert!(!hub.blob_claimable(&attacker.id, &oid).await.expect("B"));
     let err = hub
         .apply_commit(
-            &attacker,
+            &attacker_fence,
             "main",
             &claim_plan(&oid, payload.len() as u64),
-            &admin(),
             false,
         )
         .await
@@ -292,8 +305,10 @@ async fn unknown_oids_are_still_rejected() {
         .await
         .expect("repo");
     let phantom = Oid::from_hex("a".repeat(64)).expect("oid");
+    let admin = admin(&hub).await;
+    let fence = WriteFence::new(&hub.db, &repo, Some(&admin)).unwrap();
     let err = hub
-        .apply_commit(&repo, "main", &claim_plan(&phantom, 1), &admin(), false)
+        .apply_commit(&fence, "main", &claim_plan(&phantom, 1), false)
         .await
         .expect_err("phantom blob");
     assert!(matches!(err, HfError::BadRequest(message) if message.contains("did not upload")));

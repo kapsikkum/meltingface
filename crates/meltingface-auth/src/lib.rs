@@ -15,8 +15,8 @@ mod token;
 
 pub use actor::{Action, Actor, Scope};
 pub use authenticate::{
-    authenticate, authenticate_bearer_without_touch, authenticate_required, password_actor,
-    AuthConfig,
+    authenticate, authenticate_bearer_without_touch, authenticate_required,
+    authenticate_with_credential, password_actor, AuthConfig, LiveCredential,
 };
 pub use authorized::{authorize, authorize_or_hf, can_create_in};
 pub use denied::{AuthDenied, AuthResult};

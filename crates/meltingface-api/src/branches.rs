@@ -16,13 +16,15 @@
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use meltingface_auth::{Action, Actor};
+use meltingface_auth::Action;
 use meltingface_core::{HfError, RepoId, RepoType, Revision};
 use meltingface_db::Repo;
+use meltingface_service::write_fence::WriteFence;
 use meltingface_service::{ensure_writable, validate_branch_name, validate_tag_name};
 use serde_json::{json, Value};
 use tokio::sync::OwnedMutexGuard;
 
+use crate::auth::AuthActor;
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -32,7 +34,7 @@ pub const MAX_REF_BODY: usize = 64 * 1024;
 /// `POST /api/{t}/{repo}/branch/{branch}`.
 pub async fn create_branch(
     state: &AppState,
-    actor: &Actor,
+    actor: &AuthActor,
     repo_type: RepoType,
     id: &RepoId,
     branch: &str,
@@ -46,7 +48,7 @@ pub async fn create_branch(
 
 async fn create_branch_inner(
     state: &AppState,
-    actor: &Actor,
+    actor: &AuthActor,
     repo_type: RepoType,
     id: &RepoId,
     branch: &str,
@@ -60,7 +62,7 @@ async fn create_branch_inner(
         .map_err(|_| ApiError::new(HfError::BadRequest("request body is too large".into())))?;
     let start = parse_starting_point(&bytes)?;
 
-    let (guard, repo) = lock_for_write(state, actor, repo_type, id, &repo).await?;
+    let (guard, repo, fence) = lock_for_write(state, actor, repo_type, id, &repo).await?;
     let start = start.unwrap_or_else(|| repo.default_branch.clone());
     let git = state.hub.open_git(&repo).map_err(ApiError::from)?;
     state
@@ -77,7 +79,7 @@ async fn create_branch_inner(
             &repo,
             &git,
             &resolved.commit,
-            git.create_branch(&branch, &resolved.commit),
+            git.create_branch_checked(&branch, &resolved.commit, fence.before_ref_update()),
         )
         .await
     })
@@ -90,7 +92,7 @@ async fn create_branch_inner(
 /// `DELETE /api/{t}/{repo}/branch/{branch}`.
 pub async fn delete_branch(
     state: &AppState,
-    actor: &Actor,
+    actor: &AuthActor,
     repo_type: RepoType,
     id: &RepoId,
     branch: &str,
@@ -103,14 +105,14 @@ pub async fn delete_branch(
 
 async fn delete_branch_inner(
     state: &AppState,
-    actor: &Actor,
+    actor: &AuthActor,
     repo_type: RepoType,
     id: &RepoId,
     branch: &str,
 ) -> Result<Response, ApiError> {
     let repo = load(state, actor, repo_type, id, Action::Write).await?;
     validate_branch_name(branch).map_err(ApiError::from)?;
-    let (guard, repo) = lock_for_write(state, actor, repo_type, id, &repo).await?;
+    let (guard, repo, fence) = lock_for_write(state, actor, repo_type, id, &repo).await?;
     let git = state.hub.open_git(&repo).map_err(ApiError::from)?;
     state
         .hub
@@ -120,7 +122,8 @@ async fn delete_branch_inner(
     let branch = branch.to_owned();
     tokio::spawn(async move {
         let _guard = guard;
-        git.delete_branch(&branch).await
+        git.delete_branch_checked(&branch, fence.before_ref_update())
+            .await
     })
     .await
     .map_err(|err| ApiError::from(HfError::Internal(err.into())))?
@@ -131,7 +134,7 @@ async fn delete_branch_inner(
 /// `POST /api/{t}/{repo}/tag/{rev}`.
 pub async fn create_tag(
     state: &AppState,
-    actor: &Actor,
+    actor: &AuthActor,
     repo_type: RepoType,
     id: &RepoId,
     revision: &Revision,
@@ -145,7 +148,7 @@ pub async fn create_tag(
 
 async fn create_tag_inner(
     state: &AppState,
-    actor: &Actor,
+    actor: &AuthActor,
     repo_type: RepoType,
     id: &RepoId,
     revision: &Revision,
@@ -159,7 +162,7 @@ async fn create_tag_inner(
     let (tag, _message) = parse_tag(&bytes)?;
     validate_tag_name(&tag).map_err(ApiError::from)?;
 
-    let (guard, repo) = lock_for_write(state, actor, repo_type, id, &repo).await?;
+    let (guard, repo, fence) = lock_for_write(state, actor, repo_type, id, &repo).await?;
     let git = state.hub.open_git(&repo).map_err(ApiError::from)?;
     state
         .hub
@@ -179,7 +182,7 @@ async fn create_tag_inner(
             &repo,
             &git,
             &resolved.commit,
-            git.create_tag(&tag, &resolved.commit),
+            git.create_tag_checked(&tag, &resolved.commit, fence.before_ref_update()),
         )
         .await
     })
@@ -192,7 +195,7 @@ async fn create_tag_inner(
 /// `DELETE /api/{t}/{repo}/tag/{tag}`.
 pub async fn delete_tag(
     state: &AppState,
-    actor: &Actor,
+    actor: &AuthActor,
     repo_type: RepoType,
     id: &RepoId,
     tag: &str,
@@ -205,14 +208,14 @@ pub async fn delete_tag(
 
 async fn delete_tag_inner(
     state: &AppState,
-    actor: &Actor,
+    actor: &AuthActor,
     repo_type: RepoType,
     id: &RepoId,
     tag: &str,
 ) -> Result<Response, ApiError> {
     let repo = load(state, actor, repo_type, id, Action::Write).await?;
     validate_tag_name(tag).map_err(ApiError::from)?;
-    let (guard, repo) = lock_for_write(state, actor, repo_type, id, &repo).await?;
+    let (guard, repo, fence) = lock_for_write(state, actor, repo_type, id, &repo).await?;
     let git = state.hub.open_git(&repo).map_err(ApiError::from)?;
     state
         .hub
@@ -222,7 +225,8 @@ async fn delete_tag_inner(
     let tag = tag.to_owned();
     tokio::spawn(async move {
         let _guard = guard;
-        git.delete_tag(&tag).await
+        git.delete_tag_checked(&tag, fence.before_ref_update())
+            .await
     })
     .await
     .map_err(|err| ApiError::from(HfError::Internal(err.into())))?
@@ -232,7 +236,7 @@ async fn delete_tag_inner(
 
 async fn load(
     state: &AppState,
-    actor: &Actor,
+    actor: &AuthActor,
     repo_type: RepoType,
     id: &RepoId,
     action: Action,
@@ -242,10 +246,10 @@ async fn load(
         .find_repo(repo_type, id)
         .await
         .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::new(HfError::repo_not_found(actor.is_anonymous())))?;
+        .ok_or_else(|| ApiError::new(HfError::repo_not_found(actor.0.is_anonymous())))?;
     state
         .hub
-        .authorize(actor, &repo, action)
+        .authorize(&actor.0, &repo, action)
         .await
         .map_err(ApiError::from)?;
     ensure_writable(&repo).map_err(ApiError::from)?;
@@ -254,21 +258,25 @@ async fn load(
 
 async fn lock_for_write(
     state: &AppState,
-    actor: &Actor,
+    actor: &AuthActor,
     repo_type: RepoType,
     id: &RepoId,
     previous: &Repo,
-) -> Result<(OwnedMutexGuard<()>, Repo), ApiError> {
+) -> Result<(OwnedMutexGuard<()>, Repo, WriteFence), ApiError> {
     // Permissions and quota namespace may change while the request body is
     // read or while waiting for another ref writer. Never act on a stale row.
     let guard = state.hub.lock_push(&previous.id).await;
-    let current = load(state, actor, repo_type, id, Action::Write).await?;
-    if current.id != previous.id {
-        return Err(ApiError::from(HfError::Conflict(
-            "Repository changed; retry".into(),
-        )));
+    let named = state
+        .hub
+        .find_repo(repo_type, id)
+        .await?
+        .ok_or_else(|| ApiError::from(HfError::RepoNotFound))?;
+    if named.id != previous.id {
+        return Err(HfError::Conflict("Repository changed; retry".into()).into());
     }
-    Ok((guard, current))
+    let fence = WriteFence::new(&state.hub.db, previous, actor.1.as_ref())?;
+    let (current, _) = fence.check().await?;
+    Ok((guard, current, fence))
 }
 
 /// Parse `{}` / `{"startingPoint": "<rev>"}`.

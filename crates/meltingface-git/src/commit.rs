@@ -248,6 +248,21 @@ impl CommitBuilder {
         ref_name: &str,
         expect: RefExpect,
     ) -> Result<CommitOutcome, HfError> {
+        self.commit_checked(author, committer, message, ref_name, expect, || Ok(()))
+            .await
+    }
+
+    /// Like [`Self::commit`], but recheck policy on the blocking Git worker
+    /// after writing the objects and before each attempt to publish a ref.
+    pub async fn commit_checked(
+        self,
+        author: Signature,
+        committer: Signature,
+        message: &str,
+        ref_name: &str,
+        expect: RefExpect,
+        before_publish: impl Fn() -> Result<(), HfError> + Send + 'static,
+    ) -> Result<CommitOutcome, HfError> {
         author.validate()?;
         committer.validate()?;
         if message.as_bytes().contains(&0) {
@@ -270,7 +285,8 @@ impl CommitBuilder {
             expect,
         };
         let repo = self.repo;
-        repo.with_repo(move |git| commit_sync(git, &req)).await
+        repo.with_repo(move |git| commit_sync(git, &req, &before_publish))
+            .await
     }
 }
 
@@ -339,7 +355,11 @@ fn gix_signature(sig: &Signature) -> gix::actor::Signature {
     }
 }
 
-fn commit_sync(repo: &gix::Repository, req: &CommitRequest) -> Result<CommitOutcome, HfError> {
+fn commit_sync(
+    repo: &gix::Repository,
+    req: &CommitRequest,
+    before_publish: &dyn Fn() -> Result<(), HfError>,
+) -> Result<CommitOutcome, HfError> {
     let full = req.ref_name.as_str();
     match &req.expect {
         RefExpect::MustNotExist => {
@@ -349,7 +369,7 @@ fn commit_sync(repo: &gix::Repository, req: &CommitRequest) -> Result<CommitOutc
                 )));
             }
             let parent = resolve_parent(repo, req.parent.as_deref())?;
-            build_and_update(repo, req, parent, Expect::Create)
+            build_and_update(repo, req, parent, Expect::Create, before_publish)
         }
         RefExpect::MustMatch(hex) => {
             let old = ObjectId::from_hex(hex.as_bytes())
@@ -363,7 +383,7 @@ fn commit_sync(repo: &gix::Repository, req: &CommitRequest) -> Result<CommitOutc
                 Some(rev) => resolve_parent(repo, Some(rev))?,
                 None => Some(old),
             };
-            build_and_update(repo, req, parent, Expect::Match(old))
+            build_and_update(repo, req, parent, Expect::Match(old), before_publish)
         }
         RefExpect::CurrentTip => {
             if req.parent.is_some() {
@@ -376,7 +396,7 @@ fn commit_sync(repo: &gix::Repository, req: &CommitRequest) -> Result<CommitOutc
                     Some(tip) => (Some(tip), Expect::Match(tip)),
                     None => (None, Expect::Create),
                 };
-                match build_and_update(repo, req, parent, expect) {
+                match build_and_update(repo, req, parent, expect, before_publish) {
                     Err(HfError::PreconditionFailed(_)) => continue,
                     other => return other,
                 }
@@ -406,6 +426,7 @@ fn build_and_update(
     req: &CommitRequest,
     parent: Option<ObjectId>,
     expect: Expect,
+    before_publish: &dyn Fn() -> Result<(), HfError>,
 ) -> Result<CommitOutcome, HfError> {
     let parent_tree = parent.map(|oid| tree_of(repo, oid)).transpose()?;
     let mut editor = TreeEditor::new(parent_tree);
@@ -461,6 +482,7 @@ fn build_and_update(
         extra_headers: Default::default(),
     };
     let commit_id = repo.write_object(commit).map_err(gix_error)?.detach();
+    before_publish()?;
     update_ref(
         repo,
         &req.ref_name,

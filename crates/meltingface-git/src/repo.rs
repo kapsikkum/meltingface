@@ -277,6 +277,16 @@ impl GitRepo {
     /// Fails with [`HfError::Conflict`] when the branch already exists and
     /// with [`HfError::RevisionNotFound`] when `start_sha` is not a commit.
     pub async fn create_branch(&self, name: &str, start_sha: &str) -> Result<(), HfError> {
+        self.create_branch_checked(name, start_sha, || Ok(())).await
+    }
+
+    /// Recheck write policy immediately before creating a branch.
+    pub async fn create_branch_checked(
+        &self,
+        name: &str,
+        start_sha: &str,
+        before_publish: impl FnOnce() -> Result<(), HfError> + Send + 'static,
+    ) -> Result<(), HfError> {
         let name = name.to_owned();
         let start = start_sha.to_owned();
         self.with_repo(move |repo| {
@@ -289,6 +299,7 @@ impl GitRepo {
                 return Err(HfError::Conflict(format!("branch {name} already exists")));
             }
             let signature = crate::Signature::now(SERVER_NAME, SERVER_EMAIL);
+            before_publish()?;
             refs::update_ref(
                 repo,
                 &full,
@@ -304,11 +315,21 @@ impl GitRepo {
 
     /// Delete `refs/heads/<name>`.
     pub async fn delete_branch(&self, name: &str) -> Result<(), HfError> {
+        self.delete_branch_checked(name, || Ok(())).await
+    }
+
+    /// Recheck write policy immediately before deleting a branch.
+    pub async fn delete_branch_checked(
+        &self,
+        name: &str,
+        before_publish: impl FnOnce() -> Result<(), HfError> + Send + 'static,
+    ) -> Result<(), HfError> {
         let name = name.to_owned();
         self.with_repo(move |repo| {
             validate_short_name(&name).map_err(|_| HfError::EntryNotFound)?;
             let full = format!("refs/heads/{name}");
             let signature = crate::Signature::now(SERVER_NAME, SERVER_EMAIL);
+            before_publish()?;
             refs::delete_ref(repo, &full, &signature)
         })
         .await
@@ -316,6 +337,16 @@ impl GitRepo {
 
     /// Create a lightweight tag `refs/tags/<name>` at `sha`.
     pub async fn create_tag(&self, name: &str, sha: &str) -> Result<(), HfError> {
+        self.create_tag_checked(name, sha, || Ok(())).await
+    }
+
+    /// Recheck write policy immediately before creating a tag.
+    pub async fn create_tag_checked(
+        &self,
+        name: &str,
+        sha: &str,
+        before_publish: impl FnOnce() -> Result<(), HfError> + Send + 'static,
+    ) -> Result<(), HfError> {
         let name = name.to_owned();
         let sha = sha.to_owned();
         self.with_repo(move |repo| {
@@ -328,6 +359,7 @@ impl GitRepo {
                 return Err(HfError::Conflict(format!("tag {name} already exists")));
             }
             let signature = crate::Signature::now(SERVER_NAME, SERVER_EMAIL);
+            before_publish()?;
             refs::update_ref(
                 repo,
                 &full,
@@ -343,11 +375,21 @@ impl GitRepo {
 
     /// Delete `refs/tags/<name>`.
     pub async fn delete_tag(&self, name: &str) -> Result<(), HfError> {
+        self.delete_tag_checked(name, || Ok(())).await
+    }
+
+    /// Recheck write policy immediately before deleting a tag.
+    pub async fn delete_tag_checked(
+        &self,
+        name: &str,
+        before_publish: impl FnOnce() -> Result<(), HfError> + Send + 'static,
+    ) -> Result<(), HfError> {
         let name = name.to_owned();
         self.with_repo(move |repo| {
             validate_short_name(&name).map_err(|_| HfError::EntryNotFound)?;
             let full = format!("refs/tags/{name}");
             let signature = crate::Signature::now(SERVER_NAME, SERVER_EMAIL);
+            before_publish()?;
             refs::delete_ref(repo, &full, &signature)
         })
         .await

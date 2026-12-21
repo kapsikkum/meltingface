@@ -37,6 +37,52 @@ pub async fn authenticate(
     header: Option<&str>,
     config: &AuthConfig,
 ) -> Result<Option<Actor>, AuthDenied> {
+    Ok(authenticate_with_credential(db, header, config)
+        .await?
+        .map(|(actor, _)| actor))
+}
+
+/// Proof of the exact credential originally verified for an HTTP request.
+/// Only retained in server memory, never logged or sent to Git.
+#[derive(Clone)]
+pub struct LiveCredential {
+    user_id: i64,
+    proof: CredentialProof,
+}
+
+#[derive(Clone)]
+enum CredentialProof {
+    Token { id: i64, hash: String },
+    PasswordHash(String),
+}
+
+impl LiveCredential {
+    /// Read live credentials and account attributes without touching last-used time.
+    pub async fn revalidate(&self, db: &Db) -> Result<Actor, AuthDenied> {
+        match &self.proof {
+            CredentialProof::Token { id, hash } => db
+                .token_with_user_by_hash(hash)
+                .await
+                .map_err(|err| internal(err, "token revalidation"))?
+                .filter(|found| found.token.id == *id && found.user.id == self.user_id)
+                .map(actor_from_token)
+                .ok_or(AuthDenied::Unauthorized),
+            CredentialProof::PasswordHash(hash) => db
+                .user_by_id(self.user_id)
+                .await
+                .map_err(|err| internal(err, "password revalidation"))?
+                .filter(|user| user.is_active() && user.password_hash.as_ref() == Some(hash))
+                .map(actor_from_password)
+                .ok_or(AuthDenied::Unauthorized),
+        }
+    }
+}
+
+pub async fn authenticate_with_credential(
+    db: &Db,
+    header: Option<&str>,
+    config: &AuthConfig,
+) -> Result<Option<(Actor, LiveCredential)>, AuthDenied> {
     let Some(header) = header else {
         return Ok(None);
     };
@@ -67,8 +113,14 @@ pub async fn authenticate(
                 }
             }
             if config.allow_password_git_auth && !username.is_empty() && !password.is_empty() {
-                if let Some(actor) = password_actor(db, &username, &password).await? {
-                    return Ok(Some(actor));
+                if let Some(user) = verified_password_user(db, &username, &password).await? {
+                    let credential = LiveCredential {
+                        user_id: user.id,
+                        proof: CredentialProof::PasswordHash(
+                            user.password_hash.clone().ok_or(AuthDenied::Unauthorized)?,
+                        ),
+                    };
+                    return Ok(Some((actor_from_password(user), credential)));
                 }
             }
             Err(AuthDenied::Unauthorized)
@@ -105,7 +157,10 @@ pub async fn authenticate_bearer_without_touch(
 }
 
 /// Resolve a plaintext token to an actor, refreshing `last_used_at`.
-async fn token_actor(db: &Db, plaintext: &str) -> Result<Option<Actor>, AuthDenied> {
+async fn token_actor(
+    db: &Db,
+    plaintext: &str,
+) -> Result<Option<(Actor, LiveCredential)>, AuthDenied> {
     let hash = hash_token(plaintext);
     let found = db
         .token_with_user_by_hash(&hash)
@@ -121,7 +176,14 @@ async fn token_actor(db: &Db, plaintext: &str) -> Result<Option<Actor>, AuthDeni
         tracing::debug!(error = %err, "could not refresh token last_used_at");
     }
 
-    Ok(Some(actor_from_token(found)))
+    let credential = LiveCredential {
+        user_id: found.user.id,
+        proof: CredentialProof::Token {
+            id: found.token.id,
+            hash,
+        },
+    };
+    Ok(Some((actor_from_token(found), credential)))
 }
 
 fn actor_from_token(found: TokenWithUser) -> Actor {
@@ -140,6 +202,16 @@ pub async fn password_actor(
     username: &str,
     password: &str,
 ) -> Result<Option<Actor>, AuthDenied> {
+    Ok(verified_password_user(db, username, password)
+        .await?
+        .map(actor_from_password))
+}
+
+async fn verified_password_user(
+    db: &Db,
+    username: &str,
+    password: &str,
+) -> Result<Option<User>, AuthDenied> {
     let user: Option<User> = db
         .user_by_name(username)
         .await
@@ -163,17 +235,12 @@ pub async fn password_actor(
     })
     .await
     .unwrap_or(false);
-    let Some(user) = known.filter(|_| verified) else {
-        return Ok(None);
-    };
+    Ok(known.filter(|_| verified))
+}
 
+fn actor_from_password(user: User) -> Actor {
     // Password logins are session-equivalent: no scope cap.
-    Ok(Some(Actor::user(
-        user.id,
-        user.username,
-        user.is_admin,
-        Scope::Full,
-    )))
+    Actor::user(user.id, user.username, user.is_admin, Scope::Full)
 }
 
 fn dummy_hash() -> &'static str {

@@ -148,11 +148,26 @@ multi-gigabyte model transfers:
 - `proxy_read_timeout 3600s` / `proxy_send_timeout 3600s`.
 - A separate `/xet/` location with the same long timeouts (Xet transfers are
   long-lived; at least 600 s is required).
-- `Host`, `X-Forwarded-Proto`, `X-Forwarded-For` are passed through; `publicUrl`
-  still decides the URLs the server hands out.
+- The proxy sets `Host` and `X-Forwarded-Proto`; `publicUrl` still decides the
+  URLs the server hands out.
+- The vhost overwrites `X-Real-IP` with nginx's `$remote_addr` and strips
+  `X-Forwarded-For`. Browser login uses the TCP peer unless it exactly matches
+  an address in the TOML `trusted_login_proxies` list. From a trusted peer it
+  accepts only one `X-Real-IP` containing one bare IP address. `Forwarded` and
+  `X-Forwarded-For` never affect this limit. The process-wide limit of four
+  concurrent password checks applies regardless of client address.
 
 If nginx sits on another host, replicate these settings manually; anything that
 buffers or times out early breaks large downloads and Xet reconstruction.
+Set `trusted_login_proxies` to the exact source addresses that connect to
+`melt`, for example `trusted_login_proxies = ["192.0.2.10"]`, and have each
+proxy overwrite `X-Real-IP`. The list is empty by default. The shipped NixOS
+vhost configures the matching loopback address for a loopback listener; use
+`services.meltingface.settings.trusted_login_proxies` to override it or to
+configure a non-loopback listener. Do not trust addresses shared with untrusted
+clients (including local users on a loopback-trusted host). Limit backend
+access to the proxy where possible, and do not configure nginx to accept
+client-supplied real-IP headers from untrusted peers.
 
 nginx terminates TLS; `melt` does not need access to the certificates.
 
