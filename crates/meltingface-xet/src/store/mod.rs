@@ -97,6 +97,9 @@ async fn install_atomic(
     .map_err(io::Error::other)??;
     let mut file = tokio::fs::File::from_std(file);
     file.write_all(bytes).await?;
+    // Tokio's sync_all drains pending writes but does not return their errors.
+    // A failed final write must not publish a short xorb, shard or manifest.
+    file.flush().await?;
     file.sync_all().await?;
     drop(file);
 
