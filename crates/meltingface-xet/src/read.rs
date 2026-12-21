@@ -15,7 +15,7 @@ use crate::{MerkleHash, XetError, XorbStore};
 
 const VERSION: u8 = 1;
 pub(crate) const MAX_SEGMENTS: usize = 8192;
-const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Segment {
@@ -233,7 +233,7 @@ impl ReadManifest {
 }
 
 impl XorbStore {
-    fn manifest_path(&self, oid: &Oid) -> PathBuf {
+    pub fn manifest_path(&self, oid: &Oid) -> PathBuf {
         let (ab, cd) = fanout(oid.as_str());
         self.xet_root()
             .join("read-v1")

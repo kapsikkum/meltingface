@@ -23,6 +23,7 @@ pub mod resolve;
 pub mod route;
 pub mod state;
 pub mod tree;
+mod upload;
 pub mod util;
 pub mod whoami;
 pub mod xet;

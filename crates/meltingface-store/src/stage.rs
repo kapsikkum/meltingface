@@ -22,22 +22,31 @@ pub(crate) async fn stage(
     let mut file = File::from_std(file);
     let mut hasher = Sha256::new();
     let mut size = 0_u64;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        size = size
-            .checked_add(chunk.len() as u64)
-            .ok_or_else(|| std::io::Error::other("blob size overflow"))?;
-        if let Some((_, limit)) = &expected {
-            if size > *limit {
-                return Err(StoreError::SizeMismatch {
-                    expected: *limit,
-                    actual: size,
-                });
+    let streamed = async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            size = size
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| std::io::Error::other("blob size overflow"))?;
+            if let Some((_, limit)) = &expected {
+                if size > *limit {
+                    return Err(StoreError::SizeMismatch {
+                        expected: *limit,
+                        actual: size,
+                    });
+                }
             }
+            hasher.update(&chunk);
+            file.write_all(&chunk).await?;
         }
-        hasher.update(&chunk);
-        file.write_all(&chunk).await?;
+        Ok::<(), StoreError>(())
     }
+    .await;
+    // Tokio can finish a write on its blocking pool after write_all returns.
+    // Drain it even on an input error, while the caller still holds its lease.
+    let flushed = file.flush().await;
+    streamed?;
+    flushed?;
     let actual = Oid::from_hex(hex::encode(hasher.finalize()))?;
     if let Some((oid, expected_size)) = expected {
         if size != expected_size {

@@ -27,12 +27,12 @@
 //! * the grant route must answer `404` and not `501`, because only `404` maps to
 //!   `Unavailable` in the client and makes it take the direct path
 //!   (`xet:xet_client/src/cas_client/remote_client.rs:521-524`);
-//! * a `5xx` is retried five times, so client-caused rejections must be `400`,
-//!   `401`, `403` or `413` (`retry_wrapper.rs:583-591`).
+//! * a `5xx`, `408`, or `429` is retryable in hf_xet 1.8.2. Validation and
+//!   body-deadline failures therefore use non-retryable client errors.
 
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body};
+use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use http::header::{self, HeaderName, HeaderValue};
@@ -43,14 +43,17 @@ use meltingface_db::{now, Repo};
 use meltingface_service::db_error;
 use meltingface_service::quota::{quota_objects, RESERVATION_TTL};
 use meltingface_service::xet::valid_repo_id;
-use meltingface_store::ByteStream;
+use meltingface_store::{LocalWriteTarget, StoreError};
 use meltingface_xet::format::shard::shard_hash;
 use meltingface_xet::ingest::prepare_shard;
+use meltingface_xet::read::MAX_MANIFEST_BYTES;
 use meltingface_xet::{max_stored_xorb_bytes, MerkleHash, XetError, XetTokenClaims, XetTokens};
 use serde_json::json;
+use tokio::time::Instant;
 
 use crate::error::{json_error, method_not_allowed, ApiError, X_ERROR_CODE};
 use crate::state::AppState;
+use crate::upload::{bounded_stream, worker, BODY_IDLE_TIMEOUT, SLOT_WAIT};
 
 /// Lifetime of a minted CAS token, in seconds.
 ///
@@ -61,9 +64,6 @@ pub const TOKEN_TTL_SECS: u64 = 2 * 60 * 60;
 
 /// Reserved CAS path prefix.
 pub const CAS_PATH: &str = "/xet";
-
-/// Maximum silence between xorb body chunks.
-const XORB_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Maximum total time an xorb body may take to arrive.
 const XORB_BODY_DEADLINE: Duration = Duration::from_secs(15 * 60);
@@ -403,10 +403,6 @@ async fn xorb_upload(
         Ok(context) => context,
         Err(response) => return response,
     };
-    let store = match xet.repo_store(&repo.id).await {
-        Ok(store) => store,
-        Err(err) => return hf_error_response(err),
-    };
     let Ok(hash) = MerkleHash::from_hex(hash) else {
         return xet_error_response(&XetError::BadXorb(
             "the URL hash is not 64 hex characters".to_owned(),
@@ -419,25 +415,54 @@ async fn xorb_upload(
         });
     }
 
-    // Waiting for a slot (rather than rejecting) is what the adaptive client
-    // pool expects; the cap keeps memory bounded at `concurrency * max_xorb`.
-    let _slot = xet.xorb_slot().await;
+    let store = match xet.repo_store_view(&repo.id) {
+        Ok(store) => store,
+        Err(err) => return hf_error_response(err),
+    };
+    match store.xorbs().exists(&hash).await {
+        Ok(true) => return json_response(StatusCode::OK, &json!({ "was_inserted": false })),
+        Ok(false) => {}
+        Err(err) => return xet_error_response(&err),
+    }
+    let Ok(Some(slot)) = tokio::time::timeout(SLOT_WAIT, xet.xorb_slot()).await else {
+        return cas_busy();
+    };
+    if let Err(response) = ingest_context(state, headers, repo_uuid).await {
+        return response;
+    }
+    match store.xorbs().exists(&hash).await {
+        Ok(true) => return json_response(StatusCode::OK, &json!({ "was_inserted": false })),
+        Ok(false) => {}
+        Err(err) => return xet_error_response(&err),
+    }
     // Reserve before reading the stream. Content-Length is untrusted, so always
     // reserve for the configured maximum body plus the worst-case rebuilt footer.
-    let _storage = match state
+    let storage = match state
         .hub
         .upload_storage
-        .reserve(max_stored_xorb_bytes(xet.limits().max_xorb_bytes))
+        .reserve(vec![(
+            LocalWriteTarget {
+                staging: store.tmp_dir(),
+                destination: Some(store.xorbs().path(&hash)),
+            },
+            max_stored_xorb_bytes(xet.limits().max_xorb_bytes),
+        )])
         .await
     {
         Ok(storage) => storage,
         Err(err) => return hf_error_response(err),
     };
-    let stream = timed_xorb_stream(body);
-    match tokio::time::timeout(
-        XORB_BODY_DEADLINE,
-        store.xorbs().put_footerless_stream(&hash, stream),
-    )
+    match worker(move |cancel| async move {
+        let (_slot, _storage) = (slot, storage);
+        let stream = bounded_stream(
+            body.into_data_stream()
+                .map(|item| item.map_err(std::io::Error::other)),
+            cancel,
+            Instant::now() + XORB_BODY_DEADLINE,
+            Some(BODY_IDLE_TIMEOUT),
+        );
+        store.xorbs().put_footerless_stream(&hash, stream).await
+    })
     .await
     {
         Ok(Ok(was_inserted)) => {
@@ -445,27 +470,19 @@ async fn xorb_upload(
             json_response(StatusCode::OK, &json!({ "was_inserted": was_inserted }))
         }
         Ok(Err(err)) => xet_error_response(&err),
-        Err(_) => xet_error_response(&XetError::BadXorb("xorb upload body timed out".to_owned())),
+        Err(err) => hf_error_response(HfError::Internal(err.into())),
     }
 }
 
-/// Wrap an xorb request body with an idle deadline.
-fn timed_xorb_stream(body: Body) -> ByteStream {
-    let stream = Box::pin(body.into_data_stream());
-    Box::pin(futures::stream::unfold(stream, |mut stream| async move {
-        match tokio::time::timeout(XORB_IDLE_TIMEOUT, stream.next()).await {
-            Ok(Some(Ok(bytes))) => Some((Ok(bytes), stream)),
-            Ok(Some(Err(err))) => Some((Err(std::io::Error::other(err)), stream)),
-            Ok(None) => None,
-            Err(_) => Some((
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "xorb upload body idle timeout",
-                )),
-                stream,
-            )),
-        }
-    }))
+fn cas_busy() -> Response {
+    let mut response = json_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Xet upload capacity is busy",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    response
 }
 
 /// `HEAD {casUrl}/v1/xorbs/{prefix}/{hash}`: does this repo already hold it?
@@ -483,7 +500,7 @@ async fn xorb_head(
         Ok(context) => context,
         Err(response) => return response,
     };
-    let store = match xet.repo_store(&repo.id).await {
+    let store = match xet.repo_store_view(&repo.id) {
         Ok(store) => store,
         Err(err) => return hf_error_response(err),
     };
@@ -517,7 +534,7 @@ async fn shard_upload(
         Ok(context) => context,
         Err(response) => return response,
     };
-    let store = match xet.repo_store(&repo.id).await {
+    let store = match xet.repo_store_view(&repo.id) {
         Ok(store) => store,
         Err(err) => return hf_error_response(err),
     };
@@ -529,43 +546,92 @@ async fn shard_upload(
         });
     }
 
-    let _slot = xet.shard_slot().await;
-    let limit = usize::try_from(max).unwrap_or(usize::MAX);
-    let bytes = match tokio::time::timeout(SHARD_BODY_DEADLINE, to_bytes(body, limit)).await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) => {
-            return xet_error_response(&XetError::ShardTooLarge {
-                size: max.saturating_add(1),
-                max,
-            });
-        }
-        Err(_) => {
-            return xet_error_response(&XetError::BadShard("Shard upload timed out".into()));
-        }
+    let Ok(Some(slot)) = tokio::time::timeout(SLOT_WAIT, xet.shard_slot()).await else {
+        return cas_busy();
     };
-    if bytes.len() as u64 > max {
-        return xet_error_response(&XetError::ShardTooLarge {
-            size: bytes.len() as u64,
-            max,
-        });
+    let mut bytes = Vec::new();
+    {
+        // The shard metadata is bounded in memory. No local files are touched
+        // until the plan reveals the exact targets and reconstruction sizes.
+        let mut stream = bounded_stream(
+            body.into_data_stream()
+                .map(|item| item.map_err(std::io::Error::other)),
+            tokio_util::sync::CancellationToken::new(),
+            Instant::now() + SHARD_BODY_DEADLINE,
+            Some(BODY_IDLE_TIMEOUT),
+        );
+        while let Some(item) = stream.next().await {
+            let chunk = match item {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    return xet_error_response(&XetError::BadShard(format!(
+                        "could not read shard body: {err}"
+                    )))
+                }
+            };
+            if chunk.len() as u64 > max - bytes.len() as u64 {
+                return xet_error_response(&XetError::ShardTooLarge {
+                    size: max.saturating_add(1),
+                    max,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
     }
+    if let Err(response) = ingest_context(state, headers, repo_uuid).await {
+        return response;
+    }
+    let hub = state.hub.clone();
+    match worker(move |cancel| async move {
+        let _slot = slot;
+        finish_shard(&hub, &repo, store, bytes, cancel).await
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(err) => hf_error_response(HfError::Internal(err.into())),
+    }
+}
 
+async fn finish_shard(
+    hub: &meltingface_service::Hub,
+    repo: &Repo,
+    store: meltingface_service::xet::RepoXetStore,
+    bytes: Vec<u8>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Response {
     let hash = shard_hash(&bytes);
     let tmp = store.tmp_dir();
-    // Reconstruction reads xorbs from *this repository's* store only, so a
-    // shard cannot name chunks another repository uploaded.
-    let prepared = match prepare_shard(&bytes, store.xorbs()).await {
-        Ok(prepared) => prepared,
-        Err(err) => return xet_error_response(&err),
-    };
-    // Reserve the raw shard file plus the full planned reconstruction total.
-    // This also covers local staging when the configured LFS store is S3.
-    let _storage = match state
-        .hub
-        .upload_storage
-        .reserve((bytes.len() as u64).saturating_add(prepared.total_bytes()))
+    let prepared = match cancel
+        .run_until_cancelled(prepare_shard(&bytes, store.xorbs()))
         .await
     {
+        None => return xet_error_response(&XetError::BadShard("shard upload canceled".into())),
+        Some(Ok(prepared)) => prepared,
+        Some(Err(err)) => return xet_error_response(&err),
+    };
+    if prepared.is_empty() {
+        return json_response(
+            StatusCode::OK,
+            &json!({ "result": 1, "shard_hash": hash.hex() }),
+        );
+    }
+    let mut targets = vec![(
+        LocalWriteTarget {
+            staging: tmp.clone(),
+            destination: Some(store.shards().path(&hash)),
+        },
+        bytes.len() as u64,
+    )];
+    for (oid, size) in prepared.objects() {
+        let Some(target) = hub.store.local_write_target(oid) else {
+            return hf_error_response(HfError::Internal(anyhow::anyhow!(
+                "LFS upload storage layout is unavailable"
+            )));
+        };
+        targets.push((target, size));
+    }
+    let storage = match hub.upload_storage.reserve(targets).await {
         Ok(storage) => storage,
         Err(err) => return hf_error_response(err),
     };
@@ -573,48 +639,81 @@ async fn shard_upload(
         Ok(objects) => objects,
         Err(err) => return hf_error_response(err),
     };
-    let reservation = match state.hub.reserve_lfs(&repo.id, objects, false).await {
+    let reservation = match hub.reserve_lfs(&repo.id, objects, false).await {
         Ok(reservation) => reservation,
         Err(err) => return hf_error_response(err),
     };
-    let ingested = match tokio::time::timeout(
-        RESERVATION_TTL,
-        prepared.ingest(state.hub.store.as_ref(), &tmp),
-    )
-    .await
-    {
-        Ok(Ok(ingested)) => ingested,
-        Ok(Err(err)) => {
-            reservation.release().await;
-            return xet_error_response(&err);
+    let deadline = Instant::now() + RESERVATION_TTL.saturating_sub(Duration::from_secs(60 * 60));
+    let stopped = || {
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            Err(XetError::BadShard(
+                "shard reconstruction canceled or timed out".into(),
+            ))
+        } else {
+            Ok(())
         }
-        Err(_) => {
+    };
+    let ingested = match prepared
+        .ingest_with_input(
+            hub.store.as_ref(),
+            &tmp,
+            |input| bounded_stream(input, cancel.clone(), deadline, None),
+            stopped,
+        )
+        .await
+    {
+        Ok(prepared) => prepared,
+        Err(XetError::Store(StoreError::Io(err)))
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+            ) && stopped().is_err() =>
+        {
             reservation.release().await;
             return xet_error_response(&XetError::BadShard(
-                "Shard reconstruction timed out".into(),
+                "shard reconstruction canceled or timed out".into(),
             ));
+        }
+        Err(err) => {
+            reservation.release().await;
+            return xet_error_response(&err);
         }
     };
     if let Err(err) = reservation.finish_upload().await {
         return hf_error_response(err);
     }
+    drop(storage);
 
     // Record the blob inventory plus a *repo-scoped* upload grant for every
     // reconstructed oid. `repo_lfs_refs` stays untouched: the commit that
     // references these oids does that, so a shard never makes an object
     // downloadable or claimable on its own.
-    let mut reconstructed = 0u64;
     for file in &ingested {
+        if cancel.is_cancelled() {
+            break;
+        }
         if let Some(manifest) = &file.read_manifest {
             // The verified receipt is additive. A disk error here must leave
             // ordinary HTTP reads and the existing upload path working.
+            let target = LocalWriteTarget {
+                staging: tmp.clone(),
+                destination: Some(store.xorbs().manifest_path(&file.sha256)),
+            };
+            let Ok(_manifest_storage) = hub
+                .upload_storage
+                .reserve(vec![(target, MAX_MANIFEST_BYTES)])
+                .await
+            else {
+                tracing::debug!(repo = %repo.id, oid = %file.sha256, "no reservation for Xet read manifest; using HTTP fallback");
+                continue;
+            };
             if let Err(err) = store.xorbs().record_manifest(manifest).await {
                 tracing::warn!(repo = %repo.id, oid = %file.sha256, error = %err,
                     "cannot record Xet read manifest; using HTTP fallback");
             }
         }
-        reconstructed += file.size;
     }
+    let reconstructed: u64 = ingested.iter().map(|file| file.size).sum();
     tracing::debug!(
         shard = %hash,
         files = ingested.len(),
@@ -668,6 +767,10 @@ async fn ingest_context<'a>(
 /// Map a [`XetError`] onto the CAS response: the exact status, a JSON body, and
 /// the Hub `X-Error-Code` so a client can tell rejections apart.
 fn xet_error_response(err: &XetError) -> Response {
+    if matches!(err, XetError::Io(err) | XetError::Store(StoreError::Io(err)) if err.kind() == std::io::ErrorKind::StorageFull)
+    {
+        return hf_error_response(HfError::InsufficientStorage);
+    }
     tracing::warn!(code = err.error_code(), message = %err.message(), "Xet request rejected");
     if err.status_code() >= 500 {
         tracing::error!(error = %err, "xet ingest failure");

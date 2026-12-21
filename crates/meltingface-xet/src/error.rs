@@ -206,8 +206,6 @@ impl XetError {
             Self::Store(StoreError::HashMismatch { .. })
             | Self::Store(StoreError::SizeMismatch { .. })
             | Self::Store(StoreError::RangeNotSatisfiable { .. }) => 400,
-            Self::Io(err) if err.kind() == std::io::ErrorKind::TimedOut => 400,
-
             Self::Store(_) | Self::Io(_) | Self::BadSigningKey(_) | Self::BadTokenPayload(_) => 500,
         }
     }

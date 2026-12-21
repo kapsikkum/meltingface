@@ -40,7 +40,7 @@ mod testutil;
 
 pub use bandwidth::TokenBucket;
 pub use client::UpstreamClient;
-pub use disk::{check_free_space, free_space, total_space};
+pub use disk::{allocation_space, check_free_space, free_space, total_space};
 pub use download::{
     download_to_store, hash_file, DownloadReport, DownloadSource, Downloader, ProgressFn,
     RetryPolicy,

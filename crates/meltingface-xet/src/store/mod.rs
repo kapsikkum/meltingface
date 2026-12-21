@@ -7,7 +7,7 @@ pub use shard::ShardStore;
 pub use xorb::{XorbHandle, XorbStore};
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
@@ -86,40 +86,47 @@ async fn install_atomic(
 ) -> Result<bool, XetError> {
     tokio::fs::create_dir_all(tmp_dir).await?;
     let tmp_path = tmp_dir.join(format!("{label}-{}", Uuid::new_v4()));
+    let (file, tmp) = tokio::task::spawn_blocking(move || {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        Ok::<_, io::Error>((file, StagedFile(tmp_path)))
+    })
+    .await
+    .map_err(io::Error::other)??;
+    let mut file = tokio::fs::File::from_std(file);
+    file.write_all(bytes).await?;
+    file.sync_all().await?;
+    drop(file);
 
-    let staged: Result<bool, XetError> = async {
-        let mut file = tokio::fs::File::create(&tmp_path).await?;
-        file.write_all(bytes).await?;
-        file.sync_all().await?;
-        drop(file);
+    let parent = dest.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination path has no parent directory",
+        )
+    })?;
+    tokio::fs::create_dir_all(parent).await?;
+    let inserted = if no_replace {
+        match tokio::fs::hard_link(&tmp.0, dest).await {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(err) => return Err(err.into()),
+        }
+    } else {
+        tokio::fs::rename(&tmp.0, dest).await?;
+        true
+    };
+    fsync_dir(parent).await?;
+    Ok(inserted)
+}
 
-        let parent = dest.parent().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "destination path has no parent directory",
-            )
-        })?;
-        tokio::fs::create_dir_all(parent).await?;
-        let inserted = if no_replace {
-            // Both paths are inside the repo's Xet store, on the same filesystem.
-            match tokio::fs::hard_link(&tmp_path, dest).await {
-                Ok(()) => true,
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
-                Err(err) => return Err(err.into()),
-            }
-        } else {
-            tokio::fs::rename(&tmp_path, dest).await?;
-            true
-        };
-        fsync_dir(parent).await?;
-        Ok(inserted)
+struct StagedFile(PathBuf);
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
-    .await;
-
-    if no_replace || staged.is_err() {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-    }
-    staged
 }
 
 #[cfg(unix)]

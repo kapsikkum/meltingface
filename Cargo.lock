@@ -3094,6 +3094,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "xet-core-structures",
 ]
 
 [[package]]

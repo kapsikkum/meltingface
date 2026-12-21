@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use crate::error::StoreError;
 use crate::oid::Oid;
 use crate::stage::{stage, verify_size};
-use crate::store::{BlobReader, BlobStore, ByteStream};
+use crate::store::{BlobReader, BlobStore, ByteStream, LocalWriteTarget};
 
 const BLOB_PREFIX: &str = "blobs/sha256";
 const TMP_DIR: &str = "tmp";
@@ -109,6 +109,13 @@ impl FsBlobStore {
 
 #[async_trait]
 impl BlobStore for FsBlobStore {
+    fn local_write_target(&self, oid: &Oid) -> Option<LocalWriteTarget> {
+        Some(LocalWriteTarget {
+            staging: self.tmp_dir(),
+            destination: Some(self.path(oid)),
+        })
+    }
+
     async fn exists(&self, oid: &Oid) -> Result<bool, StoreError> {
         match self.size(oid).await {
             Ok(_) => Ok(true),

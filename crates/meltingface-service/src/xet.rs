@@ -131,19 +131,11 @@ impl XetService {
     /// `repo_id` is a server-generated repository UUID; anything else is
     /// rejected so a hand-crafted id can never escape `{data}/xet/repos`.
     pub async fn repo_store(&self, repo_id: &str) -> Result<RepoXetStore, HfError> {
-        if !valid_repo_id(repo_id) {
-            return Err(HfError::BadRequest(format!(
-                "invalid repository id {repo_id:?} for the xet store"
-            )));
-        }
-        let root = self.root.join(REPO_DIR).join(repo_id);
-        let xorbs = XorbStore::with_limits(&root, self.limits);
-        let shards = ShardStore::new(&root);
+        let store = self.repo_store_view(repo_id)?;
         for dir in [
-            root.clone(),
-            xorbs.xorbs_root(),
-            shards.shards_root(),
-            xorbs.tmp_dir(),
+            store.xorbs.xorbs_root(),
+            store.shards.shards_root(),
+            store.tmp_dir(),
         ] {
             tokio::fs::create_dir_all(&dir).await.map_err(|err| {
                 HfError::Internal(anyhow::anyhow!(
@@ -152,6 +144,19 @@ impl XetService {
                 ))
             })?;
         }
+        Ok(store)
+    }
+
+    /// Determine the actual storage layout without creating directories.
+    pub fn repo_store_view(&self, repo_id: &str) -> Result<RepoXetStore, HfError> {
+        if !valid_repo_id(repo_id) {
+            return Err(HfError::BadRequest(format!(
+                "invalid repository id {repo_id:?} for the xet store"
+            )));
+        }
+        let root = self.root.join(REPO_DIR).join(repo_id);
+        let xorbs = XorbStore::with_limits(&root, self.limits);
+        let shards = ShardStore::new(&root);
         Ok(RepoXetStore {
             root,
             xorbs,

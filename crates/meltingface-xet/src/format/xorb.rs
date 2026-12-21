@@ -183,6 +183,11 @@ pub fn rebuild_footerless(
     let mut rebuilt = Vec::with_capacity(body.len() + 128 + 40 * hash_and_size.len());
     rebuilt.extend_from_slice(body);
     XorbObject::serialize_given_info(&mut rebuilt, info)?;
+    if rebuilt.len() as u64 > max_stored_xorb_bytes(size) {
+        return Err(XetError::BadXorb(
+            "xorb footer exceeds the storage bound".to_owned(),
+        ));
+    }
 
     Ok(RebuiltXorb {
         bytes: rebuilt,

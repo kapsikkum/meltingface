@@ -1,8 +1,6 @@
 //! Raw shard storage: `{data}/xet/shards/{aa}/{bb}/{64 hex data hash}`.
 //!
-//! Kept for audit and replay: if a shard variant we do not understand arrives,
-//! the bytes are still on disk and the reconstruction can be retried without
-//! asking the user to re-upload.
+//! Kept for audit and replay after successful reconstruction and byte verification.
 
 use std::path::{Path, PathBuf};
 

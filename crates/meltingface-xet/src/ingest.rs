@@ -79,12 +79,6 @@ pub async fn prepare_shard<'a>(
     }
 
     let shard = parse_shard(bytes)?;
-    if shard.file_content.is_empty() {
-        // A shard with no files cannot commit anything and must not become a
-        // durable raw-CAS file outside logical quota.
-        return Err(XetError::BadShard("shard contains no files".to_owned()));
-    }
-
     // Phase 1: validate every file against the stored xorbs before touching the
     // blob store, so a shard with one bad file leaves nothing behind.
     let mut shapes: HashMap<MerkleHash, Arc<XorbShape>> = HashMap::new();
@@ -99,7 +93,12 @@ pub async fn prepare_shard<'a>(
                 max: limits.max_file_bytes,
             });
         }
-        total_bytes = total_bytes.saturating_add(expected_size);
+        total_bytes = total_bytes
+            .checked_add(expected_size)
+            .ok_or(XetError::FileTooLarge {
+                size: u64::MAX,
+                max: limits.max_reconstruct_bytes,
+            })?;
         if total_bytes > limits.max_reconstruct_bytes {
             return Err(XetError::FileTooLarge {
                 size: total_bytes,
@@ -127,11 +126,8 @@ impl PreparedShard<'_> {
         self.files.iter().map(|(_, _, oid, size, _)| (oid, *size))
     }
 
-    /// Total uncompressed bytes this shard will reconstruct before accounting.
-    pub fn total_bytes(&self) -> u64 {
-        self.files.iter().fold(0_u64, |total, (_, _, _, size, _)| {
-            total.saturating_add(*size)
-        })
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
     }
 
     pub async fn ingest(
@@ -139,19 +135,30 @@ impl PreparedShard<'_> {
         blobs: &dyn BlobStore,
         tmp: &Path,
     ) -> Result<Vec<IngestedFile>, XetError> {
-        // Keep the raw shard for audit and replay, but only once it validated, so
-        // garbage cannot fill the disk.
-        let shard_store = ShardStore::new(self.xorbs.xet_root());
-        shard_store
-            .put(self.bytes, tmp, self.xorbs.limits().max_shard_bytes)
-            .await?;
+        self.ingest_with_input(blobs, tmp, |stream| stream, || Ok(()))
+            .await
+    }
+
+    /// Let the request layer stop input without dropping an ongoing write.
+    pub async fn ingest_with_input(
+        self,
+        blobs: &dyn BlobStore,
+        tmp: &Path,
+        wrap: impl Fn(ByteStream) -> ByteStream + Send,
+        check: impl Fn() -> Result<(), XetError> + Send,
+    ) -> Result<Vec<IngestedFile>, XetError> {
+        if self.is_empty() {
+            // File-less metadata is a valid no-op and must not be retained.
+            return Ok(Vec::new());
+        }
 
         // Phase 2: stream each file out of its xorbs into the blob store. The store
         // recomputes sha256 and size; a lie in the shard is rejected and leaves no
         // blob behind. Re-running after a partial failure is idempotent.
         let mut ingested: Vec<IngestedFile> = Vec::with_capacity(self.files.len());
         for (xet_file_hash, plan, expected_sha256, expected_size, read_manifest) in self.files {
-            let stream = batch_stream(self.xorbs.clone(), plan);
+            check()?;
+            let stream = wrap(batch_stream(self.xorbs.clone(), plan));
             let (sha256, size) = blobs
                 .put_stream(Some((expected_sha256, expected_size)), stream)
                 .await?;
@@ -162,6 +169,12 @@ impl PreparedShard<'_> {
                 read_manifest,
             });
         }
+
+        // Retain raw metadata only after the blob store verified the payloads.
+        check()?;
+        ShardStore::new(self.xorbs.xet_root())
+            .put(self.bytes, tmp, self.xorbs.limits().max_shard_bytes)
+            .await?;
 
         Ok(ingested)
     }

@@ -16,6 +16,12 @@ pub fn free_space(dir: &Path) -> MirrorResult<u64> {
     Ok(fs4::available_space(dir)?)
 }
 
+/// Available bytes and allocation granularity from the same filesystem probe.
+pub fn allocation_space(dir: &Path) -> MirrorResult<(u64, u64)> {
+    let stats = fs4::statvfs(dir)?;
+    Ok((stats.available_space(), stats.allocation_granularity()))
+}
+
 /// Total size of the filesystem containing `dir`.
 pub fn total_space(dir: &Path) -> MirrorResult<u64> {
     Ok(fs4::total_space(dir)?)

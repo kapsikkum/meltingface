@@ -1,6 +1,7 @@
 //! Blob store abstraction.
 
 use std::io;
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -16,12 +17,23 @@ pub type ByteStream = std::pin::Pin<Box<dyn Stream<Item = io::Result<Bytes>> + S
 /// Sequential reader for a full blob or a bounded window of it.
 pub type BlobReader = Box<dyn AsyncRead + Send + Unpin>;
 
+/// Local paths used by an upload. Publication, if local, shares the staging filesystem.
+pub struct LocalWriteTarget {
+    pub staging: PathBuf,
+    pub destination: Option<PathBuf>,
+}
+
 /// Content-addressed blob store.
 ///
 /// Implementations must be safe for concurrent use. A successful put makes the
 /// blob readable before it returns.
 #[async_trait]
 pub trait BlobStore: Send + Sync {
+    /// Physical upload paths; `None` means this backend does not declare its layout.
+    fn local_write_target(&self, _oid: &Oid) -> Option<LocalWriteTarget> {
+        None
+    }
+
     /// Whether the blob exists.
     async fn exists(&self, oid: &Oid) -> Result<bool, StoreError>;
 

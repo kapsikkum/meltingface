@@ -68,7 +68,7 @@ impl Hub {
             .await
             .map_err(|err| HfError::Internal(anyhow::anyhow!("opening database: {err}")))?;
         let activity = ActivityRecorder::spawn(db.clone());
-        let upload_storage = UploadStorage::new(cfg.data_dir.clone(), cfg.storage_reserve_bytes);
+        let upload_storage = UploadStorage::new(cfg.storage_reserve_bytes);
         Ok(Self {
             db,
             store,

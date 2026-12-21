@@ -34,7 +34,6 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::response::Response;
-use futures::StreamExt;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{HeaderMap, Method, StatusCode};
 use meltingface_auth::{Action, Actor};
@@ -45,13 +44,14 @@ use meltingface_service::secret::{
     sign_lfs_upload, verify_lfs_upload, LfsGrantError, LfsUploadGrant,
 };
 use meltingface_service::{db_error, ensure_writable};
-use meltingface_store::{ByteStream, Oid, StoreError};
+use meltingface_store::{Oid, StoreError};
 use serde_json::{json, Value};
 use tokio_util::io::ReaderStream;
 
 use crate::error::header_value;
 use crate::resolve::{plan_range, RangePlan, RangeUnsatisfiable};
 use crate::state::AppState;
+use crate::upload::{bounded_stream, worker, BODY_IDLE_TIMEOUT, SLOT_WAIT};
 use crate::util::{query_pairs, query_value};
 
 /// Content type every LFS response uses.
@@ -68,9 +68,6 @@ const BATCH_OBJECT_LIMIT_MESSAGE: &str = "batch request exceeds the object count
 
 /// Read buffer for streamed blobs.
 const STREAM_BUFFER: usize = 64 * 1024;
-
-/// Maximum silence between upload body chunks before the request is rejected.
-const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Maximum total time one LFS upload body may take.
 const UPLOAD_BODY_DEADLINE: Duration = Duration::from_secs(6 * 60 * 60);
@@ -549,13 +546,6 @@ pub async fn upload(
             ),
         );
     }
-    // The URL was signed for one repository; the grant it produces must point at
-    // a repository that still exists and is writable.
-    let repo = match upload_repo(state, &grant.repo_id).await {
-        Ok(repo) => repo,
-        Err(response) => return response,
-    };
-
     // A declared length that disagrees with the signature is rejected before
     // any bytes are written.
     if let Some(length) = headers
@@ -574,10 +564,34 @@ pub async fn upload(
         }
     }
 
-    // Reserve bounded physical disk space before touching the database quota
-    // or reading the body. The RAII guard holds the reservation and upload slot
-    // through staging and the final store commit.
-    let _storage = match state.hub.upload_storage.reserve(grant.size).await {
+    let Ok(Some(slot)) = tokio::time::timeout(SLOT_WAIT, state.hub.upload_storage.lfs_slot()).await
+    else {
+        let mut response = lfs_error(StatusCode::TOO_MANY_REQUESTS, "LFS upload capacity is busy");
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        return response;
+    };
+    // Recheck the signed target after the queue; do not use stale repo settings.
+    if let Err(response) = grant.authorize(&state.hub.lfs_upload_key, &oid) {
+        return response;
+    }
+    let repo = match upload_repo(state, &grant.repo_id).await {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+    let Some(target) = state.hub.store.local_write_target(&oid) else {
+        return lfs_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Upload storage layout is unavailable",
+        );
+    };
+    let storage = match state
+        .hub
+        .upload_storage
+        .reserve(vec![(target, grant.size)])
+        .await
+    {
         Ok(storage) => storage,
         Err(err) => return lfs_hf_error(err),
     };
@@ -590,46 +604,49 @@ pub async fn upload(
         Ok(reservation) => reservation,
         Err(err) => return lfs_hf_error(err),
     };
-    let stream = timed_upload_stream(body);
-    match tokio::time::timeout(
-        UPLOAD_BODY_DEADLINE,
-        state
-            .hub
-            .store
-            .put_stream(Some((oid.clone(), grant.size)), stream),
-    )
-    .await
-    {
-        Ok(Ok(_)) => {}
-        Ok(Err(err @ (StoreError::SizeMismatch { .. } | StoreError::HashMismatch { .. }))) => {
+    let store = state.hub.store.clone();
+    let outcome = worker(move |cancel| async move {
+        let (_slot, _storage) = (slot, storage);
+        let stream = bounded_stream(
+            ReaderStream::with_capacity(BodyReader::new(body), UPLOAD_BUFFER),
+            cancel.clone(),
+            tokio::time::Instant::now() + UPLOAD_BODY_DEADLINE,
+            Some(BODY_IDLE_TIMEOUT),
+        );
+        if let Err(err) = store.put_stream(Some((oid.clone(), grant.size)), stream).await {
             reservation.release().await;
-            return lfs_error(
-                StatusCode::BAD_REQUEST,
-                &format!("upload did not match the declared object: {err}"),
-            );
+            return match err {
+                StoreError::SizeMismatch { .. } | StoreError::HashMismatch { .. } => {
+                    lfs_error(StatusCode::BAD_REQUEST, &format!("upload did not match the declared object: {err}"))
+                }
+                StoreError::Io(err) if err.kind() == io::ErrorKind::TimedOut || cancel.is_cancelled() => {
+                    lfs_error(StatusCode::REQUEST_TIMEOUT, "Upload timed out or was canceled")
+                }
+                StoreError::Io(err) if err.kind() == io::ErrorKind::StorageFull => {
+                    lfs_hf_error(HfError::InsufficientStorage)
+                }
+                err => {
+                    tracing::error!(oid = %oid, error = %err, "LFS upload failed");
+                    lfs_error(StatusCode::INTERNAL_SERVER_ERROR, "Upload failed")
+                }
+            };
         }
-        Ok(Err(StoreError::Io(err))) if err.kind() == io::ErrorKind::TimedOut => {
-            reservation.release().await;
-            return lfs_error(StatusCode::REQUEST_TIMEOUT, "Upload timed out");
+        // Repo-scoped proof of upload: the only thing that lets this repository's
+        // commit or push claim the blob (the store itself is shared).
+        if let Err(err) = reservation.finish_upload().await {
+            tracing::error!(repo = %repo.id, oid = %oid, error = %err, "could not record the upload grant");
+            return lfs_hf_error(err);
         }
-        Ok(Err(err)) => {
-            reservation.release().await;
-            tracing::error!(oid = %oid, error = %err, "LFS upload failed");
-            return lfs_error(StatusCode::INTERNAL_SERVER_ERROR, "Upload failed");
-        }
-        Err(_) => {
-            reservation.release().await;
-            return lfs_error(StatusCode::REQUEST_TIMEOUT, "Upload timed out");
-        }
-    }
-    // Repo-scoped proof of upload: the only thing that lets this repository's
-    // commit or push claim the blob (the store itself is shared).
-    if let Err(err) = reservation.finish_upload().await {
-        tracing::error!(repo = %repo.id, oid = %oid, error = %err, "could not record the upload grant");
-        return lfs_error(err.status(), &err.message());
-    }
 
-    axum::response::IntoResponse::into_response(StatusCode::OK)
+        axum::response::IntoResponse::into_response(StatusCode::OK)
+    }).await;
+    match outcome {
+        Ok(response) => response,
+        Err(err) => {
+            tracing::error!(error = %err, "LFS upload worker failed");
+            lfs_error(StatusCode::INTERNAL_SERVER_ERROR, "Upload failed")
+        }
+    }
 }
 
 /// Load the repository a signed upload URL was minted for.
@@ -996,28 +1013,6 @@ fn range_not_satisfiable(size: u64) -> Response {
     *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
     *response.headers_mut() = headers;
     response
-}
-
-/// Wrap an upload body with an idle deadline and fixed read buffer.
-///
-/// The store rejects the first stream error immediately and drops the stream,
-/// so a timed-out body cannot continue writing staging data.
-fn timed_upload_stream(body: Body) -> ByteStream {
-    let reader = BodyReader::new(body);
-    let stream = Box::pin(ReaderStream::with_capacity(reader, UPLOAD_BUFFER));
-    Box::pin(futures::stream::unfold(stream, |mut stream| async move {
-        match tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, stream.next()).await {
-            Ok(Some(item)) => Some((item, stream)),
-            Ok(None) => None,
-            Err(_) => Some((
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "upload body idle timeout",
-                )),
-                stream,
-            )),
-        }
-    }))
 }
 
 /// `AsyncRead` over an axum [`Body`], so an upload can stream into the blob store

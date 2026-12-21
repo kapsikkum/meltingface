@@ -36,32 +36,47 @@ write without increasing the namespace's logical usage.
 
 ## Physical disk guard
 
-Raw Xet CAS traffic and temporary staging files bypass the logical quota.
-LFS and Xet upload handlers share an in-process physical byte estimate that is
-reserved before reading a body:
+Raw Xet CAS traffic and temporary staging files bypass the logical quota. LFS
+and Xet upload handlers share in-process physical accounting:
 
-* LFS writes reserve the declared object size, including local staging for S3
-  LFS storage.
+* LFS writes reserve the declared object size on the actual staging filesystem
+  before reading the body, including when LFS uses S3.
 * Xet xorb writes reserve the maximum accepted body plus the maximum rebuilt
   footer overhead before reading the stream; `Content-Length` is untrusted.
-* Xet shard writes reserve the raw shard bytes plus the full planned
-  reconstruction total, including local staging for S3 LFS storage.
+* Shard metadata is first buffered in bounded memory. Before any disk writes,
+  the server reserves the raw shard on the Xet filesystem and all reconstructed
+  payloads on the LFS staging filesystem. It reserves optional read manifests
+  separately or falls back to standard LFS downloads.
 * Raw Xet shard and xorb writes are local even when LFS uses S3.
 
-Reservations use the data filesystem's actual `statvfs` free space and keep the
-configured `storage_reserve_bytes` safety floor free. The floor defaults to
-1 GiB for uploads and mirrors; set it to `0` only if the filesystem itself
-provides an equivalent guard. A global cap of 8 concurrent LFS/Xet upload
-writes bounds staging pressure. Upload bodies have server-side idle and total
-deadlines, and LFS batch requests accept at most 1000 objects. RAII reservations
-are released on completion, error, timeout, and request cancellation.
+On Linux, reservations use `statvfs` on the actual staging and publication
+paths (or their nearest existing parent). Local publication needs staging and
+the destination on the same filesystem; S3 staging can use a separate mount.
+The server refuses an upload if the estimated space would take a target
+filesystem below `storage_reserve_bytes` (default 1 GiB). Independent limits
+of 4 LFS, 8 xorb and 2 shard uploads prevent a slow body from taking another
+protocol's upload slots. Body reads have idle and total deadlines. An upload
+worker holds its reservation until ongoing file I/O and cleanup finish, even
+after the requester disconnects. LFS batch requests are capped at 1000 objects.
 
-This guard bounds in-flight writes and keeps a free-space floor; it is not a
-hard cap on cumulative published Xet CAS. Published xorbs, shards, and read
-manifests remain on disk
-and are never automatically deleted by `melt`; plan filesystem quotas,
-capacity, and backups accordingly. Physical rejection returns `507 Insufficient
+This admission guard protects a reserve against estimated in-process upload
+writes. It is not a hard filesystem or inode reservation and does not account
+for concurrent mirror/import jobs, Git writes, other processes, or filesystem
+metadata and allocation beyond the estimate. It does not impose a cumulative
+or per-user CAS cap. Mounts reported as separate devices are accounted for
+separately; do not treat pooled filesystems that share free space as isolated
+capacity. Published xorbs, shards and read manifests are not
+automatically deleted; a writer can consume upload headroom and prevent other
+uploads while the reserve is still intact. For v0.1.0, restrict Xet writes to
+trusted writers or disable native Xet with `MELT_XET_ENABLED=0`. A dedicated
+filesystem or enforced filesystem quota can isolate CAS usage from other hub
+data, but it does not make CAS available to others when full. Do not advertise
+availability under untrusted native writers without a separately enforced CAS
+budget and abuse controls. Physical admission failure returns `507 Insufficient
 Storage` with `X-Error-Code: InsufficientStorage`.
+
+## Other accounting rules
+
 * New imports require source LFS bytes for pointers in imported Git history;
   merely having the OID in the global store is not enough. Unreferenced LFS
   cache files are not copied. Mirrors charge LFS objects at selected tips that

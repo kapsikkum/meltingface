@@ -152,8 +152,17 @@ impl XorbStore {
 async fn read_capped(mut stream: ByteStream, max: u64) -> Result<Vec<u8>, XetError> {
     let mut out: Vec<u8> = Vec::new();
     while let Some(item) = stream.next().await {
-        let chunk = item?;
-        let size = out.len() as u64 + chunk.len() as u64;
+        let chunk =
+            item.map_err(|err| XetError::BadXorb(format!("could not read upload body: {err}")))?;
+        let size = match (out.len() as u64).checked_add(chunk.len() as u64) {
+            Some(size) => size,
+            None => {
+                return Err(XetError::XorbTooLarge {
+                    size: u64::MAX,
+                    max,
+                })
+            }
+        };
         if size > max {
             return Err(XetError::XorbTooLarge { size, max });
         }

@@ -321,6 +321,10 @@ and run `melt fsck --verify all` before switching the service to it.
   not need system-wide installs of either.
 - systemd sends SIGINT so `melt serve` can drain in-flight requests. It waits
   up to 90 seconds before forcing shutdown.
+- For v0.1.0, grant native Xet write access only to trusted users. If you
+  allow untrusted writers, set `MELT_XET_ENABLED=0` and verify your clients
+  can use Git LFS instead. The disk reserve is not a per-user cap or an
+  availability guarantee. See [physical disk guard](storage-quotas.md#physical-disk-guard).
 - Check the rendered unit without building anything:
   `nix flake check --no-build` (the `module-eval` check enables the module and
   renders the unit, vhost, and config path into a JSON file).

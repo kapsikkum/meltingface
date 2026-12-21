@@ -22,6 +22,7 @@ use tokio::sync::Mutex;
 use tokio_util::io::StreamReader;
 
 use crate::stage::{stage, verify_size};
+use crate::store::LocalWriteTarget;
 use crate::{BlobReader, BlobStore, ByteStream, Oid, StoreError};
 
 const PART_BYTES: usize = 16 * 1024 * 1024;
@@ -265,6 +266,13 @@ impl S3BlobStore {
 
 #[async_trait]
 impl BlobStore for S3BlobStore {
+    fn local_write_target(&self, _oid: &Oid) -> Option<LocalWriteTarget> {
+        Some(LocalWriteTarget {
+            staging: self.tmp.clone(),
+            destination: None,
+        })
+    }
+
     async fn exists(&self, oid: &Oid) -> Result<bool, StoreError> {
         match self.size(oid).await {
             Ok(_) => Ok(true),

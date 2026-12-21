@@ -572,16 +572,15 @@ async fn bad_footer_fields_are_rejected() {
 }
 
 #[tokio::test]
-async fn zero_file_shard_is_rejected_without_persistence() {
+async fn zero_file_shard_is_accepted_without_persistence() {
     let fixture = fixture().await;
     let shard = MDBInMemoryShard::default()
         .to_bytes()
         .expect("serialize empty shard");
-    let err = ingest(&fixture, &shard)
+    let files = ingest(&fixture, &shard)
         .await
-        .expect_err("empty shard must not be accepted");
-    assert!(matches!(err, XetError::BadShard(_)), "{err}");
-    assert_eq!(err.status_code(), 400);
+        .expect("file-less shard is a no-op");
+    assert!(files.is_empty());
     assert_eq!(blob_count(&fixture).await, 0);
     assert!(
         !ShardStore::new(&fixture.xet_root)

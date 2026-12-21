@@ -69,32 +69,39 @@ Payload and size guards:
 | Maximum bytes reconstructed per shard | 1 TiB |
 | Concurrent xorb ingests | 8 |
 | Concurrent shard reconstructions | 2 |
-| Concurrent LFS/Xet upload writes (process-wide) | 8 |
+| Concurrent LFS uploads (separate lane) | 4 |
+| Maximum admission queue wait | 30 s |
 | Upload body idle timeout | 60 s |
 | Xorb request body deadline | 15 min |
 | Shard request body deadline | 30 min |
 
-Every LFS and Xet upload reserves conservative local disk space before reading
-the body and holds the reservation through staging and completion:
+The server reserves conservative local disk space before writing any payload
+files and holds the reservation through staging and completion:
 
-* LFS reserves the declared payload size, including S3 local staging.
+* LFS reserves the declared payload size before reading the body, including
+  S3 local staging.
 * Xorb uploads reserve the maximum accepted 96 MiB body plus the maximum
   footer overhead before reading the stream (the declared `Content-Length` is
   not trusted). The rebuilt footer is included in the stored file estimate.
-* Shards reserve the raw shard bytes plus the full planned reconstruction
-  total, including S3 local staging. A shard with no file entries is rejected
-  with `400` and is not persisted.
+* Shards are read into bounded memory. Before writing files, the server
+  reserves space for the raw shard and the full planned reconstruction,
+  including S3 local staging. A valid shard with no file entries is
+  acknowledged with the usual `200` response but is not persisted.
 
-Reservations use actual filesystem free space and keep `storage_reserve_bytes`
-free (default 1 GiB). Capacity is released on errors, deadlines, and canceled
-requests through an RAII guard. Rejection answers `507 Insufficient Storage`
-with `X-Error-Code: InsufficientStorage`.
+Reservations check actual target filesystem free space against
+`storage_reserve_bytes` (default 1 GiB). Capacity rejection returns `507
+Insufficient Storage` with `X-Error-Code: InsufficientStorage`; hf_xet can
+retry it as a server error. A saturated Xet admission lane responds with `503`
+after its queue wait. A body timeout ends new writes for that body and holds
+the lease through cleanup. Already-started filesystem or S3 publication work
+can finish after a disconnect. See [physical disk guard](storage-quotas.md#physical-disk-guard)
+for the limits of this check and the trusted-writer requirement for v0.1.0.
 
 Oversized payloads answer `413`; malformed xorbs/shards, missing xorbs, hash or
-size mismatches, missing sha256 metadata, and empty shards answer `400`; quota
-exhaustion answers `507`. Client-caused rejections are not `5xx` because the
-client retries server errors. Mirrors do not accept uploads through the Hub
-write routes or Xet CAS.
+size mismatches, missing sha256 metadata, and body deadlines answer `400`;
+quota exhaustion answers `507`. Client validation failures are not `5xx`
+because the client retries server errors. Mirrors and disabled repositories do
+not accept Xet uploads.
 
 ## Native downloads (opt-in)
 
