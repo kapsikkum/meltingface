@@ -165,8 +165,8 @@ impl Hub {
             let git = self.open_git(&repo)?;
             let mut after = git.snapshot_refs().await?;
             if intent.kind == "import" {
-                if let Ok(head) = git.resolve_rev("HEAD").await {
-                    after.insert("HEAD".into(), head.commit);
+                if let Ok(head) = git.trusted_head_commit().await {
+                    after.insert("HEAD".into(), head);
                 }
             }
             let changed = diff_refs(&before, &after);
@@ -249,7 +249,7 @@ impl Hub {
 
 /// Blob id of `README.md` at `rev`, `None` when it is absent on that revision.
 async fn readme_blob(git: &GitRepo, rev: &str) -> Option<String> {
-    match git.get_entry(rev, README).await {
+    match git.get_entry_at_commit(rev, README).await {
         Ok(entry) => Some(entry.blob_oid),
         Err(_) => None,
     }

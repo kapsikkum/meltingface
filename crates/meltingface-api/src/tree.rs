@@ -200,15 +200,15 @@ async fn list(
     let page = Page::parse(uri.query(), DEFAULT_TREE_LIMIT, MAX_TREE_LIMIT)?;
 
     let entries = if path.is_empty() {
-        git.list_tree(&resolved.commit, "", recursive)
+        git.list_tree_at_commit(&resolved.commit, "", recursive)
             .await
             .map_err(ApiError::from)?
     } else {
-        // `list_tree` yields a single entry for a file; look the path up first
-        // so a missing path is `EntryNotFound` instead of an empty array.
-        match git.get_entry(&resolved.commit, path).await {
+        // `list_tree_at_commit` yields a single entry for a file; look the path up
+        // first so a missing path is `EntryNotFound` instead of an empty array.
+        match git.get_entry_at_commit(&resolved.commit, path).await {
             Ok(entry) if entry.kind == EntryKind::Directory => git
-                .list_tree(&resolved.commit, path, recursive)
+                .list_tree_at_commit(&resolved.commit, path, recursive)
                 .await
                 .map_err(ApiError::from)?,
             Ok(entry) => vec![entry],

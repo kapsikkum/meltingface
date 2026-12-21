@@ -200,11 +200,7 @@ impl UpstreamClient {
                             .or_else(|| hub_rate_limit_reset(response.headers())),
                     }
                 }
-                _ => MirrorError::Status {
-                    url,
-                    status,
-                    body: String::new(),
-                },
+                _ => MirrorError::Status { url, status },
             });
         }
         // Repo info is not a paginated API. Never interpret a partial response

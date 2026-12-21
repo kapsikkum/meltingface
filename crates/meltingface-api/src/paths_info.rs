@@ -132,7 +132,7 @@ async fn info(
 
     let mut items = Vec::with_capacity(request.paths.len());
     for path in &request.paths {
-        match git.get_entry(&resolved.commit, path).await {
+        match git.get_entry_at_commit(&resolved.commit, path).await {
             Ok(entry) => items.push(entry_json(&entry)),
             // Unknown paths are omitted, not 404s.
             Err(HfError::EntryNotFound) => continue,

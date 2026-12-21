@@ -12,7 +12,7 @@ use meltingface_core::HfError;
 use meltingface_store::{is_pointer, LfsPointer, Oid, MAX_POINTER_LEN};
 
 use crate::error::{gix_error, internal};
-use crate::repo::{lookup_commit, MAX_WALK_DEPTH};
+use crate::repo::{exact_commit_oid, lookup_commit, MAX_WALK_DEPTH};
 
 /// Upper bound on commits walked by [`pointers_in_history`].
 ///
@@ -100,6 +100,13 @@ fn collect(
 
 fn tree_of<'repo>(repo: &'repo gix::Repository, rev: &str) -> Result<gix::Tree<'repo>, HfError> {
     let oid = lookup_commit(repo, rev)?;
+    commit_tree(repo, oid)
+}
+
+fn commit_tree<'repo>(
+    repo: &'repo gix::Repository,
+    oid: ObjectId,
+) -> Result<gix::Tree<'repo>, HfError> {
     repo.find_commit(oid)
         .map_err(gix_error)?
         .tree()
@@ -112,6 +119,18 @@ pub(crate) fn pointers_at(
     rev: &str,
 ) -> Result<Vec<(String, LfsPointer)>, HfError> {
     let tree = tree_of(repo, rev)?;
+    let mut out = Vec::new();
+    collect(repo, &tree, None, "", 0, &mut out)?;
+    Ok(out)
+}
+
+/// Every LFS pointer at an exact commit id.
+pub(crate) fn pointers_at_commit(
+    repo: &gix::Repository,
+    commit: &str,
+) -> Result<Vec<(String, LfsPointer)>, HfError> {
+    let oid = exact_commit_oid(repo, commit)?;
+    let tree = commit_tree(repo, oid)?;
     let mut out = Vec::new();
     collect(repo, &tree, None, "", 0, &mut out)?;
     Ok(out)

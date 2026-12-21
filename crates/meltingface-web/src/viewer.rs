@@ -387,7 +387,7 @@ async fn build_pinned(
 ) -> Result<ViewerView, BuildError> {
     check_deadline(deadline)?;
     let inventory = git
-        .file_oids_at_commit(commit, MAX_TREE_ENTRIES, MAX_TREE_PATH_BYTES)
+        .file_oids_at_verified_commit(commit, MAX_TREE_ENTRIES, MAX_TREE_PATH_BYTES)
         .await
         .map_err(|err| match err {
             HfError::BadRequest(_) => ViewerError::Unsupported(
@@ -473,9 +473,12 @@ async fn build_pinned(
     );
 
     check_deadline(deadline)?;
-    let entry = git.get_entry(commit, &selected).await.map_err(|_| {
-        ViewerError::Read("The selected Parquet file is no longer in this revision.".into())
-    })?;
+    let entry = git
+        .get_entry_at_commit(commit, &selected)
+        .await
+        .map_err(|_| {
+            ViewerError::Read("The selected Parquet file is no longer in this revision.".into())
+        })?;
     check_deadline(deadline)?;
     if entry.kind != EntryKind::File || inventory.get(&selected) != Some(&entry.blob_oid) {
         return Ok(view.fail(ViewerError::Read(

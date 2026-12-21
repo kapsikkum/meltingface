@@ -1,9 +1,10 @@
 //! Repository handle and the read-side operations the Hub API needs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gix::hash::ObjectId;
 use gix::objs::tree::EntryKind as GitEntryKind;
@@ -98,6 +99,9 @@ pub enum FileChange {
 #[derive(Clone, Debug)]
 pub struct GitRepo {
     path: Arc<PathBuf>,
+    /// Only isolated mirror staging repositories may resolve commits reachable
+    /// from the internal `refs/mirror-staging/*` namespace.
+    allow_mirror_staging: bool,
 }
 
 impl GitRepo {
@@ -111,7 +115,19 @@ impl GitRepo {
         open_repo(path.as_path())?;
         Ok(Self {
             path: Arc::new(path),
+            allow_mirror_staging: false,
         })
+    }
+
+    /// Open an isolated mirror staging repository.
+    ///
+    /// Identical to [`GitRepo::open`] except that commits reachable from
+    /// `refs/mirror-staging/*` may be addressed while the staging refs still
+    /// exist. Never use this for a served repository.
+    pub fn open_mirror_staging(path: impl Into<PathBuf>) -> Result<Self, HfError> {
+        let mut repo = Self::open(path)?;
+        repo.allow_mirror_staging = true;
+        Ok(repo)
     }
 
     /// Create a new bare repository with `default_branch` as `HEAD`.
@@ -157,32 +173,41 @@ impl GitRepo {
     /// annotated tags are peeled), or an exact full reference name starting
     /// with `refs/`.
     ///
+    /// A full object id is only accepted when the commit is reachable from a
+    /// published reference (`refs/heads/*`, `refs/tags/*`, or `refs/pr/*`).
+    /// Historical ancestors of published refs remain addressable; unreachable
+    /// objects (for example a crashed import's leftovers) do not.
+    ///
     /// Revisions that contain control characters, `..`, `@{`, `~`, `^`, start
     /// with `-`, or are otherwise malformed are rejected with
     /// [`HfError::RevisionNotFound`].
     pub async fn resolve_rev(&self, rev: &str) -> Result<ResolvedRev, HfError> {
         let rev = rev.to_owned();
-        self.with_repo(move |repo| resolve_rev_sync(repo, &rev))
+        let allow_staging = self.allow_mirror_staging;
+        self.with_repo(move |repo| resolve_rev_sync_with(repo, &rev, allow_staging))
             .await
     }
 
-    /// Check an exact, repo-local commit pin without falling back to ref names,
-    /// peeling tags, or loading arbitrary object bodies.
+    /// Check an exact, repo-local commit pin against the published refs.
+    ///
+    /// The object must be a commit reachable from `refs/heads/*`,
+    /// `refs/tags/*`, or `refs/pr/*`; no ref names, tag peeling, or arbitrary
+    /// unreachable object lookups are accepted.
     pub async fn verify_commit_pin(&self, sha: &str) -> Result<(), HfError> {
         if !is_sha1_hex(sha) {
             return Err(HfError::RevisionNotFound);
         }
         let oid = ObjectId::from_hex(sha.as_bytes()).map_err(|_| HfError::RevisionNotFound)?;
         self.with_repo(move |repo| {
-            if repo
-                .try_find_header(oid)
-                .map_err(gix_error)?
-                .is_some_and(|header| header.kind() == gix::objs::Kind::Commit)
+            let Some(header) = repo.try_find_header(oid).map_err(gix_error)? else {
+                return Err(HfError::RevisionNotFound);
+            };
+            if header.kind() != gix::objs::Kind::Commit
+                || !commit_is_reachable(repo, oid, false).unwrap_or(false)
             {
-                Ok(())
-            } else {
-                Err(HfError::RevisionNotFound)
+                return Err(HfError::RevisionNotFound);
             }
+            Ok(())
         })
         .await
     }
@@ -214,9 +239,28 @@ impl GitRepo {
             .await
     }
 
+    /// List the tree at an already-resolved commit id.
+    ///
+    /// Callers must have obtained `commit` from [`GitRepo::resolve_rev`] or
+    /// [`GitRepo::verify_commit_pin`] in this repository; this avoids a second
+    /// reachability walk for the request path.
+    pub async fn list_tree_at_commit(
+        &self,
+        commit: &str,
+        path: &str,
+        recursive: bool,
+    ) -> Result<Vec<TreeEntry>, HfError> {
+        let commit = commit.to_owned();
+        let path = path.to_owned();
+        self.with_repo(move |repo| list_tree_at_commit_sync(repo, &commit, &path, recursive))
+            .await
+    }
+
     /// Read regular file paths and blob IDs directly from an exact commit's trees.
     /// Does not resolve refs or open blobs. Returns an error, not a partial
     /// inventory, when paths are not UTF-8 or the tree exceeds the budget.
+    ///
+    /// The commit must be reachable from the published refs.
     pub async fn file_oids_at_commit(
         &self,
         sha: &str,
@@ -227,21 +271,30 @@ impl GitRepo {
             return Err(HfError::RevisionNotFound);
         }
         let oid = ObjectId::from_hex(sha.as_bytes()).map_err(|_| HfError::RevisionNotFound)?;
+        let allow_staging = self.allow_mirror_staging;
         self.with_repo(move |repo| {
-            let tree = repo
-                .find_commit(oid)
-                .map_err(gix_error)?
-                .tree()
-                .map_err(gix_error)?;
-            let mut files = FileOids {
-                entries_left: max_entries,
-                path_bytes_left: max_path_bytes,
-                paths: BTreeMap::new(),
-            };
-            files.walk(repo, &tree, "", 0)?;
-            Ok(files.paths)
+            if !commit_is_reachable(repo, oid, allow_staging)? {
+                return Err(HfError::RevisionNotFound);
+            }
+            file_oids_at_oid(repo, oid, max_entries, max_path_bytes)
         })
         .await
+    }
+
+    /// Like [`GitRepo::file_oids_at_commit`] for a commit already checked by
+    /// [`GitRepo::verify_commit_pin`] or resolved from a published reference.
+    pub async fn file_oids_at_verified_commit(
+        &self,
+        sha: &str,
+        max_entries: usize,
+        max_path_bytes: usize,
+    ) -> Result<BTreeMap<String, String>, HfError> {
+        if !is_sha1_hex(sha) {
+            return Err(HfError::RevisionNotFound);
+        }
+        let oid = ObjectId::from_hex(sha.as_bytes()).map_err(|_| HfError::RevisionNotFound)?;
+        self.with_repo(move |repo| file_oids_at_oid(repo, oid, max_entries, max_path_bytes))
+            .await
     }
 
     /// Look up a single path in `rev`.
@@ -249,6 +302,21 @@ impl GitRepo {
         let rev = rev.to_owned();
         let path = path.to_owned();
         self.with_repo(move |repo| get_entry_sync(repo, &rev, &path))
+            .await
+    }
+
+    /// Look up a single path at an already-resolved commit id.
+    ///
+    /// Callers must have verified `commit` through [`GitRepo::resolve_rev`] or
+    /// [`GitRepo::verify_commit_pin`].
+    pub async fn get_entry_at_commit(
+        &self,
+        commit: &str,
+        path: &str,
+    ) -> Result<TreeEntry, HfError> {
+        let commit = commit.to_owned();
+        let path = path.to_owned();
+        self.with_repo(move |repo| get_entry_at_commit_sync(repo, &commit, &path))
             .await
     }
 
@@ -410,64 +478,42 @@ impl GitRepo {
             .await
     }
 
+    /// First-parent commit log starting at an already-resolved commit id.
+    pub async fn log_from_commit(
+        &self,
+        commit: &str,
+        skip: usize,
+        limit: usize,
+    ) -> Result<Vec<CommitInfo>, HfError> {
+        let commit = commit.to_owned();
+        self.with_repo(move |repo| {
+            let oid = exact_commit_oid(repo, &commit)?;
+            log_from_oid_sync(repo, oid, skip, limit)
+        })
+        .await
+    }
+
     /// List up to `limit` changes without reading file contents. An initial
     /// commit is compared to the empty tree. Renames appear as add + delete.
     pub async fn changed_files(&self, sha: &str, limit: usize) -> Result<Vec<FileChange>, HfError> {
-        use gix::object::tree::diff::Change;
-        use std::ops::ControlFlow;
-
         let sha = sha.to_owned();
         self.with_repo(move |repo| {
-            let commit = repo
-                .find_commit(lookup_commit(repo, &sha)?)
-                .map_err(gix_error)?;
-            let tree = commit.tree().map_err(gix_error)?;
-            let base = match commit.parent_ids().next() {
-                Some(parent) => parent
-                    .object()
-                    .map_err(gix_error)?
-                    .into_commit()
-                    .tree()
-                    .map_err(gix_error)?,
-                None => repo.empty_tree(),
-            };
-            let mut changes = Vec::new();
-            base.changes()
-                .map_err(gix_error)?
-                .options(|options| {
-                    options.track_path().track_rewrites(None);
-                })
-                .for_each_to_obtain_tree(&tree, |change| {
-                    let row = match change {
-                        Change::Addition {
-                            location,
-                            entry_mode,
-                            ..
-                        } if !entry_mode.is_tree() => Some(FileChange::Added(location.to_string())),
-                        Change::Modification {
-                            location,
-                            entry_mode,
-                            ..
-                        } if !entry_mode.is_tree() => {
-                            Some(FileChange::Modified(location.to_string()))
-                        }
-                        Change::Deletion {
-                            location,
-                            entry_mode,
-                            ..
-                        } if !entry_mode.is_tree() => {
-                            Some(FileChange::Deleted(location.to_string()))
-                        }
-                        _ => None,
-                    };
-                    if changes.len() == limit {
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    changes.extend(row);
-                    Ok(ControlFlow::Continue(()))
-                })
-                .map_err(gix_error)?;
-            Ok(changes)
+            let oid = lookup_commit(repo, &sha)?;
+            changed_files_at_oid_sync(repo, oid, limit)
+        })
+        .await
+    }
+
+    /// List changes for an already-resolved commit id.
+    pub async fn changed_files_at_commit(
+        &self,
+        sha: &str,
+        limit: usize,
+    ) -> Result<Vec<FileChange>, HfError> {
+        let sha = sha.to_owned();
+        self.with_repo(move |repo| {
+            let oid = exact_commit_oid(repo, &sha)?;
+            changed_files_at_oid_sync(repo, oid, limit)
         })
         .await
     }
@@ -488,10 +534,113 @@ impl GitRepo {
         .await
     }
 
+    /// The server-owned HEAD, including a detached HEAD from a local import.
+    /// This is for recovery, not for resolving a caller-supplied revision.
+    pub async fn trusted_head_commit(&self) -> Result<String, HfError> {
+        self.with_repo(|repo| Ok(repo.head_commit().map_err(gix_error)?.id.to_string()))
+            .await
+    }
+
+    /// Publish verified mirror tips under the repository's push lock and quota
+    /// journal. Prepare the branch, tag, and symbolic HEAD edits together so a
+    /// ref lock failure does not strand HEAD on an unpublished branch.
+    pub async fn publish_mirror_refs(
+        &self,
+        updates: BTreeMap<String, String>,
+        previous: BTreeMap<String, String>,
+        default_ref: String,
+    ) -> Result<(), HfError> {
+        self.with_repo(move |repo| {
+            use gix::refs::transaction::{PreviousValue, RefEdit};
+            use gix::refs::{FullName, Target};
+
+            let public =
+                |name: &str| name.starts_with("refs/heads/") || name.starts_with("refs/tags/");
+            let legacy = |name: &str| {
+                name.starts_with("refs/mirror-staging/") || name.starts_with("refs/mirror-import/")
+            };
+            let expected = |sha: &str| {
+                ObjectId::from_hex(sha.as_bytes())
+                    .map(|id| PreviousValue::MustExistAndMatch(Target::Object(id)))
+                    .map_err(gix_error)
+            };
+            let name = |name: &str| FullName::try_from(name.to_owned()).map_err(gix_error);
+            if !default_ref.starts_with("refs/heads/") || !updates.contains_key(&default_ref) {
+                return Err(internal("publish mirror refs", "missing default branch"));
+            }
+            let mut edits = Vec::new();
+            for (reference, sha) in &updates {
+                if !public(reference) || !is_sha1_hex(sha) {
+                    return Err(internal("publish mirror refs", "invalid target"));
+                }
+                let oid = ObjectId::from_hex(sha.as_bytes()).map_err(gix_error)?;
+                let header = repo.find_header(oid).map_err(gix_error)?;
+                if reference.starts_with("refs/heads/") && header.kind() != gix::objs::Kind::Commit
+                {
+                    return Err(internal(
+                        "publish mirror refs",
+                        "branch target is not a commit",
+                    ));
+                }
+                let old = match previous.get(reference) {
+                    Some(old) => expected(old)?,
+                    None => PreviousValue::MustNotExist,
+                };
+                edits.push(RefEdit::update(
+                    name(reference)?,
+                    oid,
+                    old,
+                    "publish mirror",
+                ));
+            }
+            for (reference, target) in refs::all_ref_targets(repo)? {
+                if legacy(&reference) {
+                    edits.push(RefEdit::delete(name(&reference)?, PreviousValue::MustExist));
+                } else if public(&reference) && !updates.contains_key(&reference) {
+                    let old = match previous.get(&reference) {
+                        Some(old) => expected(old)?,
+                        None if target.is_none() => PreviousValue::MustExist,
+                        None => {
+                            return Err(internal("publish mirror refs", "ref snapshot changed"))
+                        }
+                    };
+                    edits.push(RefEdit::delete(name(&reference)?, old));
+                }
+            }
+            let head = name("HEAD")?;
+            let default = Target::Symbolic(name(&default_ref)?);
+            let current = repo.find_reference("HEAD").map_err(gix_error)?;
+            if current.target() != default.to_ref() {
+                edits.push(RefEdit::update(
+                    head,
+                    default,
+                    PreviousValue::MustExistAndMatch(current.target().into_owned()),
+                    "switch mirror default branch",
+                ));
+            }
+            refs::with_signature(
+                repo,
+                edits,
+                &crate::Signature::now(SERVER_NAME, SERVER_EMAIL),
+            )
+        })
+        .await
+    }
+
     /// Every LFS pointer in `rev`, as `(path, pointer)` in tree order.
     pub async fn lfs_pointers_at(&self, rev: &str) -> Result<Vec<(String, LfsPointer)>, HfError> {
         let rev = rev.to_owned();
         self.with_repo(move |repo| crate::lfs::pointers_at(repo, &rev))
+            .await
+    }
+
+    /// Every LFS pointer at an already-resolved commit id.
+    pub async fn lfs_pointers_at_commit(
+        &self,
+        commit: &str,
+    ) -> Result<Vec<(String, LfsPointer)>, HfError> {
+        let commit = commit.to_owned();
+        self.with_repo(move |repo| crate::lfs::pointers_at_commit(repo, &commit))
             .await
     }
 
@@ -597,20 +746,181 @@ fn is_sha1_hex(rev: &str) -> bool {
     rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Upper bound on commits visited while proving a raw revision is reachable.
+pub const MAX_REACHABILITY_COMMITS: usize = 200_000;
+/// Upper bound on all refs inspected for one reachability check, including hidden refs.
+pub const MAX_REACHABILITY_REFS: usize = 100_000;
+/// Wall-clock bound for one reachability check; exceeding either bound fails
+/// closed instead of turning a metadata request into unbounded work.
+const REACHABILITY_BUDGET: Duration = Duration::from_secs(10);
+const MAX_TAG_DEPTH: usize = 64;
+const MAX_REVISION_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
+
+fn public_ref_name(name: &str, allow_mirror_staging: bool) -> bool {
+    name.starts_with("refs/heads/")
+        || name.starts_with("refs/tags/")
+        || name.starts_with("refs/pr/")
+        || (allow_mirror_staging && name.starts_with("refs/mirror-staging/"))
+}
+
+/// Peel a ref target to a commit, rejecting a missing object rather than
+/// silently treating the graph as smaller than it is.
+fn ref_target_commit(
+    repo: &gix::Repository,
+    mut target: ObjectId,
+    started: Instant,
+) -> Result<Option<ObjectId>, HfError> {
+    for _ in 0..=MAX_TAG_DEPTH {
+        if started.elapsed() >= REACHABILITY_BUDGET {
+            return Err(HfError::RevisionNotFound);
+        }
+        let Some(header) = repo.try_find_header(target).map_err(gix_error)? else {
+            return Ok(None);
+        };
+        match header.kind() {
+            gix::objs::Kind::Commit => return Ok(Some(target)),
+            gix::objs::Kind::Tag if header.size() <= MAX_REVISION_OBJECT_BYTES => {
+                let tag = repo.find_tag(target).map_err(gix_error)?;
+                target = tag.target_id().map_err(gix_error)?.detach();
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// Whether an allowed reference points directly at `oid` (without peeling).
+fn raw_ref_target_exists(
+    repo: &gix::Repository,
+    oid: ObjectId,
+    allow_mirror_staging: bool,
+    started: Instant,
+) -> Result<bool, HfError> {
+    let platform = repo.references().map_err(gix_error)?;
+    let iter = platform.all().map_err(gix_error)?;
+    for (index, item) in iter.enumerate() {
+        if index >= MAX_REACHABILITY_REFS || started.elapsed() >= REACHABILITY_BUDGET {
+            return Err(HfError::RevisionNotFound);
+        }
+        let reference = item.map_err(gix_error)?;
+        let name = reference.name().to_string();
+        if !public_ref_name(&name, allow_mirror_staging) {
+            continue;
+        }
+        if reference.target().try_id() == Some(&oid) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn commit_is_reachable(
+    repo: &gix::Repository,
+    target: ObjectId,
+    allow_mirror_staging: bool,
+) -> Result<bool, HfError> {
+    let started = Instant::now();
+    let mut queue: VecDeque<ObjectId> = VecDeque::new();
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    let platform = repo.references().map_err(gix_error)?;
+    let iter = platform.all().map_err(gix_error)?;
+    for (index, item) in iter.enumerate() {
+        if index >= MAX_REACHABILITY_REFS || started.elapsed() >= REACHABILITY_BUDGET {
+            return Err(HfError::RevisionNotFound);
+        }
+        let reference = item.map_err(gix_error)?;
+        let name = reference.name().to_string();
+        if !public_ref_name(&name, allow_mirror_staging) {
+            continue;
+        }
+        // Published branches/tags/PRs are direct. Do not follow aliases into
+        // an internal namespace or use pseudo-refs such as a detached HEAD.
+        let Some(target_oid) = reference.target().try_id().map(ToOwned::to_owned) else {
+            continue;
+        };
+        let Some(commit) = ref_target_commit(repo, target_oid, started)? else {
+            continue;
+        };
+        if commit == target {
+            return Ok(true);
+        }
+        if seen.insert(commit) {
+            queue.push_back(commit);
+        }
+    }
+
+    while let Some(oid) = queue.pop_front() {
+        if started.elapsed() >= REACHABILITY_BUDGET {
+            return Err(HfError::RevisionNotFound);
+        }
+        let Some(header) = repo.try_find_header(oid).map_err(gix_error)? else {
+            continue;
+        };
+        if header.size() > MAX_REVISION_OBJECT_BYTES {
+            return Err(HfError::RevisionNotFound);
+        }
+        let commit = repo.find_commit(oid).map_err(gix_error)?;
+        for parent in commit.parent_ids().map(|id| id.detach()) {
+            if started.elapsed() >= REACHABILITY_BUDGET {
+                return Err(HfError::RevisionNotFound);
+            }
+            if parent == target {
+                return Ok(true);
+            }
+            if seen.insert(parent) {
+                if seen.len() > MAX_REACHABILITY_COMMITS {
+                    return Err(HfError::RevisionNotFound);
+                }
+                queue.push_back(parent);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn reachable_object(
+    repo: &gix::Repository,
+    oid: ObjectId,
+    allow_mirror_staging: bool,
+) -> Result<Option<ObjectId>, HfError> {
+    let started = Instant::now();
+    let Some(header) = repo.try_find_header(oid).map_err(gix_error)? else {
+        return Ok(None);
+    };
+    match header.kind() {
+        gix::objs::Kind::Commit => {
+            Ok(commit_is_reachable(repo, oid, allow_mirror_staging)?.then_some(oid))
+        }
+        gix::objs::Kind::Tag
+            if raw_ref_target_exists(repo, oid, allow_mirror_staging, started)? =>
+        {
+            ref_target_commit(repo, oid, started)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn published_ref_commit(repo: &gix::Repository, name: &str) -> Result<Option<ObjectId>, HfError> {
+    match refs::ref_target(repo, name)? {
+        Some(oid) => ref_target_commit(repo, oid, Instant::now()),
+        None => Ok(None),
+    }
+}
+
 pub(crate) fn resolve_rev_sync(repo: &gix::Repository, rev: &str) -> Result<ResolvedRev, HfError> {
+    resolve_rev_sync_with(repo, rev, false)
+}
+
+fn resolve_rev_sync_with(
+    repo: &gix::Repository,
+    rev: &str,
+    allow_mirror_staging: bool,
+) -> Result<ResolvedRev, HfError> {
     validate_rev(rev)?;
 
     if is_sha1_hex(rev) {
         if let Ok(oid) = ObjectId::from_hex(rev.as_bytes()) {
-            if let Some(object) = repo.try_find_object(oid).map_err(gix_error)? {
-                let commit = match object.kind {
-                    gix::objs::Kind::Commit => oid,
-                    gix::objs::Kind::Tag => match object.peel_to_kind(gix::objs::Kind::Commit) {
-                        Ok(peeled) => peeled.id,
-                        Err(_) => return Err(HfError::RevisionNotFound),
-                    },
-                    _ => return Err(HfError::RevisionNotFound),
-                };
+            if let Ok(Some(commit)) = reachable_object(repo, oid, allow_mirror_staging) {
                 return Ok(ResolvedRev {
                     commit: commit.to_string(),
                     ref_name: None,
@@ -620,7 +930,7 @@ pub(crate) fn resolve_rev_sync(repo: &gix::Repository, rev: &str) -> Result<Reso
     }
 
     for candidate in [format!("refs/heads/{rev}"), format!("refs/tags/{rev}")] {
-        if let Some(commit) = refs::ref_commit(repo, &candidate)? {
+        if let Some(commit) = published_ref_commit(repo, &candidate)? {
             return Ok(ResolvedRev {
                 commit: commit.to_string(),
                 ref_name: Some(candidate),
@@ -632,11 +942,9 @@ pub(crate) fn resolve_rev_sync(repo: &gix::Repository, rev: &str) -> Result<Reso
         // Only namespaces a client can legitimately ask for. Internal refs
         // (`refs/mirror-staging/*`, `refs/mirror-import/*`) stay invisible even
         // if a crashed import left them behind.
-        let public = rev.starts_with("refs/heads/")
-            || rev.starts_with("refs/tags/")
-            || rev.starts_with("refs/pr/");
-        if public {
-            if let Some(commit) = refs::ref_commit(repo, rev)? {
+        let allowed = public_ref_name(rev, allow_mirror_staging);
+        if allowed {
+            if let Some(commit) = published_ref_commit(repo, rev)? {
                 return Ok(ResolvedRev {
                     commit: commit.to_string(),
                     ref_name: Some(rev.to_owned()),
@@ -652,6 +960,21 @@ pub(crate) fn resolve_rev_sync(repo: &gix::Repository, rev: &str) -> Result<Reso
 pub(crate) fn lookup_commit(repo: &gix::Repository, rev: &str) -> Result<ObjectId, HfError> {
     let resolved = resolve_rev_sync(repo, rev)?;
     ObjectId::from_hex(resolved.commit.as_bytes()).map_err(|_| HfError::RevisionNotFound)
+}
+
+/// Parse an exact full commit id without ref or tag resolution.
+pub(crate) fn exact_commit_oid(repo: &gix::Repository, sha: &str) -> Result<ObjectId, HfError> {
+    if !is_sha1_hex(sha) {
+        return Err(HfError::RevisionNotFound);
+    }
+    let oid = ObjectId::from_hex(sha.as_bytes()).map_err(|_| HfError::RevisionNotFound)?;
+    let Some(header) = repo.try_find_header(oid).map_err(gix_error)? else {
+        return Err(HfError::RevisionNotFound);
+    };
+    if header.kind() != gix::objs::Kind::Commit {
+        return Err(HfError::RevisionNotFound);
+    }
+    Ok(oid)
 }
 
 // ---------------------------------------------------------------------------
@@ -817,6 +1140,26 @@ impl FileOids {
     }
 }
 
+fn file_oids_at_oid(
+    repo: &gix::Repository,
+    oid: ObjectId,
+    max_entries: usize,
+    max_path_bytes: usize,
+) -> Result<BTreeMap<String, String>, HfError> {
+    let tree = repo
+        .find_commit(oid)
+        .map_err(gix_error)?
+        .tree()
+        .map_err(gix_error)?;
+    let mut files = FileOids {
+        entries_left: max_entries,
+        path_bytes_left: max_path_bytes,
+        paths: BTreeMap::new(),
+    };
+    files.walk(repo, &tree, "", 0)?;
+    Ok(files.paths)
+}
+
 fn walk_tree(
     repo: &gix::Repository,
     tree: &gix::Tree<'_>,
@@ -854,6 +1197,25 @@ fn list_tree_sync(
     recursive: bool,
 ) -> Result<Vec<TreeEntry>, HfError> {
     let oid = lookup_commit(repo, rev)?;
+    list_tree_at_oid_sync(repo, oid, path, recursive)
+}
+
+fn list_tree_at_commit_sync(
+    repo: &gix::Repository,
+    commit: &str,
+    path: &str,
+    recursive: bool,
+) -> Result<Vec<TreeEntry>, HfError> {
+    let oid = exact_commit_oid(repo, commit)?;
+    list_tree_at_oid_sync(repo, oid, path, recursive)
+}
+
+fn list_tree_at_oid_sync(
+    repo: &gix::Repository,
+    oid: ObjectId,
+    path: &str,
+    recursive: bool,
+) -> Result<Vec<TreeEntry>, HfError> {
     let commit = repo.find_commit(oid).map_err(gix_error)?;
     let mut tree = commit.tree().map_err(gix_error)?;
 
@@ -880,6 +1242,27 @@ fn get_entry_sync(repo: &gix::Repository, rev: &str, path: &str) -> Result<TreeE
         return Err(HfError::EntryNotFound);
     }
     let oid = lookup_commit(repo, rev)?;
+    get_entry_at_oid_sync(repo, oid, components)
+}
+
+fn get_entry_at_commit_sync(
+    repo: &gix::Repository,
+    commit: &str,
+    path: &str,
+) -> Result<TreeEntry, HfError> {
+    let components = path_components(path)?;
+    if components.is_empty() {
+        return Err(HfError::EntryNotFound);
+    }
+    let oid = exact_commit_oid(repo, commit)?;
+    get_entry_at_oid_sync(repo, oid, components)
+}
+
+fn get_entry_at_oid_sync(
+    repo: &gix::Repository,
+    oid: ObjectId,
+    components: Vec<&str>,
+) -> Result<TreeEntry, HfError> {
     let commit = repo.find_commit(oid).map_err(gix_error)?;
     let tree = commit.tree().map_err(gix_error)?;
     let (kind, oid) = lookup_path(repo, &tree, &components)?.ok_or(HfError::EntryNotFound)?;
@@ -920,15 +1303,15 @@ fn list_refs_sync(repo: &gix::Repository) -> Result<Refs, HfError> {
     let iter = platform.all().map_err(gix_error)?;
     let mut out = Refs::default();
     for item in iter {
-        let mut reference = item.map_err(gix_error)?;
+        let reference = item.map_err(gix_error)?;
         let full = reference.name().to_string();
-        let target = match reference.peel_to_id() {
-            Ok(id) => id.detach(),
-            Err(_) => match reference.target().try_id() {
-                Some(oid) => oid.to_owned(),
-                None => continue,
-            },
+        if !public_ref_name(&full, false) {
+            continue;
+        }
+        let Some(raw) = reference.target().try_id().map(ToOwned::to_owned) else {
+            continue;
         };
+        let target = ref_target_commit(repo, raw, Instant::now())?.unwrap_or(raw);
         let hex = target.to_string();
         if let Some(name) = full.strip_prefix("refs/heads/") {
             out.branches.push((name.to_owned(), hex));
@@ -958,13 +1341,76 @@ fn default_branch_sync(repo: &gix::Repository) -> Result<String, HfError> {
     }
 }
 
+fn changed_files_at_oid_sync(
+    repo: &gix::Repository,
+    oid: ObjectId,
+    limit: usize,
+) -> Result<Vec<FileChange>, HfError> {
+    use gix::object::tree::diff::Change;
+    use std::ops::ControlFlow;
+
+    let commit = repo.find_commit(oid).map_err(gix_error)?;
+    let tree = commit.tree().map_err(gix_error)?;
+    let base = match commit.parent_ids().next() {
+        Some(parent) => parent
+            .object()
+            .map_err(gix_error)?
+            .into_commit()
+            .tree()
+            .map_err(gix_error)?,
+        None => repo.empty_tree(),
+    };
+    let mut changes = Vec::new();
+    base.changes()
+        .map_err(gix_error)?
+        .options(|options| {
+            options.track_path().track_rewrites(None);
+        })
+        .for_each_to_obtain_tree(&tree, |change| {
+            let row = match change {
+                Change::Addition {
+                    location,
+                    entry_mode,
+                    ..
+                } if !entry_mode.is_tree() => Some(FileChange::Added(location.to_string())),
+                Change::Modification {
+                    location,
+                    entry_mode,
+                    ..
+                } if !entry_mode.is_tree() => Some(FileChange::Modified(location.to_string())),
+                Change::Deletion {
+                    location,
+                    entry_mode,
+                    ..
+                } if !entry_mode.is_tree() => Some(FileChange::Deleted(location.to_string())),
+                _ => None,
+            };
+            if changes.len() == limit {
+                return Ok(ControlFlow::Break(()));
+            }
+            changes.extend(row);
+            Ok(ControlFlow::Continue(()))
+        })
+        .map_err(gix_error)?;
+    Ok(changes)
+}
+
 fn log_sync(
     repo: &gix::Repository,
     start: &str,
     skip: usize,
     limit: usize,
 ) -> Result<Vec<CommitInfo>, HfError> {
-    let mut oid = lookup_commit(repo, start)?;
+    let oid = lookup_commit(repo, start)?;
+    log_from_oid_sync(repo, oid, skip, limit)
+}
+
+fn log_from_oid_sync(
+    repo: &gix::Repository,
+    mut oid: ObjectId,
+    skip: usize,
+    limit: usize,
+) -> Result<Vec<CommitInfo>, HfError> {
     let mut out = Vec::new();
     if limit == 0 {
         return Ok(out);
@@ -1037,6 +1483,7 @@ fn init_bare_sync(path: PathBuf, default_branch: String) -> Result<GitRepo, HfEr
 
     Ok(GitRepo {
         path: Arc::new(path),
+        allow_mirror_staging: false,
     })
 }
 

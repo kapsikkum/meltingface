@@ -194,7 +194,7 @@ async fn card(
     };
     let mut readme_text = None;
     let (html, empty) = match resolved_commit.as_deref() {
-        Some(commit) => match git.get_entry(commit, "README.md").await {
+        Some(commit) => match git.get_entry_at_commit(commit, "README.md").await {
             Ok(entry)
                 if entry.kind == EntryKind::File
                     && entry.size <= CARD_CAP as u64
@@ -469,7 +469,9 @@ async fn tree(
     let picker = RevisionPicker::new(refs.clone(), &repo, rev, "tree");
     let (mut entries, oid) = match resolved {
         Ok(resolved) => {
-            let entries = git.list_tree(&resolved.commit, path, false).await?;
+            let entries = git
+                .list_tree_at_commit(&resolved.commit, path, false)
+                .await?;
             if entries
                 .first()
                 .is_some_and(|entry| entry.path == path && entry.kind == EntryKind::File)
@@ -667,7 +669,7 @@ async fn blob(
     path: &str,
 ) -> Result<Response, WebError> {
     let sha = git.resolve_rev(rev).await?.commit;
-    let entry = git.get_entry(&sha, path).await?;
+    let entry = git.get_entry_at_commit(&sha, path).await?;
     if entry.kind != EntryKind::File {
         return Err(HfError::EntryNotFound.into());
     }
@@ -758,7 +760,7 @@ async fn commits(
     let refs = refs?;
     let mut items = match resolved {
         Ok(resolved) => {
-            git.log(
+            git.log_from_commit(
                 &resolved.commit,
                 (page as usize - 1) * PER_PAGE,
                 PER_PAGE + 1,
@@ -809,8 +811,12 @@ async fn commit(
     git: &GitRepo,
     sha: &str,
 ) -> Result<Response, WebError> {
-    let (log, files) =
-        tokio::try_join!(git.log(sha, 0, 1), git.changed_files(sha, CHANGES_CAP + 1))?;
+    let resolved = git.resolve_rev(sha).await?.commit;
+    let sha = resolved.as_str();
+    let (log, files) = tokio::try_join!(
+        git.log_from_commit(sha, 0, 1),
+        git.changed_files_at_commit(sha, CHANGES_CAP + 1)
+    )?;
     let commit = log.into_iter().next().ok_or(HfError::RevisionNotFound)?;
     let mut files: Vec<_> = files
         .into_iter()

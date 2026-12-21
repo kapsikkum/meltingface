@@ -16,7 +16,7 @@
 //! mechanism, which keeps it in `environ` (same-uid only) instead. The header
 //! is scoped to the remote's origin (`http.<origin>/.extraHeader`) so a redirect
 //! to another host never receives it, it is only configured for the `fetch`
-//! invocation, and any occurrence in captured output is redacted. The child
+//! invocation. Remote stderr is discarded and stdout is bounded and redacted. The child
 //! environment is cleared (no proxy, askpass, or config variables leak in) and
 //! only `http`/`https` transports are allowed (plus `file` in tests).
 
@@ -25,7 +25,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::error::{MirrorError, MirrorResult};
@@ -136,7 +136,7 @@ pub struct GitFetchReport {
     pub local: PathBuf,
     /// Whether `git init --bare` had to run.
     pub initialized: bool,
-    /// Captured stdout/stderr summary.
+    /// Captured, bounded stdout. Remote stderr is never exposed.
     pub output: String,
 }
 
@@ -202,7 +202,7 @@ pub async fn git_mirror_fetch_with(
     for refspec in &refspecs {
         command.arg(refspec);
     }
-    let output = run(command, "fetch", options).await?;
+    let output = run_remote(command, "fetch", options).await?;
 
     Ok(GitFetchReport {
         local: local_bare_path.to_path_buf(),
@@ -219,7 +219,7 @@ pub async fn upstream_head(
     check_remote(remote, options)?;
     let mut command = base_command(options, Some(remote));
     command.args(["ls-remote", "--symref", "--", remote.as_str(), "HEAD"]);
-    let output = run(command, "ls-remote", options).await?;
+    let output = run_remote(command, "ls-remote", options).await?;
     let branch = output.lines().find_map(|line| {
         line.strip_prefix("ref: refs/heads/")?
             .strip_suffix("\tHEAD")
@@ -238,20 +238,32 @@ pub async fn upstream_head(
 
 /// Import objects for selected refs from an isolated staging repository.
 ///
-/// Each pair is `(staging ref, temporary ref in the served repo)`. The objects
-/// become available without any public ref; the temporary refs are deleted again
-/// in the same call, so an interrupted sync leaves no reachable commit. The
-/// caller publishes separately, after checking visibility and LFS completeness.
+/// Objects are transferred with source-only refspecs and `--no-write-fetch-head`, so the served
+/// repository gets no temporary ref and no `FETCH_HEAD`: an interrupted import
+/// leaves only unreachable objects, never a ref. The caller publishes the
+/// selected tips atomically after checking visibility and LFS completeness.
 pub async fn import_selected_objects(
     live: &Path,
     staging: &Path,
-    refs: &[(String, String)],
+    refs: &[String],
     options: &GitFetchOptions,
 ) -> MirrorResult<()> {
     if refs.is_empty() {
         return Err(MirrorError::Config(
             "no mirror refs selected for import".into(),
         ));
+    }
+    for source in refs {
+        if !source.starts_with(STAGING_PREFIX)
+            || source.contains("..")
+            || source
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, ':' | '*'))
+        {
+            return Err(MirrorError::Config(
+                "invalid staging ref for mirror import".into(),
+            ));
+        }
     }
     let staging = tokio::fs::canonicalize(staging).await?;
     let url = reqwest::Url::from_file_path(staging)
@@ -261,96 +273,16 @@ pub async fn import_selected_objects(
     command.arg("--git-dir").arg(live).args([
         "fetch",
         "--no-tags",
+        "--refmap=",
         "--no-write-fetch-head",
         "--no-auto-maintenance",
         "--no-recurse-submodules",
         "--stdin",
         url.as_str(),
     ]);
-    let input: String = refs
-        .iter()
-        .map(|(source, target)| format!("+{source}:{target}\n"))
-        .collect();
+    // Source-only refspecs update no local ref and write no FETCH_HEAD.
+    let input: String = refs.iter().map(|source| format!("+{source}\n")).collect();
     run_with_stdin(command, input, "import selected mirror objects", &local).await?;
-
-    // Drop the temporary refs; the objects stay in the object database and are
-    // made reachable by the publication transaction below.
-    let mut command = base_command(&local, None);
-    command
-        .arg("--git-dir")
-        .arg(live)
-        .args(["update-ref", "--stdin"]);
-    let cleanup: String = refs
-        .iter()
-        .map(|(_, target)| format!("delete {target}\n"))
-        .collect();
-    run_with_stdin(command, cleanup, "clean mirror import refs", &local).await?;
-    Ok(())
-}
-
-/// Publish the selected branch/tag tips and point `HEAD` at `default_ref`.
-///
-/// Branches and tags that are no longer selected are deleted, so narrowing the
-/// mirror's revision list cannot leave stale, incomplete tips behind. `HEAD` is
-/// moved before the transaction: it may legitimately name an unborn branch.
-pub async fn publish_selected_refs(
-    live: &Path,
-    updates: &std::collections::BTreeMap<String, String>,
-    previous: &std::collections::BTreeMap<String, String>,
-    default_ref: &str,
-    default_commit: &str,
-    options: &GitFetchOptions,
-) -> MirrorResult<()> {
-    let public = |name: &str| name.starts_with("refs/heads/") || name.starts_with("refs/tags/");
-    if !updates.contains_key(default_ref)
-        || !is_full_sha(default_commit)
-        || updates.iter().any(|(name, oid)| {
-            !public(name) || name.contains(char::is_whitespace) || !is_full_sha(oid)
-        })
-    {
-        return Err(MirrorError::Config(
-            "invalid mirror publication refs".into(),
-        ));
-    }
-    if default_ref.starts_with("refs/heads/") {
-        validate_branch_name(default_ref.trim_start_matches("refs/heads/"))?;
-        let mut command = base_command(options, None);
-        command
-            .arg("--git-dir")
-            .arg(live)
-            .args(["symbolic-ref", "HEAD", default_ref]);
-        run(command, "point HEAD at the mirror default branch", options).await?;
-    }
-
-    let mut input = String::new();
-    for (name, oid) in updates {
-        input.push_str(&format!("update {name} {oid}\n"));
-    }
-    for name in previous.keys().filter(|name| !updates.contains_key(*name)) {
-        if public(name)
-            || name.starts_with(STAGING_PREFIX)
-            || name.starts_with("refs/mirror-import/")
-        {
-            input.push_str(&format!("delete {name}\n"));
-        }
-    }
-    let mut command = base_command(options, None);
-    command
-        .arg("--git-dir")
-        .arg(live)
-        .args(["update-ref", "--stdin"]);
-    run_with_stdin(command, input, "publish mirror refs", options).await?;
-
-    if !default_ref.starts_with("refs/heads/") {
-        let mut command = base_command(options, None);
-        command.arg("--git-dir").arg(live).args([
-            "update-ref",
-            "--no-deref",
-            "HEAD",
-            default_commit,
-        ]);
-        run(command, "detach HEAD at the mirror default commit", options).await?;
-    }
     Ok(())
 }
 
@@ -570,9 +502,13 @@ fn check_remote(url: &reqwest::Url, options: &GitFetchOptions) -> MirrorResult<(
             url.scheme()
         )));
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return Err(MirrorError::Config(
-            "git remote URL must not embed credentials".to_owned(),
+            "git remote URL must not contain credentials, a query, or a fragment".to_owned(),
         ));
     }
     Ok(())
@@ -585,6 +521,54 @@ fn redact(text: String, options: &GitFetchOptions) -> String {
         }
         _ => text,
     }
+}
+
+// Git's remote diagnostics are upstream-controlled and can contain arbitrary
+// credentials. Never parse them as metadata or pass them through to logs.
+const MAX_REMOTE_STDOUT: usize = 64 * 1024;
+
+async fn run_remote(
+    mut command: Command,
+    op: &'static str,
+    options: &GitFetchOptions,
+) -> MirrorResult<String> {
+    let call = async {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdout = child.stdout.take().expect("configured stdout pipe");
+        let mut bytes = Vec::new();
+        (&mut stdout)
+            .take((MAX_REMOTE_STDOUT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() > MAX_REMOTE_STDOUT {
+            return Err(MirrorError::Git {
+                op,
+                message: "remote metadata exceeds output limit".into(),
+            });
+        }
+        let status = child.wait().await?;
+        if !status.success() {
+            return Err(MirrorError::Git {
+                op,
+                message: format!("exit {status}"),
+            });
+        }
+        Ok(redact(
+            String::from_utf8_lossy(&bytes).into_owned(),
+            options,
+        ))
+    };
+    tokio::time::timeout(options.timeout, call)
+        .await
+        .map_err(|_| MirrorError::Git {
+            op,
+            message: format!("timed out after {:?}", options.timeout),
+        })?
 }
 
 async fn run(
@@ -615,14 +599,24 @@ async fn run_with_stdin(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // A write error means git exited early; its own message is more useful.
-        if stdin.write_all(input.as_bytes()).await.is_ok() {
-            let _ = stdin.shutdown().await;
+    let call = async {
+        let mut child = command.spawn()?;
+        let stdin = child.stdin.take();
+        let send = async {
+            if let Some(mut stdin) = stdin {
+                stdin.write_all(input.as_bytes()).await?;
+                stdin.shutdown().await?;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let (output, sent) = tokio::join!(child.wait_with_output(), send);
+        let output = output?;
+        if output.status.success() {
+            sent?;
         }
-    }
-    let output = tokio::time::timeout(options.timeout, child.wait_with_output())
+        Ok::<_, std::io::Error>(output)
+    };
+    let output = tokio::time::timeout(options.timeout, call)
         .await
         .map_err(|_| MirrorError::Git {
             op,
@@ -717,6 +711,10 @@ mod tests {
     }
 
     fn git(args: &[&str], cwd: &Path) {
+        let _ = git_out(args, cwd);
+    }
+
+    fn git_out(args: &[&str], cwd: &Path) -> String {
         let status = StdCommand::new("git")
             .args(args)
             .current_dir(cwd)
@@ -726,9 +724,14 @@ mod tests {
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Test")
             .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .status()
+            .output()
             .expect("run git");
-        assert!(status.success(), "git {args:?} failed");
+        assert!(
+            status.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        String::from_utf8_lossy(&status.stdout).into_owned()
     }
 
     #[test]
@@ -938,6 +941,37 @@ mod tests {
         assert!(!text.contains("hf_leaky"), "{text}");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_git_only_reads_bounded_stdout_and_discards_stderr() {
+        let options = GitFetchOptions::new().with_timeout(Duration::from_secs(5));
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf 'fixture-output'; printf 'fixture-secret' >&2"]);
+        assert_eq!(
+            run_remote(command, "test metadata", &options)
+                .await
+                .unwrap(),
+            "fixture-output"
+        );
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf 'fixture-secret' >&2; exit 1"]);
+        let error = run_remote(command, "test metadata", &options)
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("fixture-secret"));
+
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("printf '%{}s' ''", MAX_REMOTE_STDOUT + 1)]);
+        let error = run_remote(command, "test metadata", &options)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds output limit"),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn promote_prunes_deleted_refs_and_is_all_or_nothing() {
         if !git_available() {
@@ -995,5 +1029,90 @@ mod tests {
         rev_parse(&local, "refs/heads/main", &options)
             .await
             .expect("main kept");
+    }
+
+    #[tokio::test]
+    async fn import_transfers_objects_without_temporary_refs_or_fetch_head() {
+        if !git_available() {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).expect("work dir");
+        git(&["init", "--quiet", "--initial-branch=main"], &work);
+        std::fs::write(work.join("README.md"), "hello\n").expect("write file");
+        git(&["add", "."], &work);
+        git(&["commit", "--quiet", "-m", "initial"], &work);
+        git(&["tag", "-a", "v1", "-m", "release"], &work);
+        let commit = git_out(&["rev-parse", "HEAD"], &work).trim().to_owned();
+
+        let upstream = dir.path().join("upstream.git");
+        git(
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                work.to_str().expect("utf8 path"),
+                upstream.to_str().expect("utf8 path"),
+            ],
+            dir.path(),
+        );
+        let remote =
+            reqwest::Url::parse(&format!("file://{}", upstream.display())).expect("file url");
+        let options = GitFetchOptions::new()
+            .with_file_transport(true)
+            .with_timeout(Duration::from_secs(60));
+
+        let staging = dir.path().join("staging.git");
+        git_mirror_fetch_with(&staging, &remote, &options)
+            .await
+            .expect("stage");
+        let live = dir.path().join("live.git");
+        git(
+            &[
+                "init",
+                "--bare",
+                "--quiet",
+                "--initial-branch=main",
+                live.to_str().expect("utf8 path"),
+            ],
+            dir.path(),
+        );
+        let refs = vec![
+            "refs/mirror-staging/heads/main".to_owned(),
+            "refs/mirror-staging/tags/v1".to_owned(),
+        ];
+        import_selected_objects(&live, &staging, &refs, &options)
+            .await
+            .expect("import objects");
+
+        let listing = git_out(
+            &[
+                "--git-dir",
+                live.to_str().expect("utf8 path"),
+                "for-each-ref",
+                "--format=%(refname)",
+            ],
+            dir.path(),
+        );
+        assert!(
+            listing.trim().is_empty(),
+            "temporary refs leaked: {listing}"
+        );
+        assert!(
+            !live.join("FETCH_HEAD").exists(),
+            "import must not write FETCH_HEAD"
+        );
+        git(
+            &[
+                "--git-dir",
+                live.to_str().expect("utf8 path"),
+                "cat-file",
+                "-e",
+                &commit,
+            ],
+            dir.path(),
+        );
     }
 }

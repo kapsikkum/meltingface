@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use meltingface_store::{Oid, StoreError};
-use reqwest::StatusCode;
+use reqwest::{StatusCode, Url};
 
 /// Convenience alias for fallible mirror operations.
 pub type MirrorResult<T> = Result<T, MirrorError>;
@@ -48,18 +48,18 @@ pub enum MirrorError {
     },
 
     /// Transport-level failure (DNS, TLS, connection reset, timeout, ...).
+    /// The reqwest URL is stripped in [`From<reqwest::Error>`] so presigned
+    /// query strings and credentials never reach logs or stored job errors.
     #[error("HTTP transport error: {0}")]
-    Transport(#[from] reqwest::Error),
+    Transport(reqwest::Error),
 
     /// Non-success status that has no more specific meaning.
-    #[error("upstream {url} returned status {status}: {body}")]
+    #[error("upstream {url} returned status {status}")]
     Status {
         /// Request URL.
         url: String,
         /// Response status.
         status: StatusCode,
-        /// Truncated response body.
-        body: String,
     },
 
     /// Rate limited (429) or temporarily unavailable (503).
@@ -103,7 +103,7 @@ pub enum MirrorError {
     #[error("LFS batch entry for {oid} failed: {code} {message}")]
     LfsObject {
         /// Object id reported by the upstream.
-        oid: String,
+        oid: Oid,
         /// LFS error code.
         code: i64,
         /// LFS error message.
@@ -165,6 +165,22 @@ pub enum MirrorError {
     /// Filesystem failure outside the blob store (part files, temp dirs).
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl From<reqwest::Error> for MirrorError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Transport(err.without_url())
+    }
+}
+
+/// Render only the origin for logs and errors. Signed URLs can carry secrets
+/// in path segments as well as in userinfo, query strings or fragments.
+pub(crate) fn redact_url(url: &Url) -> String {
+    if matches!(url.scheme(), "http" | "https") {
+        url.origin().ascii_serialization()
+    } else {
+        "upstream URL".into()
+    }
 }
 
 impl MirrorError {

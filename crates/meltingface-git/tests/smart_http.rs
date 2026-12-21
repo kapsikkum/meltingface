@@ -320,18 +320,18 @@ async fn rpc_error_paths_do_not_hang() {
     .expect("no hang");
     assert!(outcome.is_err(), "{outcome:?}");
 
-    // Gzip bodies are decoded: a v2 `ls-refs` request, compressed.
-    let request = b"0014command=ls-refs\n00010009peel\n0000".to_vec();
+    // Gzip bodies are decoded: an empty v0 negotiation request, compressed.
+    let request = b"0000";
     let mut compressed = Vec::new();
     let mut encoder = async_compression::tokio::write::GzipEncoder::new(&mut compressed);
-    encoder.write_all(&request).await.expect("encode");
+    encoder.write_all(request).await.expect("encode");
     encoder.shutdown().await.expect("finish");
     let process = service_rpc(
         &path,
         Service::UploadPack,
         std::io::Cursor::new(compressed),
         true,
-        Some("version=2".to_owned()),
+        Some("version=0".to_owned()),
         None,
     )
     .await
@@ -339,11 +339,100 @@ async fn rpc_error_paths_do_not_hang() {
     let meltingface_git::RpcProcess { mut stdout, exit } = process;
     let mut out = Vec::new();
     stdout.read_to_end(&mut out).await.expect("read");
-    exit.wait().await.expect("ls-refs ok");
-    assert_eq!(out, b"0000");
+    exit.wait().await.expect("empty negotiation succeeds");
+    assert!(out.is_empty());
 
     // A missing repository fails advertisement and carries git's message.
     let missing =
         advertise_refs_with(&dir.path().join("nope.git"), Service::UploadPack, None).await;
     assert!(missing.is_err());
+}
+
+#[tokio::test]
+async fn internal_mirror_refs_are_not_advertised_or_fetchable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).expect("work dir");
+    git(&work, &["init", "-q", "-b", "main"]);
+    std::fs::write(work.join("a"), b"a").expect("write");
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-qm", "one"]);
+    let first = git(&work, &["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(work.join("hidden"), b"hidden").expect("write");
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-qm", "hidden"]);
+    let hidden = git(&work, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let server_path = dir.path().join("server.git");
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            work.to_str().expect("utf8 path"),
+            server_path.to_str().expect("utf8 path"),
+        ],
+    );
+    // Keep the hidden commit in the object database only through internal refs.
+    git(&server_path, &["update-ref", "refs/heads/main", &first]);
+    git(
+        &server_path,
+        &["update-ref", "refs/mirror-import/0", &hidden],
+    );
+    git(
+        &server_path,
+        &["update-ref", "refs/mirror-staging/heads/x", &hidden],
+    );
+    git(
+        &server_path,
+        &["update-ref", "refs/internal/snapshot", &hidden],
+    );
+    git(&server_path, &["update-ref", "refs/pr/1", &first]);
+    git(&server_path, &["update-ref", "refs/tags/fixture", &first]);
+
+    let hooks = dir.path().join("hooks");
+    std::fs::create_dir(&hooks).expect("hooks dir");
+    let port = start(
+        server_path.clone(),
+        PushGuardSpec {
+            hooks_path: hooks,
+            env: Vec::new(),
+        },
+    )
+    .await;
+    let url = format!("http://127.0.0.1:{port}/server.git");
+    let listing = git_async(dir.path(), vec!["ls-remote".into(), url.clone()]).await;
+    assert!(listing.contains(&first), "{listing}");
+    assert!(listing.contains("refs/heads/main"), "{listing}");
+    assert!(listing.contains("refs/pr/1"), "{listing}");
+    assert!(listing.contains("refs/tags/fixture"), "{listing}");
+    assert!(!listing.contains("mirror-import"), "{listing}");
+    assert!(!listing.contains("mirror-staging"), "{listing}");
+    assert!(!listing.contains("refs/internal/"), "{listing}");
+
+    let probe = dir.path().join("probe");
+    std::fs::create_dir(&probe).expect("probe dir");
+    git(&probe, &["init", "-q"]);
+    for revision in ["refs/mirror-import/0", "refs/internal/snapshot", &hidden] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::process::Command::new("git")
+                .args(["fetch", "-q", &url, revision])
+                .current_dir(&probe)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("HOME", &probe)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("fetch must terminate")
+        .expect("git fetch");
+        assert!(
+            !output.status.success(),
+            "hidden revision must not be fetchable"
+        );
+    }
 }

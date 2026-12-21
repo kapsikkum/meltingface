@@ -221,7 +221,7 @@ impl Hub {
             Err(err) => return Err(err),
         };
 
-        let meta = match git.get_entry(&resolved.commit, "README.md").await {
+        let meta = match git.get_entry_at_commit(&resolved.commit, "README.md").await {
             Ok(entry) if entry.kind == EntryKind::File => {
                 let bytes = git
                     .read_blob(&entry.blob_oid, Some(MAX_README_BYTES))

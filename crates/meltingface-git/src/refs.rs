@@ -150,7 +150,7 @@ pub(crate) fn delete_ref(
     )))
 }
 
-fn with_signature(
+pub(crate) fn with_signature(
     repo: &gix::Repository,
     edits: impl IntoIterator<Item = RefEdit>,
     signature: &Signature,

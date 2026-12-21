@@ -418,7 +418,7 @@ async fn preupload(
 /// Read a small text file at the repository root; `None` when it is absent or
 /// not valid UTF-8.
 async fn root_file(git: &GitRepo, commit: &str, path: &str) -> Option<String> {
-    let entry = git.get_entry(commit, path).await.ok()?;
+    let entry = git.get_entry_at_commit(commit, path).await.ok()?;
     let bytes = git
         .read_blob(&entry.blob_oid, Some(MAX_RULE_FILE_BYTES))
         .await
