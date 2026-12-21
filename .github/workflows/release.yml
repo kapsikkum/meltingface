@@ -3,16 +3,21 @@ name: release
 # Tag-triggered Linux x86_64 release for the canonical repository.
 #
 # A canonical `vX.Y.Z` tag push (strict SemVer, no prerelease or build suffix)
-# runs the full `.github/workflows/ci.yml` gate: rustfmt, strict clippy,
+# first refuses to continue if a release for that tag already exists, then runs
+# the full `.github/workflows/checks.yml` gate: rustfmt, strict clippy,
 # workspace tests, container build + smoke test, and all seven mandatory Hub
 # compatibility legs. It then:
 #
 # - reuses the single compat-tested `melt` binary artifact and proves its
 #   `melt --version` matches the tag before any versioned asset is published;
 # - publishes the exact smoke-tested linux/amd64 image artifact as
-#   `ghcr.io/kapsikkum/meltingface:<tag>` (never `:main`);
+#   `ghcr.io/kapsikkum/meltingface:<tag>` (never `:main`), after a read-only
+#   registry check that refuses a different existing image, resumes if the
+#   same image is already present, and fails closed on auth/network ambiguity;
 # - publishes a GitHub release with the Linux x86_64 tar.gz and its checksum
-#   only after the image is pushed, refusing to touch a pre-existing release.
+#   only after the image is pushed, verifying uploaded asset size and SHA-256
+#   digest before flipping the draft. Failed drafts are preserved for manual
+#   recovery and are never deleted automatically.
 #
 # `:main` continues to be published only by `ci.yml` from branch pushes.
 
@@ -37,6 +42,11 @@ jobs:
     if: github.repository == 'kapsikkum/meltingface'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # Draft releases are visible only to tokens with push access. This job only
+    # performs read API calls; write scope is needed so an existing draft blocks
+    # the release before any versioned image or release publication.
+    permissions:
+      contents: write
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
@@ -66,15 +76,32 @@ jobs:
             printf 'asset=%s\n' "$asset"
           } >> "$GITHUB_OUTPUT"
 
+      - name: refuse pre-existing release before any versioned publication
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          # Fails closed on API/auth/network errors. Write scope is used only
+          # so the release listing includes drafts as well as published
+          # releases; the final publish job rechecks before creating anything.
+          existing="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            | jq -r --arg tag "$RELEASE_TAG" '.[] | select(.tag_name == $tag) | .id')"
+          if [ -n "$existing" ]; then
+            printf 'release for %s already exists (id(s): %s); refusing to publish it again\n' \
+              "$RELEASE_TAG" "$existing" >&2
+            exit 1
+          fi
+
   ci:
     name: compile, test, smoke, and compat gate
     needs: preflight
-    # Reusable CI declares packages:write for its branch-only publisher.
-    # That job skips tag events; CI build and test jobs use contents:read.
+    # Reusable checks are read-only; publishing is separate in each caller.
     permissions:
       contents: read
-      packages: write
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/checks.yml
     with:
       release_artifacts: true
 
@@ -93,6 +120,14 @@ jobs:
         with:
           name: melt-linux-x86_64
           path: ${{ runner.temp }}/binary
+
+      - name: install runtime SQLite library
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libsqlite3-0
+          ldconfig -p | grep -F 'libsqlite3.so.0' >/dev/null
 
       - name: verify binary checksum and version against the tag
         shell: bash
@@ -138,7 +173,7 @@ jobs:
           name: melt-release-linux-x86_64
           path: ${{ runner.temp }}/release/
           if-no-files-found: error
-          retention-days: 2
+          retention-days: 7
 
   publish-image:
     name: publish versioned image to GHCR
@@ -188,14 +223,125 @@ jobs:
           set -euo pipefail
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
-      - name: publish exact smoke-tested image under matching version tag
+      - name: inspect existing versioned image tag read-only before publishing
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          image_id="$(docker image inspect --format '{{.Id}}' "$LOCAL_IMAGE")"
+          registry_repo="${GHCR_IMAGE#ghcr.io/}"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+
+          token_json="$(curl --fail --silent --show-error \
+            --user "${GITHUB_ACTOR}:${GHCR_TOKEN}" \
+            --get "https://ghcr.io/token" \
+            --data-urlencode "service=ghcr.io" \
+            --data-urlencode "scope=repository:${registry_repo}:pull")"
+          registry_token="$(printf '%s' "$token_json" | jq -r '.token // empty')"
+          if [ -z "$registry_token" ]; then
+            echo "GHCR token response did not contain a token; refusing to publish" >&2
+            exit 1
+          fi
+
+          fetch_manifest() {
+            local reference="$1" output="$2" accept="$3" code
+            if ! code="$(curl --silent --show-error --output "$output" \
+              --write-out '%{http_code}' \
+              --header "Authorization: Bearer ${registry_token}" \
+              --header "Accept: ${accept}" \
+              "https://ghcr.io/v2/${registry_repo}/manifests/${reference}")"; then
+              echo "network error checking GHCR manifest ${reference}; refusing to publish" >&2
+              return 1
+            fi
+            printf '%s' "$code"
+          }
+
+          accept_all="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json"
+          status="$(fetch_manifest "$RELEASE_TAG" "$work/manifest.json" "$accept_all")"
+          case "$status" in
+            404)
+              error_code="$(jq -r '.errors[0].code // empty' "$work/manifest.json" 2>/dev/null || true)"
+              case "$error_code" in
+                MANIFEST_UNKNOWN|NAME_UNKNOWN)
+                  echo "versioned image ${GHCR_IMAGE}:${RELEASE_TAG} is definitively absent"
+                  printf 'IMAGE_TAG_STATE=absent\n' >> "$GITHUB_ENV"
+                  ;;
+                *)
+                  echo "GHCR returned 404 without MANIFEST_UNKNOWN/NAME_UNKNOWN; treating existence as unknown and refusing to publish" >&2
+                  exit 1
+                  ;;
+              esac
+              ;;
+            200)
+              remote_config="$(jq -r '.config.digest // empty' "$work/manifest.json")"
+              if [ -z "$remote_config" ]; then
+                media_type="$(jq -r '.mediaType // empty' "$work/manifest.json")"
+                case "$media_type" in
+                  application/vnd.oci.image.index.v1+json|application/vnd.docker.distribution.manifest.list.v2+json)
+                    ;;
+                  *)
+                    echo "existing image tag has an unrecognized manifest format; refusing to overwrite" >&2
+                    exit 1
+                    ;;
+                esac
+                platform_count="$(jq '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")] | length' "$work/manifest.json")"
+                if [ "$platform_count" -ne 1 ]; then
+                  echo "existing image tag is not a single linux/amd64 image; refusing to overwrite" >&2
+                  exit 1
+                fi
+                child_digest="$(jq -r '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest' "$work/manifest.json")"
+                child_status="$(fetch_manifest "$child_digest" "$work/child.json" \
+                  "application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json")"
+                if [ "$child_status" != "200" ]; then
+                  echo "could not inspect existing child manifest (HTTP ${child_status}); refusing to overwrite" >&2
+                  exit 1
+                fi
+                remote_config="$(jq -r '.config.digest // empty' "$work/child.json")"
+              fi
+              if [ -z "$remote_config" ]; then
+                echo "existing image manifest has no config digest; refusing to overwrite" >&2
+                exit 1
+              fi
+              if [ "$remote_config" = "$image_id" ]; then
+                echo "existing ${GHCR_IMAGE}:${RELEASE_TAG} matches verified image ${image_id}; skipping push"
+                printf 'IMAGE_TAG_STATE=match\n' >> "$GITHUB_ENV"
+              else
+                echo "refusing to overwrite ${GHCR_IMAGE}:${RELEASE_TAG}: remote config ${remote_config} differs from verified image ${image_id}" >&2
+                exit 1
+              fi
+              ;;
+            401|403)
+              echo "GHCR authentication/authorization failed checking existing image tag (HTTP ${status}); refusing to publish" >&2
+              exit 1
+              ;;
+            *)
+              echo "could not determine whether ${GHCR_IMAGE}:${RELEASE_TAG} exists (HTTP ${status}); refusing to publish" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: publish or confirm exact smoke-tested image under matching version tag
         shell: bash
         run: |
           set -euo pipefail
           image_id="$(docker image inspect --format '{{.Id}}' "$LOCAL_IMAGE")"
           target="${GHCR_IMAGE}:${RELEASE_TAG}"
-          docker tag "$image_id" "$target"
-          docker push "$target"
+          case "${IMAGE_TAG_STATE:-}" in
+            absent)
+              docker tag "$image_id" "$target"
+              docker push "$target"
+              ;;
+            match)
+              echo "${target} already contains verified image ${image_id}; preserving existing tag"
+              ;;
+            *)
+              echo "unexpected existing image tag state: ${IMAGE_TAG_STATE:-unset}" >&2
+              exit 1
+              ;;
+          esac
           docker manifest inspect "$target" >/dev/null
 
   publish-release:
@@ -234,9 +380,10 @@ jobs:
           fi
 
           existing="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-            --jq '.[].tag_name')"
-          if printf '%s\n' "$existing" | grep -Fxq -- "$RELEASE_TAG"; then
-            printf 'release %s already exists; refusing to overwrite or mutate it\n' "$RELEASE_TAG" >&2
+            | jq -r --arg tag "$RELEASE_TAG" '.[] | select(.tag_name == $tag) | .id')"
+          if [ -n "$existing" ]; then
+            printf 'release or draft for %s already exists (id(s): %s); refusing to overwrite or mutate it\n' \
+              "$RELEASE_TAG" "$existing" >&2
             exit 1
           fi
 
@@ -250,17 +397,16 @@ jobs:
             "Installation and runtime dependencies: docs/releases.md")"
 
           draft_id=""
-          published=0
-          cleanup() {
+          preserve_draft() {
             local status=$?
             trap - EXIT
-            if [ -n "$draft_id" ] && [ "$published" -ne 1 ]; then
-              gh api --method DELETE \
-                "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" >/dev/null 2>&1 || true
+            if [ "$status" -ne 0 ] && [ -n "$draft_id" ]; then
+              printf 'release publication failed; preserved release id %s (no automatic deletion) for manual recovery\n' \
+                "$draft_id" >&2
             fi
             exit "$status"
           }
-          trap cleanup EXIT
+          trap preserve_draft EXIT
 
           release_json="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases" \
             -f tag_name="$RELEASE_TAG" \
@@ -297,16 +443,54 @@ jobs:
           upload_asset "${RUNNER_TEMP}/release/${RELEASE_ASSET}" "$RELEASE_ASSET"
           upload_asset "${RUNNER_TEMP}/release/${RELEASE_ASSET}.sha256" "${RELEASE_ASSET}.sha256"
 
-          assets="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" \
-            --jq '.assets[].name')"
-          printf '%s\n' "$assets" | grep -Fxq -- "$RELEASE_ASSET"
-          printf '%s\n' "$assets" | grep -Fxq -- "${RELEASE_ASSET}.sha256"
-          if [ "$(printf '%s\n' "$assets" | wc -l)" -ne 2 ]; then
+          asset_size="$(stat -c '%s' "$RELEASE_ASSET")"
+          checksum_size="$(stat -c '%s' "${RELEASE_ASSET}.sha256")"
+          checksum_sha256="$(sha256sum "${RELEASE_ASSET}.sha256" | awk '{print $1}')"
+          assets_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${draft_id}/assets?per_page=100")"
+          if [ "$(printf '%s' "$assets_json" | jq 'length')" -ne 2 ]; then
             echo "release draft does not contain exactly the tar.gz and checksum" >&2
             exit 1
           fi
 
-          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" \
-            -F draft=false >/dev/null
-          published=1
-          printf 'published release %s with two assets\n' "$RELEASE_TAG"
+          verify_asset() {
+            local name="$1" expected_size="$2" expected_sha256="$3"
+            local entries count remote_size remote_digest
+            entries="$(printf '%s' "$assets_json" | jq -c --arg name "$name" '[.[] | select(.name == $name)]')"
+            count="$(printf '%s' "$entries" | jq 'length')"
+            if [ "$count" -ne 1 ]; then
+              printf 'release draft must contain exactly one asset named %s (found %s)\n' "$name" "$count" >&2
+              exit 1
+            fi
+            remote_size="$(printf '%s' "$entries" | jq -r '.[0].size')"
+            remote_digest="$(printf '%s' "$entries" | jq -r '.[0].digest // empty')"
+            if [ "$remote_size" != "$expected_size" ]; then
+              printf 'uploaded asset %s size mismatch: expected %s, got %s\n' \
+                "$name" "$expected_size" "$remote_size" >&2
+              exit 1
+            fi
+            if [ "$remote_digest" != "sha256:${expected_sha256}" ]; then
+              printf 'uploaded asset %s checksum mismatch: expected sha256:%s, got %s\n' \
+                "$name" "$expected_sha256" "${remote_digest:-<missing>}" >&2
+              exit 1
+            fi
+          }
+
+          verify_asset "$RELEASE_ASSET" "$asset_size" "$actual_sha256"
+          verify_asset "${RELEASE_ASSET}.sha256" "$checksum_size" "$checksum_sha256"
+
+          # Response loss during PATCH can leave the release published; inspect
+          # by id and never delete anything automatically.
+          if ! gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" \
+            -F draft=false >/dev/null; then
+            echo "publish request returned an error; checking release state by id" >&2
+          fi
+          release_state="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" \
+            --jq '[.draft, (.published_at // "")] | @tsv')"
+          IFS=$'\t' read -r final_draft published_at <<<"$release_state"
+          if [ "$final_draft" = "false" ] && [ -n "$published_at" ]; then
+            printf 'published release %s with two verified assets\n' "$RELEASE_TAG"
+          else
+            printf 'release publication not confirmed (id %s, draft=%s); preserved for manual recovery\n' \
+              "$draft_id" "$final_draft" >&2
+            exit 1
+          fi
