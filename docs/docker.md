@@ -21,21 +21,22 @@ CI publishes the image from the root `Dockerfile` to
 `ghcr.io/kapsikkum/meltingface:main`. The tagged release workflow publishes the
 exact smoke-tested image under the matching version tag, for example
 `ghcr.io/kapsikkum/meltingface:v0.1.0`; a tag push never updates `:main`.
-Treat a tag as available only after the workflow has published it. Until then,
-or for a local build, build from a checkout:
+Treat a tag as available only after the workflow has published it. GHCR
+package visibility and private-package access have not been verified. Until
+then, or for a local build, build from a checkout:
 
 ```sh
 docker build --pull -t meltingface:local .
 ```
 
 The `.dockerignore` is an allowlist: only `Cargo.toml`, `Cargo.lock`, `crates/`
-and `migrations/` enter the build context. `.git`, `.serena`, environment
-files, data directories and `target/` are excluded.
+and `migrations/` enter the build context. Hidden VCS or tooling directories,
+environment files, data directories and `target/` are excluded.
 
-If the GHCR package is private, authenticate before pulling. Use a GitHub token
-that can read packages (for a classic token, `read:packages`):
+If pulling requires authentication, use a GitHub token that can read packages
+(for a classic token, `read:packages`):
 
-```sh
+```bash
 read -r -s -p 'GHCR token: ' GHCR_TOKEN; printf '\n'
 printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u YOUR_GITHUB_USERNAME --password-stdin
 unset GHCR_TOKEN
@@ -50,8 +51,9 @@ installation, checksum verification, and runtime dependencies.
 ## Run with a persistent named volume
 
 Bind the published port to localhost for local use, and always pass the
-external URL that clients use as `--public-url`. The default
-`--listen 0.0.0.0:8080` is required inside the container; it is not the public
+external URL that clients use as `--public-url`. The image's default command
+passes `--listen 0.0.0.0:8080` so the published port reaches the container;
+keep that listen address when overriding the command. It is not the public
 URL.
 
 ```sh
@@ -102,6 +104,7 @@ docker run -d --name meltingface \
   -p 127.0.0.1:8080:8080 \
   -v meltingface-data:/data \
   -v /etc/meltingface/config.toml:/etc/meltingface/config.toml:ro \
+  -e MELT_CONFIG=/etc/meltingface/config.toml \
   --env-file /run/secrets/meltingface.env \
   "$IMAGE" \
   serve --config /etc/meltingface/config.toml \
@@ -109,11 +112,12 @@ docker run -d --name meltingface \
   --public-url https://hf.example.com
 ```
 
-Omit the config bind mount and `--config` when using built-in defaults, and
-omit `--env-file` when no runtime secrets are needed. `--public-url` or
-`MELT_PUBLIC_URL` must be the external URL clients use. Upstream tokens use
-the environment variable names referenced in the config; never put token
-values in the Dockerfile, Compose files, build arguments or image layers.
+Omit the config bind mount, `--config`, and `MELT_CONFIG` when using built-in
+defaults, and omit `--env-file` when no runtime secrets are needed.
+`--public-url` or `MELT_PUBLIC_URL` must be the external URL clients use.
+Upstream tokens use the environment variable names referenced in the config;
+never put token values in the Dockerfile, Compose files, build arguments or
+image layers.
 
 ### First admin user and CLI
 
@@ -134,17 +138,21 @@ docker exec meltingface melt admin token create --data-dir /data \
 
 The token is printed once; store it securely. The CLI's `--password` argument
 can be visible briefly in process listings inside the container, so run this on
-a trusted host. Use `read` scope for download-only clients. If the service uses
-a custom `db_url` or mounted config, pass the same `MELT_CONFIG` and
-`MELT_DB_URL` environment to admin commands.
+a trusted host. Use `read` scope for download-only clients. The admin CLI has
+no `--config` flag and reads `MELT_CONFIG` from the environment. When using a
+mounted config, set `MELT_CONFIG` on the container as in the example above
+(inherited by `docker exec`) or pass
+`-e MELT_CONFIG=/etc/meltingface/config.toml` to each admin `docker exec`. If
+the service uses a custom `db_url` without a config file, pass the same value
+with `MELT_DB_URL`.
 
 ### Back up, restore and verify
 
 For local storage, stop the service before a backup or restore. Never copy a
 live SQLite database with `cp`. The built-in commands use `VACUUM INTO`,
 verify the snapshot, and include `secret.key`; protect the backup because it
-contains private repository data and the server signing key. Full background is
-in [storage](storage.md).
+contains private repository data and the server signing key. See
+[storage](storage.md) for full background.
 
 ```sh
 IMAGE=meltingface:local

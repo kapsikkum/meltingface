@@ -31,11 +31,15 @@ Tag pushes never update `ghcr.io/kapsikkum/meltingface:main`. The moving
 release job uses the workflow's default token limited to `contents: write`;
 the GHCR job separately uses `packages: write` and `contents: read`.
 
-For `v0.1.0`, the matching container image is
-`ghcr.io/kapsikkum/meltingface:v0.1.0` and the release assets are:
+A successful `v0.1.0` release run publishes the container image
+`ghcr.io/kapsikkum/meltingface:v0.1.0` and these release assets:
 
 - `melt-v0.1.0-linux-x86_64.tar.gz`
 - `melt-v0.1.0-linux-x86_64.tar.gz.sha256`
+
+These names are outputs of the release workflow; the image tag and assets are
+not available until that workflow has published them. GHCR package visibility
+and private-package access have not been verified.
 
 ## Install the Linux x86_64 release
 
@@ -52,12 +56,14 @@ curl -fLO "${BASE_URL}/${ASSET}.sha256"
 sha256sum -c "${ASSET}.sha256"
 
 tar -xzf "${ASSET}"
-install -m 0755 melt "$HOME/.local/bin/melt"
+install -D -m 0755 melt "$HOME/.local/bin/melt"
+export PATH="$HOME/.local/bin:$PATH"
 melt --version   # prints melt 0.1.0 (the tag without the leading v)
 ```
 
 Use `sudo install -m 0755 melt /usr/local/bin/melt` for a system-wide install.
-Run `sha256sum -c` before extracting or executing the binary. The checksum
+If you prefer not to change `PATH`, run `$HOME/.local/bin/melt` directly. Run
+`sha256sum -c` before extracting or executing the binary. The checksum
 file names the archive in the current directory, so verify it from the
 directory that contains both downloaded files.
 
@@ -101,7 +107,8 @@ SQLite development headers at runtime. For the container image, see the
 ## Container image releases
 
 Each tagged release publishes the exact image artifact that passed the
-container smoke test, under the same version tag:
+container smoke test, under the same version tag. The tag is available only
+after the workflow has published it:
 
 ```sh
 docker pull ghcr.io/kapsikkum/meltingface:v0.1.0
@@ -109,6 +116,6 @@ docker pull ghcr.io/kapsikkum/meltingface:v0.1.0
 
 The image is `linux/amd64`, runs as the non-root `10001:10001` user, and
 includes `git`, `git-lfs`, `libsqlite3-0`, and `ca-certificates`. `:main`
-remains the moving build of the main branch. If the GHCR package is private,
-authenticate with a token that can read packages as described in the
+remains the moving build of the main branch. If pulling requires
+authentication, use a token that can read packages as described in the
 [Docker guide](docker.md#container-image).
