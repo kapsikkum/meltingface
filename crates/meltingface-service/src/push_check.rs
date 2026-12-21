@@ -1,8 +1,10 @@
 //! Server-owned pre-receive hook and repo-scoped LFS validation.
 
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use meltingface_core::HfError;
@@ -18,9 +20,11 @@ use tokio::{
     net::{UnixListener, UnixStream},
     task::JoinHandle,
 };
+use uuid::Uuid;
 
 use crate::error::{db_error, store_error};
 use crate::quota::{quota_error, quota_objects};
+use crate::write_fence::WriteFence;
 use crate::Hub;
 
 const HOOK_EXE_ENV: &str = "MELT_PUSH_HOOK_EXE";
@@ -33,6 +37,8 @@ const PUBLICATION_ENV: &str = "MELT_PUSH_PUBLICATION";
 const ZERO: &str = "0000000000000000000000000000000000000000";
 const MAX_UPDATES: usize = 4096;
 const MAX_UPDATE_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(unix)]
+const AUTHORIZE_PREFIX: &[u8; 4] = b"pub:";
 pub(crate) const SCAN_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(unix)]
 const HOOK_SHELL: &str = match option_env!("MELT_HOOK_SHELL") {
@@ -45,8 +51,26 @@ pub struct PushHook {
     dir: PathBuf,
     executable: PathBuf,
     server_cwd: PathBuf,
+    pending: PendingPushes,
     #[cfg(unix)]
     metadata_task: JoinHandle<()>,
+}
+
+type PendingPushes = Arc<Mutex<HashMap<Uuid, WriteFence>>>;
+
+/// Clears a publication that never reached the hook (spawn failure, invalid
+/// pack, cancellation). The HTTP reaper keeps it alive through child exit.
+pub struct PushAdmission {
+    pending: PendingPushes,
+    publication: Uuid,
+}
+
+impl Drop for PushAdmission {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.publication);
+        }
+    }
 }
 
 impl PushHook {
@@ -67,11 +91,13 @@ impl PushHook {
                 return Err(err.into());
             }
         };
+        let pending = PendingPushes::default();
         let hook = Self {
             dir,
             executable,
             server_cwd,
-            metadata_task: tokio::spawn(serve_metadata(listener, store)),
+            pending: pending.clone(),
+            metadata_task: tokio::spawn(serve_metadata(listener, store, pending)),
         };
         let path = hook.dir.join(PRE_RECEIVE_HOOK);
         std::fs::OpenOptions::new()
@@ -137,6 +163,20 @@ impl PushHook {
             ],
         }
     }
+
+    /// Register a one-shot callback. The hook receives only the existing opaque
+    /// publication UUID, not the proof or actor that it references here.
+    pub fn admit(&self, publication: Uuid, fence: WriteFence) -> Result<PushAdmission, HfError> {
+        let mut pending = self.pending.lock().map_err(|_| invalid_input())?;
+        match pending.entry(publication) {
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(fence),
+            std::collections::hash_map::Entry::Occupied(_) => return Err(invalid_input()),
+        };
+        Ok(PushAdmission {
+            pending: self.pending.clone(),
+            publication,
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -172,6 +212,9 @@ pub async fn pre_receive() -> anyhow::Result<()> {
         Ok(Ok(())) => Ok(()),
         Ok(Err(HfError::BadRequest(message))) => Err(anyhow::anyhow!(message)),
         Ok(Err(HfError::QuotaExceeded)) => Err(anyhow::anyhow!(HfError::QuotaExceeded.message())),
+        Ok(Err(HfError::Forbidden)) => {
+            Err(anyhow::anyhow!("Git push authorization no longer valid"))
+        }
         Ok(Err(_)) => Err(anyhow::anyhow!("Could not validate Git push LFS objects")),
         Err(_) => Err(anyhow::anyhow!(
             "Git push LFS validation timed out; try smaller pushes"
@@ -185,11 +228,25 @@ async fn check_push() -> Result<(), HfError> {
         .take((MAX_UPDATE_BYTES + 1) as u64)
         .read_to_end(&mut input)
         .await?;
+    if input.is_empty() {
+        return Ok(()); // installation probe or no ref updates
+    }
     let tips = parse_updates(&input)?;
-    if tips.is_empty() {
-        return Ok(()); // probe, no-op or only deletions; no DB required
+    let socket = PathBuf::from(env(SOCKET_ENV)?);
+    let publication = env(PUBLICATION_ENV)?
+        .into_string()
+        .map_err(|_| invalid_input())?;
+    if !tips.is_empty() {
+        check_push_lfs(&tips, &socket, &publication).await?;
     }
 
+    // Always revalidate, including deletion-only pushes and pushes without
+    // LFS pointers. Ask after scanning/reserving, while Git is still in
+    // pre-receive and cannot publish refs. Denial triggers normal recovery.
+    hook_authorize(&socket, &publication).await
+}
+
+async fn check_push_lfs(tips: &[String], socket: &Path, publication: &str) -> Result<(), HfError> {
     // Git executes pre-receive in the bare repo. Quarantine paths are relative
     // to that dir if Git did not make them absolute. The DB URL may instead be
     // relative to the server's working directory; restore it in this process.
@@ -198,7 +255,7 @@ async fn check_push() -> Result<(), HfError> {
     std::env::set_current_dir(PathBuf::from(env(SERVER_CWD_ENV)?))?;
     let before = GitRepo::open(&repo)?.snapshot_refs().await?;
     let pointers =
-        scan::introduced_pointers(&repo, &tips, Baseline::Snapshot(&before), &objects).await?;
+        scan::introduced_pointers(&repo, tips, Baseline::Snapshot(&before), &objects).await?;
     if pointers.is_empty() {
         return Ok(());
     }
@@ -209,15 +266,11 @@ async fn check_push() -> Result<(), HfError> {
     let url = env(DB_URL_ENV)?
         .into_string()
         .map_err(|_| invalid_input())?;
-    let socket = PathBuf::from(env(SOCKET_ENV)?);
-    let publication = env(PUBLICATION_ENV)?
-        .into_string()
-        .map_err(|_| invalid_input())?;
     let db = Db::connect_live_for_push(&url).await.map_err(db_error)?;
     let now = meltingface_db::now();
     for pointer in &pointers {
         if !has_claim(&db, &repo_id, pointer, now).await?
-            || hook_size(&socket, pointer.oid()).await? != Some(pointer.size())
+            || hook_size(socket, pointer.oid()).await? != Some(pointer.size())
         {
             return Err(HfError::BadRequest(format!(
                 "LFS object {} has not been uploaded for this repository at the declared size ({} bytes), \
@@ -231,7 +284,7 @@ async fn check_push() -> Result<(), HfError> {
             .iter()
             .map(|pointer| (pointer.oid(), pointer.size())),
     )?;
-    db.reserve_git_publication(&publication, &repo_id, &quota, &before)
+    db.reserve_git_publication(publication, &repo_id, &quota, &before)
         .await
         .map_err(quota_error)?;
     Ok(())
@@ -274,22 +327,34 @@ async fn blob_size(store: &dyn BlobStore, oid: &Oid) -> Result<Option<u64>, HfEr
     }
 }
 
-// The socket is in the private 0700 hook directory. Only the hook's local
-// process can ask for metadata, and it checks its repo/size claim first.
+// The socket is in the private 0700 hook directory. The hook checks its repo
+// claim before asking for metadata and consumes a one-time push admission.
 // One fixed-size request and reply per connection; no paths or secrets.
 #[cfg(unix)]
-async fn serve_metadata(listener: UnixListener, store: DynBlobStore) {
+async fn serve_metadata(listener: UnixListener, store: DynBlobStore, pending: PendingPushes) {
     let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
     while let Ok(permit) = permits.clone().acquire_owned().await {
         let Ok((mut client, _)) = listener.accept().await else {
             break;
         };
         let store = store.clone();
+        let pending = pending.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _ = tokio::time::timeout(SCAN_TIMEOUT, async {
                 let mut request = [0_u8; 64];
                 client.read_exact(&mut request).await?;
+                if request.starts_with(AUTHORIZE_PREFIX) {
+                    let fence = std::str::from_utf8(&request[4..40])
+                        .ok()
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                        .and_then(|id| pending.lock().ok()?.remove(&id));
+                    let mut reply = [0_u8; 9];
+                    if let Some(fence) = fence {
+                        reply[0] = u8::from(fence.check().await.is_ok());
+                    }
+                    return client.write_all(&reply).await;
+                }
                 let oid = std::str::from_utf8(&request)
                     .ok()
                     .and_then(|s| Oid::from_hex(s).ok());
@@ -310,6 +375,29 @@ async fn serve_metadata(listener: UnixListener, store: DynBlobStore) {
             .await;
         });
     }
+}
+
+#[cfg(unix)]
+async fn hook_authorize(socket: &Path, publication: &str) -> Result<(), HfError> {
+    let mut request = [0_u8; 64];
+    request[..4].copy_from_slice(AUTHORIZE_PREFIX);
+    if publication.len() != 36 {
+        return Err(invalid_input());
+    }
+    request[4..40].copy_from_slice(publication.as_bytes());
+    let mut client = UnixStream::connect(socket).await?;
+    client.write_all(&request).await?;
+    let mut reply = [0_u8; 9];
+    client.read_exact(&mut reply).await?;
+    if reply[0] != 1 {
+        return Err(HfError::Forbidden);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn hook_authorize(_socket: &Path, _publication: &str) -> Result<(), HfError> {
+    Err(invalid_input())
 }
 
 #[cfg(unix)]

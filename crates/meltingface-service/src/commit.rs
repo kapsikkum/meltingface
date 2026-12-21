@@ -25,7 +25,7 @@
 
 use std::collections::BTreeMap;
 
-use meltingface_auth::{Action, Actor};
+use meltingface_auth::Actor;
 use meltingface_core::HfError;
 use meltingface_db::Repo;
 use meltingface_git::{CommitBuilder, GitRepo, RefExpect, Signature, SERVER_EMAIL, SERVER_NAME};
@@ -34,6 +34,7 @@ use meltingface_store::{LfsPointer, Oid, StoreError};
 use crate::error::store_error;
 use crate::hub::Hub;
 use crate::quota::quota_objects;
+use crate::write_fence::WriteFence;
 
 /// Path of the model card inside a repository.
 const README: &str = "README.md";
@@ -134,42 +135,30 @@ pub struct AppliedCommit {
 }
 
 impl Hub {
-    /// Apply a commit to `rev` (a branch name) on behalf of `actor`.
+    /// Apply a commit to `rev` (a branch name) using a live request credential.
     ///
     /// `create_pr` allocates `refs/pr/N` off the branch tip instead of moving the
     /// branch, mirroring `?create_pr=1`.
     pub async fn apply_commit(
         &self,
-        repo: &Repo,
+        fence: &WriteFence,
         rev: &str,
         plan: &CommitPlan,
-        actor: &Actor,
         create_pr: bool,
     ) -> Result<AppliedCommit, HfError> {
-        crate::repo_admin::ensure_writable(repo)?;
         if plan.ops.is_empty() {
             return Err(HfError::BadRequest("commit has no operations".into()));
         }
 
-        let git = self.open_git(repo)?;
         // Serialise against `git receive-pack` for this repository.
-        let _guard = self.lock_push(&repo.id).await;
-        let current = self
-            .db
-            .repo_by_id(&repo.id)
-            .await
-            .map_err(crate::db_error)?
-            .ok_or(HfError::RepoNotFound)?;
-        if current.namespace != repo.namespace || current.name != repo.name {
-            return Err(HfError::Conflict("Repository changed; retry".into()));
-        }
-        crate::repo_admin::ensure_writable(&current)?;
-        self.authorize(actor, &current, Action::Write).await?;
+        let _guard = self.lock_push(&fence.repo().id).await;
+        let (repo, actor) = fence.check().await?;
+        let git = self.open_git(&repo)?;
         self.recover_quota_publications(Some(&repo.id)).await?;
 
         let branch = branch_name(rev)?;
-        let base = self.base_commit(repo, &git, &branch).await?;
-        let lfs_objects = self.check_lfs_objects(repo, plan).await?;
+        let base = self.base_commit(&repo, &git, &branch).await?;
+        let lfs_objects = self.check_lfs_objects(&repo, plan).await?;
         let published = published_lfs(plan, &lfs_objects);
         let objects = quota_objects(published.values().map(|object| (&object.oid, object.size)))?;
         let mut reservation = self.reserve_lfs(&repo.id, objects, true).await?;
@@ -198,6 +187,7 @@ impl Hub {
                         &author,
                         &committer,
                         &message,
+                        fence,
                     )
                     .await
                 } else {
@@ -214,7 +204,14 @@ impl Hub {
                     let mut builder = git.commit_builder(parent.as_deref());
                     apply_ops(&mut builder, plan, &lfs_objects)?;
                     let outcome = builder
-                        .commit(author, committer, &message, &branch, expect)
+                        .commit_checked(
+                            author,
+                            committer,
+                            &message,
+                            &branch,
+                            expect,
+                            fence.before_ref_update(),
+                        )
                         .await
                         .map_err(cas_conflict)?;
                     Ok((outcome.commit, None, outcome.no_change))
@@ -222,7 +219,7 @@ impl Hub {
             })
             .await?;
 
-        self.after_commit(repo, plan, &commit, actor, pull_request)
+        self.after_commit(&repo, plan, &commit, &actor, pull_request)
             .await?;
 
         Ok(AppliedCommit {
@@ -346,6 +343,7 @@ impl Hub {
         author: &Signature,
         committer: &Signature,
         message: &str,
+        fence: &WriteFence,
     ) -> Result<(String, Option<u64>, bool), HfError> {
         let mut attempt = 0;
         loop {
@@ -354,12 +352,13 @@ impl Hub {
             let mut builder = git.commit_builder(base);
             apply_ops(&mut builder, plan, lfs_objects)?;
             let result = builder
-                .commit(
+                .commit_checked(
                     author.clone(),
                     committer.clone(),
                     message,
                     &reference,
                     RefExpect::MustNotExist,
+                    fence.before_ref_update(),
                 )
                 .await;
             match result {

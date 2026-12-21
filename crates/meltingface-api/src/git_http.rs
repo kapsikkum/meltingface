@@ -32,9 +32,11 @@ use meltingface_auth::{Action, Actor};
 use meltingface_core::{HfError, RepoId, RepoType};
 use meltingface_db::Repo;
 use meltingface_git::{smart_http, GitRepo};
+use meltingface_service::write_fence::WriteFence;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio_util::io::ReaderStream;
 
+use crate::auth::AuthActor;
 use crate::error::ApiError;
 use crate::route::GitService;
 use crate::state::AppState;
@@ -82,7 +84,7 @@ pub async fn info_refs(
 /// `POST /{repo}[.git]/git-{upload,receive}-pack`.
 pub async fn rpc(
     state: &AppState,
-    actor: &Actor,
+    actor: &AuthActor,
     headers: &HeaderMap,
     repo_type: RepoType,
     id: &RepoId,
@@ -95,26 +97,29 @@ pub async fn rpc(
     };
     let push = service == smart_http::Service::ReceivePack;
 
-    let (repo, git) = match load(state, actor, repo_type, id, service).await {
+    let (repo, git) = match load(state, &actor.0, repo_type, id, service).await {
         Ok(loaded) => loaded,
         Err(response) => return response,
     };
 
     // Serialize pushes to one repository: the ref snapshot must not interleave
     // with another push's receive-pack run.
-    let push_lock = if push {
+    let (repo, push_lock) = if push {
         let lock = state.hub.lock_push(&repo.id).await;
-        match state.hub.find_repo(repo_type, id).await {
-            Ok(Some(current)) if current == repo => {}
-            Ok(_) => return git_error(HfError::Conflict("Repository changed; retry".into())),
+        let fence = match WriteFence::new(&state.hub.db, &repo, actor.1.as_ref()) {
+            Ok(fence) => fence,
             Err(err) => return git_error(err),
-        }
+        };
+        let (current, _) = match fence.check().await {
+            Ok(current) => current,
+            Err(err) => return git_error(err),
+        };
         if let Err(err) = state.hub.recover_quota_publications(Some(&repo.id)).await {
             return git_error(err);
         }
-        Some(lock)
+        (current, Some((lock, fence)))
     } else {
-        None
+        (repo, None)
     };
 
     let before = if push {
@@ -139,13 +144,21 @@ pub async fn rpc(
     // whose history needs LFS objects this repository cannot serve is refused
     // while the objects are still in quarantine, so no reference moves.
     let push_hook = if push { state.push_hook.clone() } else { None };
-    let publication = uuid::Uuid::new_v4().to_string();
-    let guard = match &push_hook {
-        Some(hook) => Some(hook.spec(&state.hub, &repo, &publication)),
-        None if push => {
-            return git_error(HfError::Internal(anyhow::anyhow!("push hook unavailable")))
+    let publication_id = uuid::Uuid::new_v4();
+    let publication = publication_id.to_string();
+    let (guard, push_cleanup) = match (&push_hook, push_lock) {
+        (Some(hook), Some((lock, fence))) => {
+            let admission = match hook.admit(publication_id, fence) {
+                Ok(admission) => admission,
+                Err(err) => return git_error(err),
+            };
+            (
+                Some(hook.spec(&state.hub, &repo, &publication)),
+                Some((lock, admission)),
+            )
         }
-        None => None,
+        _ if push => return git_error(HfError::Internal(anyhow::anyhow!("push hook unavailable"))),
+        _ => (None, None),
     };
 
     let process = match smart_http::service_rpc(
@@ -171,7 +184,7 @@ pub async fn rpc(
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let hub = Arc::clone(&state.hub);
     tokio::spawn(async move {
-        let _push_lock = push_lock;
+        let _push_cleanup = push_cleanup;
         let _push_hook = push_hook;
         if let Err(err) = exit.wait().await {
             tracing::warn!(repo = %repo.id, service = service.header_name(), error = %err, "git service failed");

@@ -25,6 +25,7 @@ pub mod storage_backend;
 mod storage_path;
 pub mod users;
 pub mod watches;
+pub mod write_fence;
 pub mod xet;
 
 pub use activity::ACTIVITY_QUEUE_CAPACITY;

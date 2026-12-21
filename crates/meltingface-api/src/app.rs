@@ -101,7 +101,7 @@ pub struct ResolveSessionActor(pub Actor);
 
 async fn dispatch(
     State(state): State<Arc<AppState>>,
-    actor: AuthActor,
+    auth: AuthActor,
     session_actor: Option<axum::Extension<ResolveSessionActor>>,
     method: Method,
     uri: Uri,
@@ -114,7 +114,7 @@ async fn dispatch(
         .map(str::to_owned)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    let actor = actor.0;
+    let actor = &auth.0;
     let route = route::parse(uri.path());
     let query = uri.query();
 
@@ -132,7 +132,7 @@ async fn dispatch(
                     Some(session) if !headers.contains_key(http::header::AUTHORIZATION) => {
                         &session.0 .0
                     }
-                    _ => &actor,
+                    _ => actor,
                 };
                 resolve::handle(
                     &state, actor, &method, &headers, repo_type, &id, &revision, &path,
@@ -148,14 +148,14 @@ async fn dispatch(
             if let Some(response) = guard(&method, &GET_OR_HEAD) {
                 response
             } else {
-                repo_info::handle(&state, &actor, repo_type, &id, revision.as_ref(), query).await
+                repo_info::handle(&state, actor, repo_type, &id, revision.as_ref(), query).await
             }
         }
         Route::RepoList { repo_type } => {
             if let Some(response) = guard(&method, &GET_OR_HEAD) {
                 response
             } else {
-                list::handle(&state, &actor, repo_type, query).await
+                list::handle(&state, actor, repo_type, query).await
             }
         }
         Route::Tree {
@@ -167,7 +167,7 @@ async fn dispatch(
             if let Some(response) = guard(&method, &GET_OR_HEAD) {
                 response
             } else {
-                tree::handle(&state, &actor, repo_type, &id, &revision, &path, &uri).await
+                tree::handle(&state, actor, repo_type, &id, &revision, &path, &uri).await
             }
         }
         Route::PathsInfo {
@@ -180,7 +180,7 @@ async fn dispatch(
             } else {
                 match to_bytes(body, MAX_JSON_BODY).await {
                     Ok(bytes) => {
-                        paths_info::handle(&state, &actor, repo_type, &id, &revision, &bytes).await
+                        paths_info::handle(&state, actor, repo_type, &id, &revision, &bytes).await
                     }
                     Err(_) => json_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"),
                 }
@@ -190,7 +190,7 @@ async fn dispatch(
             if let Some(response) = guard(&method, &GET_OR_HEAD) {
                 response
             } else {
-                refs::handle(&state, &actor, repo_type, &id, query).await
+                refs::handle(&state, actor, repo_type, &id, query).await
             }
         }
         Route::Commits {
@@ -201,14 +201,14 @@ async fn dispatch(
             if let Some(response) = guard(&method, &GET_OR_HEAD) {
                 response
             } else {
-                commits::handle(&state, &actor, repo_type, &id, &revision, &uri).await
+                commits::handle(&state, actor, repo_type, &id, &revision, &uri).await
             }
         }
         Route::GitInfoRefs { repo_type, id } => {
             if let Some(response) = guard(&method, &GET_OR_HEAD) {
                 response
             } else {
-                git_http::info_refs(&state, &actor, &headers, query, repo_type, &id).await
+                git_http::info_refs(&state, actor, &headers, query, repo_type, &id).await
             }
         }
         Route::GitRpc {
@@ -219,28 +219,28 @@ async fn dispatch(
             if let Some(response) = guard(&method, &POST_ONLY) {
                 response
             } else {
-                git_http::rpc(&state, &actor, &headers, repo_type, &id, service, body).await
+                git_http::rpc(&state, &auth, &headers, repo_type, &id, service, body).await
             }
         }
         Route::LfsBatch { repo_type, id } => {
             if let Some(response) = guard(&method, &POST_ONLY) {
                 response
             } else {
-                lfs::batch(&state, &actor, &headers, repo_type, &id, body).await
+                lfs::batch(&state, actor, &headers, repo_type, &id, body).await
             }
         }
         Route::LfsLocksVerify { repo_type, id } => {
             if let Some(response) = guard(&method, &GET_OR_POST) {
                 response
             } else {
-                lfs::locks(&state, &actor, &method, repo_type, &id).await
+                lfs::locks(&state, actor, &method, repo_type, &id).await
             }
         }
         Route::LfsObject { repo_type, id, oid } => {
             if let Some(response) = guard(&method, &GET_OR_HEAD) {
                 response
             } else {
-                lfs::object(&state, &actor, &method, &headers, repo_type, &id, &oid).await
+                lfs::object(&state, actor, &method, &headers, repo_type, &id, &oid).await
             }
         }
         Route::LfsUpload { oid } => {
@@ -261,28 +261,28 @@ async fn dispatch(
             if let Some(response) = guard(&method, &POST_ONLY) {
                 response
             } else {
-                repos::create(&state, &actor, body).await
+                repos::create(&state, actor, body).await
             }
         }
         Route::ReposDelete => {
             if let Some(response) = guard(&method, &DELETE_ONLY) {
                 response
             } else {
-                repos::delete(&state, &actor, body).await
+                repos::delete(&state, actor, body).await
             }
         }
         Route::ReposMove => {
             if let Some(response) = guard(&method, &POST_ONLY) {
                 response
             } else {
-                repos::move_repo(&state, &actor, body).await
+                repos::move_repo(&state, actor, body).await
             }
         }
         Route::Settings { repo_type, id } => {
             if let Some(response) = guard(&method, &PUT_ONLY) {
                 response
             } else {
-                repos::settings(&state, &actor, repo_type, &id, body).await
+                repos::settings(&state, actor, repo_type, &id, body).await
             }
         }
         Route::Preupload {
@@ -295,7 +295,7 @@ async fn dispatch(
             } else {
                 match to_bytes(body, MAX_JSON_BODY).await {
                     Ok(bytes) => {
-                        preupload::handle(&state, &actor, repo_type, &id, &revision, &bytes).await
+                        preupload::handle(&state, actor, repo_type, &id, &revision, &bytes).await
                     }
                     Err(_) => json_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"),
                 }
@@ -310,7 +310,7 @@ async fn dispatch(
                 response
             } else {
                 commit::handle(
-                    &state, &actor, &headers, repo_type, &id, &revision, query, body,
+                    &state, &auth, &headers, repo_type, &id, &revision, query, body,
                 )
                 .await
             }
@@ -323,9 +323,9 @@ async fn dispatch(
             if let Some(response) = guard(&method, &POST_OR_DELETE) {
                 response
             } else if method == Method::POST {
-                branches::create_branch(&state, &actor, repo_type, &id, &name, body).await
+                branches::create_branch(&state, &auth, repo_type, &id, &name, body).await
             } else {
-                branches::delete_branch(&state, &actor, repo_type, &id, &name).await
+                branches::delete_branch(&state, &auth, repo_type, &id, &name).await
             }
         }
         Route::Tag {
@@ -339,12 +339,12 @@ async fn dispatch(
                 // On create the path segment is the revision to tag.
                 match meltingface_core::Revision::new(name.clone()) {
                     Ok(revision) => {
-                        branches::create_tag(&state, &actor, repo_type, &id, &revision, body).await
+                        branches::create_tag(&state, &auth, repo_type, &id, &revision, body).await
                     }
                     Err(err) => json_error(StatusCode::BAD_REQUEST, &err.to_string()),
                 }
             } else {
-                branches::delete_tag(&state, &actor, repo_type, &id, &name).await
+                branches::delete_tag(&state, &auth, repo_type, &id, &name).await
             }
         }
         Route::XetToken {
@@ -356,10 +356,10 @@ async fn dispatch(
             if let Some(response) = guard(&method, &GET_ONLY) {
                 response
             } else if write {
-                xet::write_token(&state, &actor, repo_type, &id, &revision, query).await
+                xet::write_token(&state, actor, repo_type, &id, &revision, query).await
             } else {
                 crate::xet_read::read_token(
-                    &state, &actor, &headers, repo_type, &id, &revision, query,
+                    &state, actor, &headers, repo_type, &id, &revision, query,
                 )
                 .await
             }
@@ -372,7 +372,7 @@ async fn dispatch(
                 if let Some(response) = guard(&method, &GET_ONLY) {
                     response
                 } else {
-                    whoami::handle(&state, &actor, &headers).await
+                    whoami::handle(&state, actor, &headers).await
                 }
             }
             _ => not_implemented(&format!("GET|POST /api/{action} (later milestone)")),

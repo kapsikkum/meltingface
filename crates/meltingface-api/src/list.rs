@@ -26,7 +26,7 @@
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use http::header::{HeaderName, HeaderValue};
-use meltingface_auth::Actor;
+use meltingface_auth::{Action, Actor};
 use meltingface_core::{HfError, RepoType};
 use meltingface_db::{Repo, RepoFilter, RepoSort, RepoViewer, DEFAULT_LIMIT, MAX_LIMIT};
 use meltingface_git::EntryKind;
@@ -362,7 +362,10 @@ async fn list(
     for repo in &repos {
         let mut sha = None;
         let mut files = None;
-        if parsed.wants_sha() || parsed.wants_siblings() {
+        // Discovery of a gated repository does not grant access to its Git data.
+        if (parsed.wants_sha() || parsed.wants_siblings())
+            && state.hub.authorize(actor, repo, Action::Read).await.is_ok()
+        {
             if let Ok(git) = state.hub.open_git(repo) {
                 if let Ok(resolved) = git.resolve_rev(&repo.default_branch).await {
                     if parsed.wants_sha() {

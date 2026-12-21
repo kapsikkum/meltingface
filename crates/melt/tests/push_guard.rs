@@ -49,6 +49,13 @@ impl Server {
     }
 
     async fn start_with_backend(s3_addr: Option<SocketAddr>) -> Self {
+        Self::start_with(s3_addr, |_| PathBuf::from(env!("CARGO_BIN_EXE_melt"))).await
+    }
+
+    async fn start_with(
+        s3_addr: Option<SocketAddr>,
+        hook_exe: impl FnOnce(&Path) -> PathBuf,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = Config {
             data_dir: dir.path().join("data"),
@@ -75,7 +82,7 @@ impl Server {
             .expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let base = format!("http://{addr}");
-        let hook = PushHook::install(PathBuf::from(env!("CARGO_BIN_EXE_melt")), hub.store.clone())
+        let hook = PushHook::install(hook_exe(dir.path()), hub.store.clone())
             .await
             .expect("install push hook");
         let state = Arc::new(
@@ -196,6 +203,20 @@ fn push(dir: &Path, url: &str, args: &[&str]) -> Output {
     full.push(url);
     full.extend_from_slice(specs);
     run_git(dir, &full)
+}
+
+fn push_with_token(dir: &Path, url: &str, token: &str, refs: &[&str]) -> Output {
+    git_command(dir)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+        .env(
+            "GIT_CONFIG_VALUE_0",
+            format!("Authorization: Bearer {token}"),
+        )
+        .args(["push", url])
+        .args(refs)
+        .output()
+        .unwrap()
 }
 
 fn server_ref(repo_path: &Path, name: &str) -> Option<String> {
@@ -562,6 +583,239 @@ async fn waiting_branch_creation_does_not_write_to_a_moved_repository() {
     drop(guard);
     assert_eq!(req.await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
     assert_eq!(server_ref(&repo.path, "refs/heads/new"), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_requests_recheck_the_exact_token_after_the_repo_lock() {
+    let server = Server::start().await;
+    let repo = server.create_repo("alice/fenced").await;
+    let local = server.scratch("fenced");
+    init_repo(&local);
+    let head = commit_files(&local, &[("README.md", b"fixture")], "initial ref");
+    let url = format!("{}/{}.git", server.base, repo.id);
+    assert_accepted(&push_with_token(
+        &local,
+        &url,
+        &server.token,
+        &["HEAD:refs/heads/main", "HEAD:refs/tags/old"],
+    ));
+
+    let client = reqwest::Client::new();
+    let cases = [
+        (
+            reqwest::Method::POST,
+            format!("/api/models/{}/commit/main", repo.id),
+            r#"{"summary":"Test commit","files":[{"path":"new.txt","content":"bmV3"}]}"#,
+        ),
+        (
+            reqwest::Method::POST,
+            format!("/api/models/{}/branch/new", repo.id),
+            "{}",
+        ),
+        (
+            reqwest::Method::POST,
+            format!("/api/models/{}/tag/main", repo.id),
+            r#"{"tag":"new"}"#,
+        ),
+        (
+            reqwest::Method::DELETE,
+            format!("/api/models/{}/tag/old", repo.id),
+            "",
+        ),
+        (
+            reqwest::Method::DELETE,
+            format!("/api/models/{}/branch/main", repo.id),
+            "",
+        ),
+        (
+            reqwest::Method::POST,
+            format!("/{}.git/git-receive-pack", repo.id),
+            "",
+        ),
+    ];
+    for (index, (method, path, body)) in cases.into_iter().enumerate() {
+        let name = format!("request-{index}");
+        let token = users::create_token(&server.hub, "alice", &name, "write")
+            .await
+            .unwrap();
+        let hash = meltingface_auth::hash_token(&token);
+        let hold = server.hub.lock_push(&repo.uuid).await;
+        let request = client
+            .request(method, format!("{}{}", server.base, path))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(body);
+        let response = tokio::spawn(request.send());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if server
+                    .hub
+                    .db
+                    .token_by_hash(&hash)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .last_used_at
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("request authenticated");
+        assert!(!response.is_finished());
+        assert!(users::revoke_token(&server.hub, "alice", &name)
+            .await
+            .unwrap());
+        drop(hold);
+        let response = response.await.unwrap().unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+        assert_eq!(
+            server_ref(&repo.path, "refs/heads/main"),
+            Some(head.clone())
+        );
+        assert_eq!(server_ref(&repo.path, "refs/tags/old"), Some(head.clone()));
+        assert_eq!(server_ref(&repo.path, "refs/heads/new"), None);
+        assert_eq!(server_ref(&repo.path, "refs/tags/new"), None);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn receive_pack_rechecks_a_deletion_at_the_pre_receive_fence() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = Server::start_with(None, |dir| {
+        let wrapper = dir.join("pre-receive-fixture");
+        // Pause only a live hook, never the installation probe. The bounded
+        // wait keeps the fixture from hanging if a preceding assertion fails.
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!{}\nset -eu\nfixture=${{0%/*}}\n\
+             if [ -n \"${{MELT_PUSH_PUBLICATION:-}}\" ] && [ -f \"$fixture/armed\" ]; then\n\
+               : > \"$fixture/ready\"\n\
+               n=0\n\
+               while [ ! -f \"$fixture/proceed\" ]; do\n\
+                 n=$((n + 1)); [ \"$n\" -lt 100 ] || exit 1; sleep .05\n\
+               done\n\
+             fi\nexec '{}' \"$@\"\n",
+                option_env!("MELT_HOOK_SHELL").unwrap_or("/bin/sh"),
+                env!("CARGO_BIN_EXE_melt"),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        wrapper
+    })
+    .await;
+    let repo = server.create_repo("alice/delete-fence").await;
+    let local = server.scratch("delete-fence");
+    init_repo(&local);
+    let head = commit_files(&local, &[("README.md", b"fixture")], "initial ref");
+    let url = format!("{}/{}.git", server.base, repo.id);
+    assert_accepted(&push_with_token(
+        &local,
+        &url,
+        &server.token,
+        &["HEAD:refs/heads/main", "HEAD:refs/tags/keep"],
+    ));
+    let token = users::create_token(&server.hub, "alice", "pending-deletion", "write")
+        .await
+        .unwrap();
+    std::fs::write(server.dir.path().join("armed"), []).unwrap();
+    let request = tokio::task::spawn_blocking(move || {
+        push_with_token(&local, &url, &token, &[":refs/tags/keep"])
+    });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !server.dir.path().join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("arrived at pre-receive");
+    assert!(
+        users::revoke_token(&server.hub, "alice", "pending-deletion")
+            .await
+            .unwrap()
+    );
+    std::fs::write(server.dir.path().join("proceed"), []).unwrap();
+    assert_refused(
+        &request.await.unwrap(),
+        "Git push authorization no longer valid",
+    );
+    assert_eq!(server_ref(&repo.path, "refs/tags/keep"), Some(head));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gated_list_expansion_keeps_summary_but_requires_read_for_git_metadata() {
+    let server = Server::start().await;
+    let repo = server.create_repo("alice/list-gate").await;
+    let local = server.scratch("list-gate");
+    init_repo(&local);
+    let head = commit_files(&local, &[("weights.txt", b"fixture")], "initial ref");
+    let url = format!("{}/{}.git", server.base, repo.id);
+    assert_accepted(&push_with_token(
+        &local,
+        &url,
+        &server.token,
+        &["HEAD:refs/heads/main"],
+    ));
+    server
+        .hub
+        .db
+        .update_repo_settings(&repo.uuid, None, Some(true), None)
+        .await
+        .unwrap();
+    server
+        .hub
+        .db
+        .create_user("bob", None, None, false)
+        .await
+        .unwrap();
+    let bob = users::create_token(&server.hub, "bob", "reader", "read")
+        .await
+        .unwrap();
+    let owner = users::create_token(&server.hub, "alice", "reader", "read")
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    for query in ["full=true", "expand[]=sha&expand[]=siblings"] {
+        for (token, can_read) in [(None, false), (Some(&bob), false), (Some(&owner), true)] {
+            let req = client.get(format!("{}/api/models?{query}", server.base));
+            let req = match token {
+                Some(token) => req.bearer_auth(token),
+                None => req,
+            };
+            let entries: Vec<serde_json::Value> = req
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let item = entries
+                .iter()
+                .find(|item| item["id"] == repo.id)
+                .expect("discoverable");
+            assert_eq!(item["gated"], "auto");
+            if can_read {
+                assert_eq!(item["sha"], head);
+                assert_eq!(item["siblings"][0]["rfilename"], "weights.txt");
+            } else {
+                assert!(item.get("sha").is_none());
+                assert!(item.get("siblings").is_none());
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

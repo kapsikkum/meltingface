@@ -23,11 +23,13 @@ use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::auth::AuthActor;
 use axum::body::{Body, HttpBody};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use meltingface_auth::{Action, Actor};
+use meltingface_auth::Action;
 use meltingface_core::{HfError, RepoId, RepoType, Revision};
+use meltingface_service::write_fence::WriteFence;
 use meltingface_service::{ensure_writable, AppliedCommit, CommitHeader, CommitOp, CommitPlan};
 use serde_json::{json, Value};
 
@@ -438,7 +440,7 @@ async fn read_plan(body: Body) -> Result<CommitPlan, HfError> {
 #[allow(clippy::too_many_arguments)]
 pub async fn handle(
     state: &AppState,
-    actor: &Actor,
+    actor: &AuthActor,
     headers: &http::HeaderMap,
     repo_type: RepoType,
     id: &RepoId,
@@ -455,7 +457,7 @@ pub async fn handle(
 #[allow(clippy::too_many_arguments)]
 async fn commit(
     state: &AppState,
-    actor: &Actor,
+    actor: &AuthActor,
     headers: &http::HeaderMap,
     repo_type: RepoType,
     id: &RepoId,
@@ -468,13 +470,14 @@ async fn commit(
         .find_repo(repo_type, id)
         .await
         .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::new(HfError::repo_not_found(actor.is_anonymous())))?;
+        .ok_or_else(|| ApiError::new(HfError::repo_not_found(actor.0.is_anonymous())))?;
     state
         .hub
-        .authorize(actor, &repo, Action::Write)
+        .authorize(&actor.0, &repo, Action::Write)
         .await
         .map_err(ApiError::from)?;
     ensure_writable(&repo).map_err(ApiError::from)?;
+    let fence = WriteFence::new(&state.hub.db, &repo, actor.1.as_ref())?;
 
     let pairs = query_pairs(query);
     let create_pr = query_value(&pairs, "create_pr").is_some_and(truthy);
@@ -501,11 +504,10 @@ async fn commit(
     let plan = Arc::new(plan);
     let pending = Arc::clone(&plan);
     let hub = Arc::clone(&state.hub);
-    let actor = actor.clone();
     let revision = revision.as_str().to_owned();
     let repo_id = repo.full_id();
     let applied = tokio::spawn(async move {
-        hub.apply_commit(&repo, &revision, &pending, &actor, create_pr)
+        hub.apply_commit(&fence, &revision, &pending, create_pr)
             .await
     })
     .await
