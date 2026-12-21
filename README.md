@@ -40,11 +40,12 @@ CI publishes the image from the root `Dockerfile` to
 `ghcr.io/kapsikkum/meltingface:main`. Tagged releases publish the exact
 smoke-tested image under the matching tag, for example
 `ghcr.io/kapsikkum/meltingface:v0.1.0`; tag pushes never update `:main`. The
-tag is available only after the workflow has published it. If the GHCR package
-is private, log in with a token that can read packages (`read:packages` for a
-classic token):
+tag is available only after the workflow has published it. GHCR package
+visibility and private-package access have not been verified. If pulling
+requires authentication, log in with a token that can read packages
+(`read:packages` for a classic token):
 
-```sh
+```bash
 read -r -s -p 'GHCR token: ' GHCR_TOKEN; printf '\n'
 printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u YOUR_GITHUB_USERNAME --password-stdin
 unset GHCR_TOKEN
@@ -92,8 +93,10 @@ backups, GHCR details, and native builds on Ubuntu 24.04 or Debian with Rust
 
 ### Release binary (Linux x86_64)
 
-Tagged releases also attach a Linux x86_64 `melt` binary and checksum to the
-GitHub release. For `v0.1.0`:
+Tagged releases also attach a `melt-<tag>-linux-x86_64.tar.gz` archive
+containing the Linux x86_64 `melt` binary, plus its `.sha256` checksum, to the
+GitHub release. These assets are available only after the tag workflow has
+published them. For `v0.1.0`:
 
 ```sh
 VERSION=v0.1.0
@@ -104,11 +107,13 @@ curl -fLO "${BASE_URL}/${ASSET}"
 curl -fLO "${BASE_URL}/${ASSET}.sha256"
 sha256sum -c "${ASSET}.sha256"
 tar -xzf "${ASSET}"
-install -m 0755 melt "$HOME/.local/bin/melt"
+install -D -m 0755 melt "$HOME/.local/bin/melt"
+export PATH="$HOME/.local/bin:$PATH"
 melt --version
 ```
 
-The tarball is a dynamically linked glibc binary built on Ubuntu 24.04 x86_64
+If you prefer not to change `PATH`, run `$HOME/.local/bin/melt` directly. The
+tarball is a dynamically linked glibc binary built on Ubuntu 24.04 x86_64
 (no static/musl or non-x86_64 builds). Runtime dependencies are `git`,
 `git-lfs`, `libsqlite3-0`, and `ca-certificates`; no Rust toolchain or build
 tools are needed. On Debian/Ubuntu:
@@ -173,7 +178,7 @@ See the [API compatibility notes](docs/api-compat.md) and [client test matrix](t
 - **Mirrors:** scheduled sync, upstream discovery, a visual file selector, and pinned upstream commit IDs. Filters and tip-only LFS mirroring can leave some files or historical LFS payloads unavailable.
 - **Access:** private repositories, users, organizations, and scoped tokens. Optional [read-only MCP](docs/mcp.md) for local search, repository inspection, and mirror status.
 - **Storage:** SQLite and local blob storage by default, optional [S3-compatible LFS storage](docs/storage.md), [namespace quotas](docs/storage-quotas.md), offline integrity checks and recovery for local storage. GC reports candidates without deleting them.
-- **Large files:** native Xet uploads and opt-in [native Xet downloads](docs/xet-ingest.md) for verified ingests. Ordinary HTTP remains the default download path. Transfers above 50 GB have not been verified.
+- **Large files:** native Xet uploads and opt-in [native Xet downloads](docs/xet-ingest.md) for verified ingests. Ordinary HTTP remains the default download path. Plain HTTP/LFS downloads above 50 GB are refused by `huggingface_hub`; native Xet transfers above 50 GB have not been verified. Legacy LFS uploads are capped at 64 GiB per object by the server.
 
 ## Development
 

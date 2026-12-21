@@ -10,13 +10,13 @@ For Docker or a plain Cargo build on Ubuntu 24.04/Debian without Nix, see the
 
 ## Add the flake input
 
-In the fleet flake (or any host flake) add the repository as an input:
+In your host flake add the repository as an input:
 
 ```nix
 {
   inputs.meltingface.url = "git+https://github.com/kapsikkum/meltingface";
   # While developing locally, point at the checkout instead:
-  # inputs.meltingface.url = "path:/mnt/nvme-1tb/code/src/web/localhf";
+  # inputs.meltingface.url = "path:/path/to/meltingface";
 }
 ```
 
@@ -173,20 +173,29 @@ nginx terminates TLS; `melt` does not need access to the certificates.
 
 ## Client usage
 
-Point Hugging Face clients at the instance; no local configuration is needed:
+Point Hugging Face clients at the instance; no local configuration is needed.
+A repository and revision must already be imported or mirrored locally; missing
+repositories are not fetched from Hugging Face automatically. The examples use
+`acme/my-model` as the local repository name.
 
 ```sh
 export HF_ENDPOINT=https://hf.example.com
-hf download gpt2
-hf download gpt2 config.json
-python -c 'from transformers import AutoModel; AutoModel.from_pretrained("gpt2")'
+hf download acme/my-model
+hf download acme/my-model config.json
+python -c 'from transformers import AutoConfig; AutoConfig.from_pretrained("acme/my-model")'
+python -c 'from transformers import AutoTokenizer; AutoTokenizer.from_pretrained("acme/my-model")'
 ```
+
+`AutoConfig.from_pretrained()` and `AutoTokenizer.from_pretrained()` are the
+verified Transformers paths. Full model-weight loading with
+`AutoModel.from_pretrained()` and inference have not been verified; see the
+[API compatibility notes](api-compat.md).
 
 Private repositories take a `melt_`-prefixed token as `HF_TOKEN` (read scope is
 enough for downloads; `write` for pushes). Git remotes work too:
 
 ```sh
-git clone https://hf.example.com/gpt2
+git clone https://hf.example.com/acme/my-model
 ```
 
 To force the legacy LFS upload path on 2.x clients, disable Xet on the client:
@@ -243,9 +252,9 @@ sudo -u meltingface melt mirror add --data-dir /var/lib/meltingface \
   --include '*.safetensors' --include '*.json' --schedule 12h \
   meta-llama/some-gated-model
 
-# Several branches and one tag, published together.
+# Two branches and one tag; the upstream default branch is always included.
 sudo -u meltingface melt mirror add --data-dir /var/lib/meltingface \
-  --revision main --revision refs/tags/v1.0 acme/multi-ref
+  --revision main --revision dev --revision refs/tags/v1.0 acme/multi-ref
 
 melt mirror list   --data-dir /var/lib/meltingface
 melt mirror status --data-dir /var/lib/meltingface 3
@@ -260,9 +269,10 @@ melt mirror remove --data-dir /var/lib/meltingface acme/bert
 Behaviour worth knowing before pointing this at a large repo:
 
 - The upstream default branch is discovered with `git ls-remote --symref`, so
-  upstreams that use `master`, `trunk`, or any other name work. Only the
-  revisions listed with `--revision` (default: the upstream HEAD branch) are
-  published; `--revision '*'` publishes every branch.
+  upstreams that use `master`, `trunk`, or any other name work. The revision
+  list includes the upstream default branch even when `--revision` names only
+  other refs, because `HEAD` must resolve; with no `--revision`, only the
+  default branch is published. `--revision '*'` publishes every fetched branch.
 - Git objects are fetched into an isolated staging repository under
   `dataDir/tmp/mirror-staging/` and only selected branch/tag tips are imported.
   A publish is a single `update-ref` transaction, and it only runs after every
@@ -270,17 +280,21 @@ Behaviour worth knowing before pointing this at a large repo:
   see a commit whose files 404, and an interrupted or failed sync leaves all
   previously published refs untouched.
 - Filters only decide **which LFS objects are downloaded**; they never rewrite
-  commits, so commit shas stay identical to upstream. Excluded files exist in
-  the tree and answer `EntryNotFound` on `resolve`.
+  commits, so commit shas stay identical to upstream. Excluded LFS paths remain
+  in the tree as pointers; if their object is not also included through another
+  path, `resolve` answers `EntryNotFound`. Regular Git files (including small
+  files, `.gitattributes`, and cards) are always included in the commit and
+  remain served.
 - Private or gated upstreams create private/gated local repos, and visibility is
   raised *before* the first publish. Narrowing access later is an operator
   decision on the local repo; a sync never makes a repo more visible.
 - Pushes to mirrored repositories are rejected (`403`); mirror them writable by
   importing instead.
-- Disk space is checked from the pointer sizes before the first byte is
-  downloaded (`storage_reserve_bytes` keeps a reserve). Failed jobs retry with
-  exponential backoff and resume from the blob store; a mirror whose job used up
-  its attempts is parked in `error` and is resynced with `melt mirror sync`.
+- Disk space is checked from the selected LFS pointer sizes before the first
+  LFS payload is downloaded (`storage_reserve_bytes` keeps a reserve). Failed
+  jobs retry with exponential backoff and resume from the blob store; a mirror
+  whose job used up its attempts is parked in `error` and is resynced with
+  `melt mirror sync`.
 - Selected Git histories stay intact. LFS objects referenced only by older
   commits are not downloaded by the mirror. `git clone --filter=blob:none`
   still works for the mirrored tips.
