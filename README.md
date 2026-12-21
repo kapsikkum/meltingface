@@ -39,7 +39,8 @@ The completed job published revision `5c38ec7` after downloading 127.3 MiB of we
 CI publishes the image from the root `Dockerfile` to
 `ghcr.io/kapsikkum/meltingface:main`. Tagged releases publish the exact
 smoke-tested image under the matching tag, for example
-`ghcr.io/kapsikkum/meltingface:v0.1.0`; tag pushes never update `:main`. The
+`ghcr.io/kapsikkum/meltingface:v0.1.0`; tag pushes never update `:main`, and
+versioned image tags are not overwritten with different content. The
 tag is available only after the workflow has published it. GHCR package
 visibility and private-package access have not been verified. If pulling
 requires authentication, log in with a token that can read packages

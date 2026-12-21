@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 
 # Build the locked workspace for Debian 12 (bookworm), matching the runtime
-# image's glibc. Rust 1.99.1 is the pinned official toolchain tag.
-FROM rust:1.99.1-bookworm AS builder
+# image's glibc. Rust 1.99.1 is the pinned official toolchain tag; base images
+# are pinned by verified multi-arch index digest.
+FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS builder
 
 WORKDIR /src
 
@@ -27,7 +28,7 @@ RUN cargo build --locked --release -p melt \
     && install -Dm0755 target/release/melt /out/melt \
     && strip --strip-unneeded /out/melt
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 # Runtime dependencies: Git and Git LFS for smart-HTTP, mirroring and imports;
 # the SQLite shared library linked by `melt`; and CA roots for HTTPS upstreams
