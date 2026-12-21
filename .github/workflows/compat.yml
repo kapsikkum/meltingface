@@ -122,9 +122,7 @@ jobs:
       - name: verify artifact and install runtime dependencies
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends git-lfs libsqlite3-0
-          git lfs version
+          bash .github/scripts/ensure-compat-runtime.sh
           cd "$RUNNER_TEMP/bin"
           sha256sum --check melt.sha256
           chmod +x melt
@@ -172,9 +170,7 @@ jobs:
       - name: verify artifact and install runtime dependencies
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends git-lfs libsqlite3-0
-          git lfs version
+          bash .github/scripts/ensure-compat-runtime.sh
           cd "$RUNNER_TEMP/bin"
           sha256sum --check melt.sha256
           chmod +x melt
