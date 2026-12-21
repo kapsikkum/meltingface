@@ -258,7 +258,7 @@ async fn resolve(
     let commit = resolved.commit;
 
     let entry = git
-        .get_entry(&commit, path)
+        .get_entry_at_commit(&commit, path)
         .await
         .map_err(|err| ApiError::from(err).with_commit(commit.clone()))?;
     if entry.kind != EntryKind::File {

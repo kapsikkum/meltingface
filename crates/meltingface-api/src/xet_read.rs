@@ -178,7 +178,7 @@ async fn issue_read_token(
     };
     let git = state.hub.open_git(&repo)?;
     let commit = git.resolve_rev(revision.as_str()).await?.commit;
-    let entry = git.get_entry(&commit, &path).await?;
+    let entry = git.get_entry_at_commit(&commit, &path).await?;
     if entry.kind != EntryKind::File {
         return Err(HfError::EntryNotFound.into());
     }

@@ -32,6 +32,9 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default per-read timeout (not a total request timeout: downloads are long).
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Default total deadline for bounded metadata calls (`repo_info`, LFS batch).
+pub const DEFAULT_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// User agent sent with every upstream request.
 pub const DEFAULT_USER_AGENT: &str = concat!("meltingface/", env!("CARGO_PKG_VERSION"));
 
@@ -56,6 +59,8 @@ pub struct UpstreamConfig {
     pub connect_timeout: Duration,
     /// Read timeout (time between bytes, not for the whole body).
     pub read_timeout: Duration,
+    /// Total deadline for metadata reads and LFS batch requests.
+    pub metadata_timeout: Duration,
     /// Maximum redirects to follow per request.
     pub max_redirects: usize,
 }
@@ -69,7 +74,7 @@ impl Default for UpstreamConfig {
 impl fmt::Debug for UpstreamConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UpstreamConfig")
-            .field("base_url", &self.base_url.as_str())
+            .field("base_url", &crate::error::redact_url(&self.base_url))
             .field("allowlist", &self.allowlist)
             .field(
                 "token",
@@ -82,6 +87,7 @@ impl fmt::Debug for UpstreamConfig {
             .field("user_agent", &self.user_agent)
             .field("connect_timeout", &self.connect_timeout)
             .field("read_timeout", &self.read_timeout)
+            .field("metadata_timeout", &self.metadata_timeout)
             .field("max_redirects", &self.max_redirects)
             .finish()
     }
@@ -104,10 +110,8 @@ impl UpstreamConfig {
     /// Fails with [`MirrorError::EndpointNotAllowed`] when the endpoint origin
     /// is not in `allowlist`, which is the SSRF gate for mirror creation.
     pub fn with_allowlist(base_url: impl AsRef<str>, allowlist: &[&str]) -> MirrorResult<Self> {
-        let raw = base_url.as_ref();
-        let base_url = Url::parse(raw).map_err(|err| {
-            MirrorError::Config(format!("invalid upstream endpoint {raw:?}: {err}"))
-        })?;
+        let base_url = Url::parse(base_url.as_ref())
+            .map_err(|err| MirrorError::Config(format!("invalid upstream endpoint: {err}")))?;
         let allowlist = allowlist
             .iter()
             .map(|entry| Origin::parse(entry))
@@ -119,6 +123,7 @@ impl UpstreamConfig {
             user_agent: DEFAULT_USER_AGENT.to_owned(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             read_timeout: DEFAULT_READ_TIMEOUT,
+            metadata_timeout: DEFAULT_METADATA_TIMEOUT,
             max_redirects: DEFAULT_MAX_REDIRECTS,
         };
         cfg.validate()?;
@@ -140,10 +145,21 @@ impl UpstreamConfig {
     }
 
     /// Override connect and read timeouts.
+    ///
+    /// The total metadata deadline is also clamped to a shorter read timeout so
+    /// a tightening of the per-read limit never leaves metadata unbounded.
     #[must_use]
     pub fn with_timeouts(mut self, connect_timeout: Duration, read_timeout: Duration) -> Self {
         self.connect_timeout = connect_timeout;
         self.read_timeout = read_timeout;
+        self.metadata_timeout = self.metadata_timeout.min(read_timeout);
+        self
+    }
+
+    /// Override the total deadline for bounded metadata calls.
+    #[must_use]
+    pub fn with_metadata_timeout(mut self, metadata_timeout: Duration) -> Self {
+        self.metadata_timeout = metadata_timeout;
         self
     }
 
@@ -173,8 +189,18 @@ impl UpstreamConfig {
         })
     }
 
-    /// Check that the endpoint origin is allowlisted.
+    /// Check that the endpoint origin is allowlisted and the base URL cannot
+    /// carry credentials or query values into request URLs, argv, or logs.
     pub fn validate(&self) -> MirrorResult<()> {
+        if !self.base_url.username().is_empty()
+            || self.base_url.password().is_some()
+            || self.base_url.query().is_some()
+            || self.base_url.fragment().is_some()
+        {
+            return Err(MirrorError::Config(
+                "upstream endpoint must not contain credentials, a query, or a fragment".into(),
+            ));
+        }
         let origin = self.base_origin()?;
         if self.allowlist.contains(&origin) {
             Ok(())
