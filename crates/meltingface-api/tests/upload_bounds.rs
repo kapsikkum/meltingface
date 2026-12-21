@@ -221,6 +221,37 @@ async fn valid_lfs_upload_roundtrip_releases_reservation() {
 }
 
 #[tokio::test]
+async fn concurrent_lfs_uploads_keep_one_verified_blob() {
+    let fx = Fixture::start(0).await;
+    let (_, batch) = fx
+        .batch("upload", json!([{ "oid": OID_HELLO, "size": HELLO.len() }]))
+        .await;
+    let query = action_query(&batch, "upload");
+    let headers = HeaderMap::new();
+    let both_started = Arc::new(tokio::sync::Barrier::new(2));
+    let send = || {
+        let barrier = both_started.clone();
+        let body = Body::from_stream(futures::stream::once(async move {
+            barrier.wait().await;
+            Ok::<_, std::io::Error>(HELLO.to_vec())
+        }));
+        lfs::upload(&fx.state, OID_HELLO, Some(&query), &headers, body)
+    };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(send(), send())
+    })
+    .await
+    .expect("both valid uploads reached staging");
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(
+        fx.hub.store.list().await.unwrap(),
+        [Oid::from_hex(OID_HELLO).unwrap()]
+    );
+    assert_eq!(fx.hub.upload_storage.reserved_bytes(), 0);
+}
+
+#[tokio::test]
 async fn lfs_batch_count_cap_is_rejected() {
     let fx = Fixture::start(0).await;
     let objects: Vec<Value> = (0..=lfs::MAX_BATCH_OBJECTS)
@@ -335,7 +366,7 @@ async fn lfs_signed_upload_checks_target_quota_before_staging() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
-    assert_eq!(response.headers()["x-error-code"], "QuotaExceeded");
+    assert_eq!(response.headers()["x-error-code"], "StorageQuotaExceeded");
     assert_eq!(fx.hub.upload_storage.reserved_bytes(), 0);
     assert_eq!(
         std::fs::read_dir(fx.hub.cfg.data_dir.join("tmp"))
@@ -576,7 +607,7 @@ async fn shard_respects_repo_quota_and_retries_after_capacity_is_restored() {
         .unwrap();
     let response = send().await;
     assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
-    assert_eq!(response.headers()["x-error-code"], "QuotaExceeded");
+    assert_eq!(response.headers()["x-error-code"], "StorageQuotaExceeded");
     assert!(!store.shards().path(&hash).exists());
     assert_eq!(fx.hub.upload_storage.reserved_bytes(), 0);
 

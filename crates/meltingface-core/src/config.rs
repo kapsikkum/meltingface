@@ -46,7 +46,7 @@ pub struct Config {
     pub upstream_token_env: BTreeMap<String, String>,
     /// Maximum number of concurrent mirror downloads.
     pub mirror_concurrency: usize,
-    /// Free space kept on the data filesystem by uploads and mirrors, in bytes.
+    /// Free-space safety floor on target filesystems for uploads and mirrors.
     pub storage_reserve_bytes: u64,
     /// Optional private S3-compatible backend for LFS blobs only.
     pub lfs_s3: Option<S3Config>,
@@ -187,7 +187,7 @@ public_url = "https://hf.example.com"
 allow_registration = true
 trusted_login_proxies = ["127.0.0.1", "::1"]
 mirror_concurrency = 16
-storage_reserve_bytes = 1073741824
+storage_reserve_bytes = 123456
 xet_reads_enabled = true
 mcp_enabled = true
 mcp_allowed_origins = ["https://hf.example.com"]
@@ -213,7 +213,7 @@ upstream_allowlist = ["https://huggingface.co", "https://hf.example.net"]
             ]
         );
         assert_eq!(cfg.mirror_concurrency, 16);
-        assert_eq!(cfg.storage_reserve_bytes, 1_073_741_824);
+        assert_eq!(cfg.storage_reserve_bytes, 123_456);
         assert!(cfg.xet_reads_enabled);
         assert!(cfg.mcp_enabled);
         assert_eq!(cfg.mcp_allowed_origins, ["https://hf.example.com"]);

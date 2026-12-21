@@ -47,5 +47,5 @@ pub use repo_admin::{
     RepoSettings, DEFAULT_BRANCH,
 };
 pub use secret::{load_or_create_secret, load_or_create_secret_for};
-pub use storage_guard::{StorageReservation, UploadStorage, MAX_CONCURRENT_UPLOADS};
+pub use storage_guard::{StorageReservation, UploadStorage, LFS_UPLOAD_SLOTS};
 pub use xet::XetService;
