@@ -73,13 +73,16 @@ data files on `huggingface_hub` 2.x. They are not part of the mandatory gate.
   supported path to try; it has not been verified as a drop-in workflow.
 - **Out of scope:** Spaces, hosted inference, and the Hub bucket API.
 - **Transfer size:** native Xet downloads are opt-in on the server. Plain HTTP
-  remains the default download path, and transfers above 50 GB have not been
-  verified.
+  remains the default download path, and `huggingface_hub` refuses plain HTTP
+  downloads above 50 GB; larger downloads require native Xet, and native Xet
+  transfers above 50 GB have not been verified. Legacy LFS uploads are capped
+  at 64 GiB per object by the server; native Xet file reconstruction is capped
+  at 256 GiB (see the [Xet operator reference](xet-ingest.md)).
 
 ## Connection notes
 
 Set `HF_ENDPOINT` to the external URL of the instance. Private repositories use
-a `melt_`-suffixed token as `HF_TOKEN`; read scope is enough for downloads and
+a `melt_`-prefixed token as `HF_TOKEN`; read scope is enough for downloads and
 `write` scope is required for uploads and pushes. Git remotes use the same
 base URL (`git clone https://hf.example.com/org/repo`).
 

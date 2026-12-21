@@ -167,9 +167,10 @@ million objects per repo. Some layout or I/O failures abort without a report.
 
 Candidates must be at least 24 hours old by file mtime and any newer SQLite
 creation or verification time. `--grace-hours` can raise that minimum.
-Only actual LFS files and recognized `shard-<uuid>` / `xorb-<uuid>` regular
-files in Xet staging directories are candidates. Unknown staging files,
-published Xet CAS, mirror staging, and SQLite rows alone are not candidates.
+Only actual LFS files and recognized `shard-<uuid>`, `xorb-<uuid>`, and
+`manifest-<uuid>` regular files (canonical v4 UUID) in Xet staging directories
+are candidates. Unknown staging files, published Xet CAS, mirror staging, and
+SQLite rows alone are not candidates.
 Treat the output as advisory for that stopped data directory, not as a deletion
 list to reuse after the service starts. `safe: false` means candidates were
 withheld; it is not a failed command if the report itself completed.

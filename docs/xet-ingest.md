@@ -137,8 +137,9 @@ Fallbacks and upgrade behavior:
   negotiated `Accept` header.
 - If a client has already selected native Xet and a later fetch fails,
   `huggingface_hub` does not automatically retry over HTTP. Disable Xet on the
-  client to retry over HTTP/LFS. The plain HTTP path remains subject to the
-  client's 50 GB limit, and transfers above 50 GB have not been verified.
+  client to retry over HTTP/LFS. The plain HTTP path is subject to the client's
+  50 GB download limit; larger downloads require native Xet, and native Xet
+  transfers above 50 GB have not been verified.
 
 Native read regressions (separate from the mandatory compatibility gate) cover
 uploads, verified native downloads, resumed unaligned streams, exact signed
@@ -155,6 +156,7 @@ Xet state lives under the data directory in per-repository trees:
   xorbs/{ab}/{cd}/{64-hex-merklehash}.xorb   validated xorb with rebuilt footer
   shards/{aa}/{bb}/{64-hex-data-hash}        validated raw shard (audit/replay)
   tmp/                                       staging on the same filesystem
+                                             (`xorb-<uuid>`, `shard-<uuid>`, `manifest-<uuid>`)
   read-v1/{ab}/{cd}/{sha256}                 verified read manifest, when eligible
 ```
 

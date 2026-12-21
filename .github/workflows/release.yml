@@ -69,6 +69,11 @@ jobs:
   ci:
     name: compile, test, smoke, and compat gate
     needs: preflight
+    # Reusable CI declares packages:write for its branch-only publisher.
+    # That job skips tag events; CI build and test jobs use contents:read.
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/ci.yml
     with:
       release_artifacts: true
